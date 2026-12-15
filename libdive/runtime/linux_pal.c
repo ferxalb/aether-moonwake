@@ -571,27 +571,42 @@ int odl_active_window(odl_x11 *c, uint64_t *win_id, int32_t *pid) {
 }
 
 /* List live top-level X11 windows in bottom-to-top stacking order via _NET_CLIENT_LIST_STACKING. */
-size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out_active_id) {
+size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out_active_id, int *out_complete) {
     *out_active_id = 0;
+    if (out_complete) *out_complete = 0;
     if (!c || !c->dpy || !out || cap == 0) return 0;
     int32_t apid = 0;
     odl_active_window(c, out_active_id, &apid);
 
     Atom prop_atom = c->atom_client_list_stacking;
     Atom type = None; int fmt = 0; unsigned long n = 0, left = 0; unsigned char *data = NULL;
-    if (prop_atom == None ||
-        XGetWindowProperty(c->dpy, c->root, prop_atom, 0, 256, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success ||
-        !data || n == 0) {
+    int got_prop = 0;
+    if (prop_atom != None &&
+        XGetWindowProperty(c->dpy, c->root, prop_atom, 0, 256, False, XA_WINDOW, &type, &fmt, &n, &left, &data) == Success &&
+        type == XA_WINDOW) {
+        got_prop = 1;
+    } else {
         if (data) { XFree(data); data = NULL; }
-        if (c->atom_client_list == None ||
-            XGetWindowProperty(c->dpy, c->root, c->atom_client_list, 0, 256, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success ||
-            !data) {
-            return 0;
+        n = 0; left = 0;
+        if (c->atom_client_list != None &&
+            XGetWindowProperty(c->dpy, c->root, c->atom_client_list, 0, 256, False, XA_WINDOW, &type, &fmt, &n, &left, &data) == Success &&
+            type == XA_WINDOW) {
+            got_prop = 1;
         }
+    }
+    if (!got_prop) {
+        if (data) XFree(data);
+        return 0;
+    }
+    if (!data || n == 0) {
+        if (data) XFree(data);
+        if (out_complete && left == 0) *out_complete = 1;
+        return 0;
     }
     Window *ws = (Window *)data;
     size_t count = 0;
-    for (unsigned long i = 0; i < n && count < cap; i++) {
+    int truncated = (left > 0) ? 1 : 0;
+    for (unsigned long i = 0; i < n; i++) {
         Window w = ws[i];
         if (w == None || w == c->overlay_win) continue;
         XWindowAttributes attr;
@@ -600,6 +615,10 @@ size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out
         Window child = None;
         int rx = 0, ry = 0;
         if (!XTranslateCoordinates(c->dpy, w, c->root, 0, 0, &rx, &ry, &child)) continue;
+        if (count >= cap) {
+            truncated = 1;
+            break;
+        }
 
         odl_win_info *wi = &out[count];
         memset(wi, 0, sizeof(*wi));
@@ -616,6 +635,7 @@ size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out
         count++;
     }
     XFree(data);
+    if (out_complete && !truncated) *out_complete = 1;
     return count;
 }
 
@@ -725,8 +745,8 @@ int odl_mon_poll(
         if (m->has_damage && ev.type == m->dmg_event_base + XDamageNotify) {
             XDamageNotifyEvent *de = (XDamageNotifyEvent *)&ev;
             got_damage = 1;
-            if (*out_n_rects < max_rects && de->area.width > 0 && de->area.height > 0) {
-                /* Merge into an overlapping rect if possible, else append. */
+            if (max_rects > 0 && de->area.width > 0 && de->area.height > 0) {
+                /* Merge into an overlapping rect if possible, else append, else expand last rect conservatively. */
                 odl_rect nr = { de->area.x, de->area.y, de->area.width, de->area.height };
                 int merged = 0;
                 for (size_t i = 0; i < *out_n_rects; i++) {
@@ -743,8 +763,17 @@ int odl_mon_poll(
                     }
                 }
                 if (!merged) {
-                    out_rects[*out_n_rects] = nr;
-                    (*out_n_rects)++;
+                    if (*out_n_rects < max_rects) {
+                        out_rects[*out_n_rects] = nr;
+                        (*out_n_rects)++;
+                    } else {
+                        odl_rect *r = &out_rects[max_rects - 1];
+                        int32_t x0 = nr.x < r->x ? nr.x : r->x;
+                        int32_t y0 = nr.y < r->y ? nr.y : r->y;
+                        int32_t x1 = (nr.x + nr.w) > (r->x + r->w) ? (nr.x + nr.w) : (r->x + r->w);
+                        int32_t y1 = (nr.y + nr.h) > (r->y + r->h) ? (nr.y + nr.h) : (r->y + r->h);
+                        r->x = x0; r->y = y0; r->w = x1 - x0; r->h = y1 - y0;
+                    }
                 }
             }
         } else if (ev.type == PropertyNotify) {
@@ -1179,8 +1208,12 @@ uint32_t odl_ax_pump_events(odl_ax *a, uint32_t *out_flags, int32_t *out_pid) {
     return cnt;
 }
 
-/* Look up canonical X11 Window XID and screen origin for (pid, title) via _NET_CLIENT_LIST. */
-static int odl_find_x11_window(odl_ax *a, int32_t pid, const char *title, int *ox, int *oy, uint64_t *out_xwin) {
+/* Look up canonical X11 Window XID and screen origin for (pid, title) via _NET_CLIENT_LIST, enforcing 1-to-1 XIDs. */
+static int odl_find_x11_window(
+    odl_ax *a, int32_t pid, const char *title,
+    const uint64_t *used_xids, size_t n_used,
+    int *ox, int *oy, uint64_t *out_xwin
+) {
     *out_xwin = 0;
     if (!a->xd) {
         a->xd = XOpenDisplay(NULL);
@@ -1198,6 +1231,11 @@ static int odl_find_x11_window(odl_ax *a, int32_t pid, const char *title, int *o
     Window *ws = (Window *)data;
     int found = 0, best = -1;
     for (unsigned long i = 0; i < n; i++) {
+        int already = 0;
+        for (size_t u = 0; u < n_used; u++) {
+            if (used_xids[u] == (uint64_t)ws[i]) { already = 1; break; }
+        }
+        if (already) continue;
         int32_t wpid = get_window_pid_raw(d, apid, ws[i]);
         if (wpid != pid) continue;
         int score = 1;
@@ -1390,7 +1428,8 @@ size_t odl_ax_snapshot_multi(
         }
     }
 
-    for (gint i = 0; i < n_apps && n_cands < (sizeof(cands) / sizeof(cands[0])); i++) {
+    const size_t max_cands = sizeof(cands) / sizeof(cands[0]);
+    for (gint i = 0; i < n_apps; i++) {
         AtspiAccessible *app = atspi_accessible_get_child_at_index(desktop, i, &err);
         if (err) { g_error_free(err); err = NULL; continue; }
         if (!app) continue;
@@ -1400,7 +1439,7 @@ size_t odl_ax_snapshot_multi(
         if (err) { g_error_free(err); err = NULL; }
         gint n_wins = atspi_accessible_get_child_count(app, &err);
         if (err) { g_error_free(err); err = NULL; n_wins = 0; }
-        for (gint j = 0; j < n_wins && n_cands < (sizeof(cands) / sizeof(cands[0])); j++) {
+        for (gint j = 0; j < n_wins; j++) {
             AtspiAccessible *win = atspi_accessible_get_child_at_index(app, j, &err);
             if (err) { g_error_free(err); err = NULL; continue; }
             if (!win) continue;
@@ -1417,24 +1456,57 @@ size_t odl_ax_snapshot_multi(
             }
             int keep = 0;
             int prio = is_active ? 2 : 1;
+            int has_title = (target_title && target_title[0]);
+            int title_match = (has_title && wtitle && strstr(wtitle, target_title) != NULL) ? 1 : 0;
             if (has_filter) {
-                if (target_pid > 0 && app_pid == target_pid) { keep = 1; prio = 3; }
-                else if (target_title && target_title[0] && wtitle && strstr(wtitle, target_title) != NULL) { keep = 1; prio = 4; }
-                else if (matched_title_pid > 0 && app_pid == matched_title_pid && is_showing) { keep = 1; prio = 3; }
+                if (target_pid > 0) {
+                    if (app_pid == target_pid) {
+                        if (has_title) {
+                            if (title_match) { keep = 1; prio = 5; }
+                            else if (is_showing || is_active) { keep = 1; prio = 3; }
+                        } else {
+                            keep = 1;
+                            prio = is_active ? 4 : 3;
+                        }
+                    }
+                } else if (title_match) {
+                    keep = 1;
+                    prio = 5;
+                } else if (matched_title_pid > 0 && app_pid == matched_title_pid && is_showing) {
+                    keep = 1;
+                    prio = 3;
+                }
             } else {
                 if (is_active || is_showing) keep = 1;
             }
             if (keep) {
-                cand_win *cw = &cands[n_cands++];
-                memset(cw, 0, sizeof(*cw));
-                cw->win = win;
-                g_object_ref(cw->win);
-                cw->pid = app_pid;
-                cw->active = is_active;
-                cw->priority = prio;
-                cw->win_index = (int)j;
-                if (aname) strncpy(cw->app, aname, sizeof(cw->app) - 1);
-                if (wtitle) strncpy(cw->title, wtitle, sizeof(cw->title) - 1);
+                size_t dst_idx = n_cands;
+                if (n_cands < max_cands) {
+                    n_cands++;
+                } else {
+                    size_t worst = 0;
+                    for (size_t k = 1; k < max_cands; k++) {
+                        if (cands[k].priority < cands[worst].priority) worst = k;
+                    }
+                    if (prio > cands[worst].priority) {
+                        if (cands[worst].win) g_object_unref(cands[worst].win);
+                        dst_idx = worst;
+                    } else {
+                        dst_idx = max_cands;
+                    }
+                }
+                if (dst_idx < max_cands) {
+                    cand_win *cw = &cands[dst_idx];
+                    memset(cw, 0, sizeof(*cw));
+                    cw->win = win;
+                    g_object_ref(cw->win);
+                    cw->pid = app_pid;
+                    cw->active = is_active;
+                    cw->priority = prio;
+                    cw->win_index = (int)j;
+                    if (aname) strncpy(cw->app, aname, sizeof(cw->app) - 1);
+                    if (wtitle) strncpy(cw->title, wtitle, sizeof(cw->title) - 1);
+                }
             }
             if (wtitle) g_free(wtitle);
             g_object_unref(win);
@@ -1457,10 +1529,15 @@ size_t odl_ax_snapshot_multi(
 
     size_t n_nodes = 0;
     size_t w_count = 0;
+    uint64_t used_xids[16];
+    size_t n_used_xids = 0;
     for (size_t i = 0; i < n_cands && w_count < win_cap && n_nodes < node_cap; i++) {
         cand_win *cw = &cands[i];
         uint64_t xwin = 0;
-        a->have_origin = odl_find_x11_window(a, cw->pid, cw->title, &a->ox, &a->oy, &xwin);
+        a->have_origin = odl_find_x11_window(a, cw->pid, cw->title, used_xids, n_used_xids, &a->ox, &a->oy, &xwin);
+        if (xwin != 0 && n_used_xids < (sizeof(used_xids) / sizeof(used_xids[0]))) {
+            used_xids[n_used_xids++] = xwin;
+        }
         /* Canonical X11 Window ID stays stable across title changes; fallback is stable per (pid, win_index). */
         uint64_t wid = (xwin != 0) ? xwin : mix64(((uint64_t)(uint32_t)cw->pid << 32) ^ (uint64_t)(uint32_t)cw->win_index ^ 0xA75B1ULL);
 

@@ -190,7 +190,12 @@ export fn odr_desk_exec(h: ?*Handle, cmd: ?[*]const u8, cmd_len: usize, refresh:
     }
     if (std.mem.startsWith(u8, s, "proc ") and !std.mem.startsWith(u8, s, "proc list") and !std.mem.startsWith(u8, s, "proc info") and !std.mem.startsWith(u8, s, "proc drop")) {
         const res = x.rt.deskProc(s[5..], b[0..out_cap]);
-        return res.len;
+        const n = @min(res.len, out_cap);
+        const b_addr = @intFromPtr(b);
+        const r_addr = @intFromPtr(res.ptr);
+        const in_buf = r_addr >= b_addr and r_addr < b_addr + out_cap;
+        if (!in_buf and n > 0) @memcpy(b[0..n], res[0..n]);
+        return n;
     }
     if (refresh != 0) _ = x.rt.deskRefresh(1500);
     return x.rt.deskExec(s, b[0..out_cap]);

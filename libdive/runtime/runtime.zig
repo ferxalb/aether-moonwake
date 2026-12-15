@@ -241,7 +241,10 @@ pub const Runtime = struct {
     mon_wins: [32]mac.OdlWinInfo = @splat(.{}),
     mon_n_wins: usize = 0,
     mon_active_win: u64 = 0,
+    mon_list_complete: bool = false,
+    mon_last_active_win: u64 = 0,
     mon_mutex: sync.Mutex = .{},
+    desk_op_mu: sync.Mutex = .{}, // serializes synchronous deskActRun / deskProc across concurrent callers
 
     // ---- ax worker
     ax: mac.Ax,
@@ -296,7 +299,6 @@ pub const Runtime = struct {
     fn_actions: [8]struct { action_id: u64, fn_index: u8, what: u8 } = undefined,
     n_fn_actions: usize = 0,
     local: LocalCmd = .{},
-    local_from_task: bool = false,
     confirm_text: [512]u8 = undefined,
     ui_confirm_pending: u64 = 0,
     session_on: bool = false,
@@ -338,9 +340,10 @@ pub const Runtime = struct {
     };
 
     const AuxJob = struct {
-        kind: enum { open_app, quit },
+        kind: enum { open_app, desk_proc_run, quit },
         fn_index: u8 = 0,
         local: bool = false,
+        from_task: bool = false,
         text: [256]u8 = undefined,
         len: u16 = 0,
     };
@@ -361,6 +364,7 @@ pub const Runtime = struct {
 
     const LocalCmd = struct {
         active: bool = false,
+        from_task: bool = false,
         kind: u32 = 0,
         arg: u32 = 0,
         query: [256]u8 = undefined,
@@ -737,7 +741,7 @@ pub const Runtime = struct {
                     rt.agent.stop(now);
                 }
                 rt.cancelPreflight();
-                if (rt.local.active) rt.finishLocal("Stopped.");
+                if (rt.local.active) rt.finishLocal(false, "Stopped.");
                 rt.takeover_active = false;
                 rt.tap.arm(false);
                 rt.setCapture(0);
@@ -762,7 +766,10 @@ pub const Runtime = struct {
             .input_done => rt.feedOne(.{ .kind = abi.Ev.action_result, .u = .{ .result = .{ .action_id = m.a, .ok = @intFromBool(m.flag) } } }),
             .function_done => {
                 if (m.b == 1) {
-                    rt.finishLocal(m.textSlice());
+                    rt.finishLocal(m.flag, m.textSlice());
+                } else if (m.b == 2) {
+                    rt.emit(.local_result, 0, m.textSlice());
+                    if (m.a != 0) rt.emitFinished(if (m.flag) .done else .failed, m.textSlice());
                 } else rt.agent.functionResult(now, @intCast(m.a), m.flag, m.textSlice());
             },
             .provider_event => {
@@ -834,20 +841,18 @@ pub const Runtime = struct {
         }
         const local = it.kind != intent.IntentKind.remote_nl and it.kind != intent.IntentKind.empty;
         if (mode == .local or (mode == .auto and local and !rt.agent.active())) {
-            rt.local_from_task = false;
             if (!local) {
                 if (rt.tryStartLocalSpatialOrProc(text, false)) return;
                 rt.emit(.local_result, 0, "Not a local command. Try: help");
                 return;
             }
-            return rt.startLocal(text, it);
+            return rt.startLocal(text, it, false);
         }
         // Production agent loop integration: before escalating to the remote model, attempt unambiguous
         // local resolution (spatial desk query, deterministic command, or compatible trusted procedure).
         if (!rt.agent.active() and !rt.opts.simulate) {
             if (local) {
-                rt.local_from_task = true;
-                return rt.startLocal(text, it);
+                return rt.startLocal(text, it, true);
             }
             if (rt.tryStartLocalSpatialOrProc(text, true)) return;
         }
@@ -920,11 +925,14 @@ pub const Runtime = struct {
             } else false;
             rt.desk_mu.unlock();
             if (can_run) {
-                var out: [512]u8 = undefined;
-                const res = rt.deskRun(trimmed, &out);
-                const ok = std.mem.startsWith(u8, res, "ok ");
-                rt.emit(.local_result, 0, res);
-                if (from_task) rt.emitFinished(if (ok) .done else .failed, res);
+                // Run blocking procedure replay off the decision thread on auxLoop so decision thread stays responsive.
+                var j: AuxJob = .{ .kind = .desk_proc_run, .from_task = from_task };
+                const n = @min(trimmed.len, j.text.len);
+                @memcpy(j.text[0..n], trimmed[0..n]);
+                j.len = @intCast(n);
+                if (rt.aux_q.push(j)) return true;
+                rt.emit(.local_result, 0, "Busy; try again.");
+                if (from_task) rt.emitFinished(.failed, "Busy; try again.");
                 return true;
             }
         }
@@ -974,8 +982,8 @@ pub const Runtime = struct {
             }
             rt.desk_mu.unlock();
             if (elem_id != 0 and !secure) {
-                rt.local_from_task = from_task;
-                rt.local = .{ .active = true, .kind = intent.IntentKind.type_text };
+                if (rt.local.active) rt.finishLocal(false, "Superseded.");
+                rt.local = .{ .active = true, .from_task = from_task, .kind = intent.IntentKind.type_text };
                 rt.localPropose(.{
                     .kind = abi.ActionKind.set_value,
                     .target = elem_id,
@@ -1000,38 +1008,50 @@ pub const Runtime = struct {
         return null;
     }
 
+    fn bgInputEnabled(rt: *const Runtime, win_id: u64) bool {
+        return @import("builtin").os.tag == .linux and rt.opts.background_first and win_id != 0;
+    }
+
     /// Decision thread: execute a desk-resolved step through the normal engine action path, so policy, confirmation,
     /// staleness and disabled-target checks all still apply. The desk only chooses the target; it never decides risk.
     fn onDeskAct(rt: *Runtime, m: *const Msg) void {
-        if (rt.local.active) rt.finishLocal("Superseded.");
-        rt.local_from_task = false;
-        rt.local = .{ .active = true, .kind = intent.IntentKind.click };
+        if (rt.local.active) rt.finishLocal(false, "Superseded.");
+        rt.local = .{ .active = true, .from_task = false, .kind = intent.IntentKind.click };
         const kb: u8 = @truncate(m.b);
-        if (kb > @intFromEnum(DeskKind.scroll)) return rt.finishLocal("Bad step.");
+        if (kb > @intFromEnum(DeskKind.scroll)) return rt.finishLocal(false, "Bad step.");
         const kind: DeskKind = @enumFromInt(kb);
         const risk: u32 = if (m.b & 0x100 != 0) 100 else 0; // a cached step can only raise the risk
         if (kind == .key) return rt.localPropose(.{ .kind = abi.ActionKind.key, .arg = @intCast(m.a), .risk = risk });
         if (kind == .scroll) {
-            const c = rt.targetCenter();
-            var sx: i32 = c[0];
-            var sy: i32 = c[1];
-            const win_id: u64 = rt.ax_copy[rt.lastAxIndex()].window_id;
+            var sx: i32 = 0;
+            var sy: i32 = 0;
+            var win_id: u64 = rt.ax_copy[rt.lastAxIndex()].window_id;
             if (m.a != 0) {
-                if (rt.engine.store.get(m.a)) |el| {
-                    sx = el.frame.x + @divTrunc(el.frame.w, 2);
-                    sy = el.frame.y + @divTrunc(el.frame.h, 2);
+                const el = rt.engine.store.get(m.a) orelse return rt.finishLocal(false, "Scroll anchor is not in live accessibility state; nothing executed.");
+                sx = el.frame.x + @divTrunc(el.frame.w, 2);
+                sy = el.frame.y + @divTrunc(el.frame.h, 2);
+                rt.desk_mu.lock();
+                if (rt.desk_s.desk.store.find(m.a)) |slot| {
+                    if (rt.desk_s.desk.nodeAt(slot)) |nd| {
+                        if (rt.desk_s.desk.win(nd.win)) |wn| win_id = wn.id;
+                    }
                 }
+                rt.desk_mu.unlock();
+            } else {
+                const c = rt.targetCenter();
+                sx = c[0];
+                sy = c[1];
             }
             const scroll_arg: u32 = @intCast((m.b >> 16) & 0xFFFF_FFFF);
-            const act_kind: u32 = if (win_id != 0) abi.ActionKind.bg_scroll else abi.ActionKind.scroll;
+            const act_kind: u32 = if (rt.bgInputEnabled(win_id)) abi.ActionKind.bg_scroll else abi.ActionKind.scroll;
             return rt.localPropose(.{ .kind = act_kind, .x = sx, .y = sy, .planned_at = rt.engine.seq, .arg = scroll_arg, .risk = risk, .window_id = win_id });
         }
         const ll: usize = m.text[0];
-        if (1 + ll > m.len) return rt.finishLocal("Bad step.");
+        if (1 + ll > m.len) return rt.finishLocal(false, "Bad step.");
         const label = m.text[1 .. 1 + ll];
         const value = m.text[1 + ll .. m.len];
-        const el = rt.engine.store.get(m.a) orelse return rt.finishLocal("Target is not in the live accessibility state; nothing executed.");
-        if (!std.mem.eql(u8, el.label[0..el.label_len], label)) return rt.finishLocal("Target label changed; nothing executed.");
+        const el = rt.engine.store.get(m.a) orelse return rt.finishLocal(false, "Target is not in the live accessibility state; nothing executed.");
+        if (!std.mem.eql(u8, el.label[0..el.label_len], label)) return rt.finishLocal(false, "Target label changed; nothing executed.");
         var win_id: u64 = rt.ax_copy[rt.lastAxIndex()].window_id;
         {
             rt.desk_mu.lock();
@@ -1141,6 +1161,8 @@ pub const Runtime = struct {
     }
 
     fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
+        rt.desk_op_mu.lock();
+        defer rt.desk_op_mu.unlock();
         const P = dive.procedure;
         var w = dive.resolve.BufWriter{ .buf = out };
         var it = std.mem.tokenizeAny(u8, arg, " \t");
@@ -1273,6 +1295,8 @@ pub const Runtime = struct {
     /// Tool thread: `press|click <ref or query>`, `set <ref or query> = <text or {param}>`, `key <keys>`, `scroll up|down|left|right [n]`.
     /// Returns the result text. While a recording is active, each executed step is learned.
     pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
+        rt.desk_op_mu.lock();
+        defer rt.desk_op_mu.unlock();
         const usage = "usage: act press|click <target> | act set <target> = <text> | act key <keys> | act scroll up|down|left|right [n]";
         const t = std.mem.trim(u8, args, " \t");
         const sp = std.mem.indexOfAny(u8, t, " \t") orelse return usage;
@@ -1367,19 +1391,20 @@ pub const Runtime = struct {
         return if (ok) "Done." else "Not executed (declined, stale, disabled, unverified or rejected by the engine).";
     }
 
-    fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent) void {
+    fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: bool) void {
         const arg = text[it.arg_off - @min(it.arg_off, 0) ..][0..0];
         _ = arg;
         const raw = text; // intent offsets are relative to `text` (trimmed input)
         const payload = if (it.arg_len > 0) raw[it.arg_off .. it.arg_off + it.arg_len] else "";
         const K = intent.IntentKind;
-        if (rt.local.active) rt.finishLocal("Superseded.");
-        rt.local = .{ .active = true, .kind = it.kind };
+        if (rt.local.active) rt.finishLocal(false, "Superseded.");
+        rt.local = .{ .active = true, .from_task = from_task, .kind = it.kind };
         const n = @min(payload.len, rt.local.query.len);
         @memcpy(rt.local.query[0..n], payload[0..n]);
         rt.local.query_len = @intCast(n);
         switch (it.kind) {
             K.help => rt.finishLocal(
+                true,
                 \\Local commands (no model, sub-millisecond parse): open <app>, focus <app>, click <query>,
                 \\double click <query>, right click <query>, set <field> to <text>, type <text>, press <keys> (e.g. ctrl+s),
                 \\scroll up|down [n], find <query>, elements, windows, stop, resume. Anything else goes to the model.
@@ -1388,41 +1413,41 @@ pub const Runtime = struct {
                 var j: AuxJob = .{ .kind = .open_app, .local = true };
                 @memcpy(j.text[0..n], payload[0..n]);
                 j.len = @intCast(n);
-                if (!rt.aux_q.push(j)) rt.finishLocal("Busy; try again.");
+                if (!rt.aux_q.push(j)) rt.finishLocal(false, "Busy; try again.");
             },
             K.type_text => {
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                if (rt.opts.background_first and wid == 0) {
+                if (@import("builtin").os.tag == .linux and rt.opts.background_first and wid == 0) {
                     rt.local.waiting_ax = true;
                     rt.requestAx();
                 } else {
-                    const tk: u32 = if (wid != 0 and rt.opts.background_first) abi.ActionKind.bg_type else abi.ActionKind.type_text;
+                    const tk: u32 = if (rt.bgInputEnabled(wid)) abi.ActionKind.bg_type else abi.ActionKind.type_text;
                     rt.localPropose(.{ .kind = tk, .window_id = wid, .text = .{ .ptr = rt.local.query[0..rt.local.query_len].ptr, .len = @intCast(rt.local.query_len) } });
                 }
             },
             K.press_key => {
                 rt.local.arg = it.arg;
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                if (rt.opts.background_first and wid == 0) {
+                if (@import("builtin").os.tag == .linux and rt.opts.background_first and wid == 0) {
                     rt.local.waiting_ax = true;
                     rt.requestAx();
                 } else {
-                    const kk: u32 = if (wid != 0 and rt.opts.background_first) abi.ActionKind.bg_key else abi.ActionKind.key;
+                    const kk: u32 = if (rt.bgInputEnabled(wid)) abi.ActionKind.bg_key else abi.ActionKind.key;
                     rt.localPropose(.{ .kind = kk, .window_id = wid, .arg = it.arg });
                 }
             },
-            K.unsupported_key => rt.finishLocal("Unsupported key."),
+            K.unsupported_key => rt.finishLocal(false, "Unsupported key."),
             K.scroll => {
                 const sx: i16 = it.dx * 40;
                 const sy: i16 = -it.dy * 40;
                 rt.local.arg = (@as(u32, @as(u16, @bitCast(sx))) << 16) | @as(u16, @bitCast(sy));
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                if (rt.opts.background_first and wid == 0) {
+                if (@import("builtin").os.tag == .linux and rt.opts.background_first and wid == 0) {
                     rt.local.waiting_ax = true;
                     rt.requestAx();
                 } else {
                     const c = rt.targetCenter();
-                    const skind: u32 = if (wid != 0 and rt.opts.background_first) abi.ActionKind.bg_scroll else abi.ActionKind.scroll;
+                    const skind: u32 = if (rt.bgInputEnabled(wid)) abi.ActionKind.bg_scroll else abi.ActionKind.scroll;
                     rt.localPropose(.{ .kind = skind, .x = c[0], .y = c[1], .planned_at = rt.engine.seq, .window_id = wid, .arg = rt.local.arg });
                 }
             },
@@ -1431,7 +1456,7 @@ pub const Runtime = struct {
                 rt.local.waiting_ax = true;
                 rt.requestAx();
             },
-            else => rt.finishLocal("Not supported locally."),
+            else => rt.finishLocal(false, "Not supported locally."),
         }
     }
 
@@ -1460,15 +1485,15 @@ pub const Runtime = struct {
         rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
     }
 
-    fn finishLocal(rt: *Runtime, text: []const u8) void {
+    fn finishLocal(rt: *Runtime, ok: bool, text: []const u8) void {
         if (!rt.local.active) return;
+        const from_task = rt.local.from_task;
         rt.local.active = false;
-        const ok = std.mem.startsWith(u8, text, "Done");
+        rt.local.from_task = false;
         rt.local_ok.store(ok, .release);
         _ = rt.local_seq.fetchAdd(1, .release);
         rt.emit(.local_result, 0, text);
-        if (rt.local_from_task) {
-            rt.local_from_task = false;
+        if (from_task) {
             rt.emitFinished(if (ok) .done else .failed, text);
         }
         if (!rt.agent.active()) rt.tap.arm(false);
@@ -1483,24 +1508,24 @@ pub const Runtime = struct {
         switch (rt.local.kind) {
             K.type_text => {
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                const tk: u32 = if (wid != 0 and rt.opts.background_first) abi.ActionKind.bg_type else abi.ActionKind.type_text;
+                const tk: u32 = if (rt.bgInputEnabled(wid)) abi.ActionKind.bg_type else abi.ActionKind.type_text;
                 return rt.localPropose(.{ .kind = tk, .window_id = wid, .text = .{ .ptr = q.ptr, .len = @intCast(q.len) } });
             },
             K.press_key => {
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                const kk: u32 = if (wid != 0 and rt.opts.background_first) abi.ActionKind.bg_key else abi.ActionKind.key;
+                const kk: u32 = if (rt.bgInputEnabled(wid)) abi.ActionKind.bg_key else abi.ActionKind.key;
                 return rt.localPropose(.{ .kind = kk, .window_id = wid, .arg = rt.local.arg });
             },
             K.scroll => {
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
                 const c = rt.targetCenter();
-                const sk: u32 = if (wid != 0 and rt.opts.background_first) abi.ActionKind.bg_scroll else abi.ActionKind.scroll;
+                const sk: u32 = if (rt.bgInputEnabled(wid)) abi.ActionKind.bg_scroll else abi.ActionKind.scroll;
                 return rt.localPropose(.{ .kind = sk, .x = c[0], .y = c[1], .planned_at = rt.engine.seq, .window_id = wid, .arg = rt.local.arg });
             },
             K.list_windows => {
                 const c = &rt.ax_copy[rt.lastAxIndex()];
                 w.print("Focused: {s} — \"{s}\" ({d} elements)", .{ c.app[0..c.app_len], c.title[0..c.title_len], c.n });
-                return rt.finishLocal(w.slice());
+                return rt.finishLocal(true, w.slice());
             },
             K.list_elements => {
                 const c = &rt.ax_copy[rt.lastAxIndex()];
@@ -1512,10 +1537,10 @@ pub const Runtime = struct {
                     if (shown == 30) break;
                 }
                 if (shown == 0) w.raw("No labelled controls in the focused window.");
-                return rt.finishLocal(w.slice());
+                return rt.finishLocal(true, w.slice());
             },
             K.pick_candidate => {
-                return rt.finishLocal("No candidates pending.");
+                return rt.finishLocal(false, "No candidates pending.");
             },
             else => {},
         }
@@ -1535,9 +1560,9 @@ pub const Runtime = struct {
                 if (rt.desk_s.desk.win(ans.hit.win)) |wn| desk_win = wn.id;
             }
             rt.desk_mu.unlock();
-            if (ans.status == .ambiguous and dq.rel != .none) {
+            if (ans.status == .ambiguous) {
                 w.print("Ambiguous \"{s}\" ({d} candidates) — be more specific.", .{ q, ans.n });
-                return rt.finishLocal(w.slice());
+                return rt.finishLocal(false, w.slice());
             }
             if (desk_id != 0) {
                 if (rt.engine.store.get(desk_id)) |el| {
@@ -1559,7 +1584,7 @@ pub const Runtime = struct {
         const nm = rt.engine.store.matchQuery(q, &matches);
         if (nm == 0) {
             w.print("No element matches \"{s}\".", .{q});
-            return rt.finishLocal(w.slice());
+            return rt.finishLocal(false, w.slice());
         }
         if (rt.local.kind == K.find) {
             w.print("{d} match(es):", .{nm});
@@ -1567,7 +1592,7 @@ pub const Runtime = struct {
                 const el = rt.engine.store.get(mt.id) orelse continue;
                 w.print(" #{d} \"{s}\" at {d},{d}", .{ i + 1, el.label[0..el.label_len], mt.frame.x + @divTrunc(mt.frame.w, 2), mt.frame.y + @divTrunc(mt.frame.h, 2) });
             }
-            return rt.finishLocal(w.slice());
+            return rt.finishLocal(true, w.slice());
         }
         // Ambiguity: two non-exact candidates with the same score → list them instead of guessing.
         if (nm > 1 and matches[0].exact == 0 and matches[1].score == matches[0].score) {
@@ -1577,7 +1602,7 @@ pub const Runtime = struct {
                 w.print(" #{d} \"{s}\"", .{ i + 1, el.label[0..el.label_len] });
             }
             w.raw(" — be more specific.");
-            return rt.finishLocal(w.slice());
+            return rt.finishLocal(false, w.slice());
         }
         const m = matches[0];
         const cx = m.frame.x + @divTrunc(m.frame.w, 2);
@@ -1660,10 +1685,10 @@ pub const Runtime = struct {
             rt.agent.transportError(sync.now(), req_id, true, false, "request buffers busy");
             return;
         };
-        var instr_buf: [4096]u8 = undefined;
-        var instr_w = json.Writer.init(&instr_buf);
-        instr_w.raw(rt.instructions[0..rt.instructions_len]);
-        {
+        const base_instr = rt.instructions[0..rt.instructions_len];
+        var instr_buf: [8192]u8 = undefined;
+        var final_instr: []const u8 = base_instr;
+        if (base_instr.len + 128 < instr_buf.len) {
             rt.desk_mu.lock();
             const has_map = rt.desk_s.desk.seq > 0;
             var map_buf: [1536]u8 = undefined;
@@ -1671,15 +1696,18 @@ pub const Runtime = struct {
             if (has_map) dive.resolve.contextText(rt.desk_s.desk, .{}, &bw);
             rt.desk_mu.unlock();
             if (bw.len > 0) {
+                var instr_w = json.Writer.init(&instr_buf);
+                instr_w.raw(base_instr);
                 instr_w.raw("\nCurrent live desktop map (compact structured observation; prefer press_element/set_text over pixel clicks):\n");
                 instr_w.raw(bw.slice());
+                if (instr_w.ok()) final_instr = instr_w.slice();
             }
         }
         var w = json.Writer.init(rt.req_bufs[bi]);
         rt.agent.writeRequest(&w, .{
             .transport = if (rt.opts.force_http) .http else .websocket,
             .model = rt.opts.model,
-            .instructions = instr_w.slice(),
+            .instructions = final_instr,
             .reasoning_effort = rt.opts.reasoning_effort,
             .screenshot = .{ .mime = mac.Capturer.default_mime, .bytes = rt.obs_jpeg[0..rt.obs_jpeg_len] },
         });
@@ -1918,7 +1946,7 @@ pub const Runtime = struct {
                         rt.setCapture(0);
                         rt.tap.arm(false);
                     }
-                    if (rt.local.active) rt.finishLocal("Stopped: you took over.");
+                    if (rt.local.active) rt.finishLocal(false, "Stopped: you took over.");
                     rt.emit(.takeover, 0, if (c.u.gen.reason == abi.GenReason.conflict) "Paused: conflicting human input on target window." else "You took over.");
                 }
             },
@@ -1956,20 +1984,20 @@ pub const Runtime = struct {
             if (fa.action_id != id) continue;
             rt.fn_actions[k] = rt.fn_actions[rt.n_fn_actions - 1];
             rt.n_fn_actions -= 1;
-            const ok = reason == 0;
-            const txt: []const u8 = if (ok) (if (detail == abi.EffectDetail.none) "pressed; no visible change" else "done") else rejectName(reason);
-            rt.agent.functionResult(now, fa.fn_index, ok, txt);
+            const verified = reason == 0 and detail != abi.EffectDetail.none;
+            const txt: []const u8 = if (reason != 0) rejectName(reason) else if (detail == abi.EffectDetail.none) "unverified: dispatched, but no observable effect confirmed" else "done";
+            rt.agent.functionResult(now, fa.fn_index, verified, txt);
             return;
         }
         if (id >= rt.agent_ids_from) {
             if (rt.local.active and id == rt.local.action_id) {
                 if (reason != 0) {
                     var b: [128]u8 = undefined;
-                    rt.finishLocal(std.fmt.bufPrint(&b, "Not executed: {s}.", .{rejectName(reason)}) catch "rejected");
+                    rt.finishLocal(false, std.fmt.bufPrint(&b, "Not executed: {s}.", .{rejectName(reason)}) catch "rejected");
                 } else if (detail == abi.EffectDetail.none) {
-                    rt.finishLocal("Unverified: dispatched but no observable effect within timeout.");
+                    rt.finishLocal(false, "Unverified: dispatched but no observable effect within timeout.");
                 } else {
-                    rt.finishLocal("Done.");
+                    rt.finishLocal(true, "Done.");
                 }
             }
             return;
@@ -2037,7 +2065,7 @@ pub const Runtime = struct {
                 rt.takeover_active = true;
                 rt.setCapture(0);
             }
-            if (!rt.opts.background_first and rt.local.active) rt.finishLocal("Stopped: you took over.");
+            if (!rt.opts.background_first and rt.local.active) rt.finishLocal(false, "Stopped: you took over.");
         }
     }
 
@@ -2148,11 +2176,13 @@ pub const Runtime = struct {
         var wins: [32]mac.OdlWinInfo = undefined;
         var n_wins: usize = 0;
         var active_id: u64 = 0;
+        var complete = false;
         {
             rt.mon_mutex.lock();
             n_wins = rt.mon_n_wins;
             @memcpy(wins[0..n_wins], rt.mon_wins[0..n_wins]);
             active_id = rt.mon_active_win;
+            complete = rt.mon_list_complete;
             rt.mon_mutex.unlock();
         }
         const now = sync.now();
@@ -2162,17 +2192,28 @@ pub const Runtime = struct {
             rt.desk_mu.lock();
             defer rt.desk_mu.unlock();
             const d = rt.desk_s.desk;
-            // Close windows that no longer exist in X11 _NET_CLIENT_LIST.
-            for (d.wins, 0..) |*wn, wi| {
-                if (!wn.live) continue;
-                var still_alive = false;
-                for (wins[0..n_wins]) |*xw| {
-                    if (xw.window_id == wn.id) {
-                        still_alive = true;
-                        break;
+            // Close windows absent from X11 _NET_CLIENT_LIST only when enumeration completed without truncation.
+            if (complete) {
+                for (d.wins, 0..) |*wn, wi| {
+                    if (!wn.live) continue;
+                    var still_alive = false;
+                    for (wins[0..n_wins]) |*xw| {
+                        if (xw.window_id == wn.id) {
+                            still_alive = true;
+                            break;
+                        }
+                    }
+                    if (!still_alive) {
+                        const closed_id = wn.id;
+                        const closed_pid = wn.pid;
+                        d.closeWindow(@intCast(wi));
+                        rt.feedOne(.{ .kind = abi.Ev.window_state, .u = .{ .window_state = .{
+                            .window_id = closed_id,
+                            .pid = closed_pid,
+                            .flags = abi.WindowFlag.closed,
+                        } } });
                     }
                 }
-                if (!still_alive and n_wins > 0) d.closeWindow(@intCast(wi));
             }
             for (wins[0..n_wins], 0..) |*xw, i| {
                 stack_ids[i] = xw.window_id;
@@ -2191,7 +2232,12 @@ pub const Runtime = struct {
             if (n_wins > 0) d.setStacking(stack_ids[0..n_wins]);
             if (active_id != 0) {
                 d.setFocus(active_id);
+                rt.mon_last_active_win = active_id;
                 rt.feedOne(.{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = active_pid, .window_id = active_id } } });
+            } else if (complete and rt.mon_last_active_win != 0) {
+                rt.mon_last_active_win = 0;
+                d.setFocus(0);
+                rt.feedOne(.{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = 0, .window_id = 0 } } });
             }
         }
     }
@@ -2223,7 +2269,7 @@ pub const Runtime = struct {
         return rt.desk_s.exec(sync.now(), line, out);
     }
 
-    /// Capture/monitor thread: apply damage to the map and refresh a bounded number of fingerprints.
+    /// Capture thread: apply damage to the map and refresh a bounded number of fingerprints from the fresh frame.
     fn deskFrame(rt: *Runtime, rects: []const abi.Rect) void {
         rt.desk_mu.lock();
         defer rt.desk_mu.unlock();
@@ -2235,15 +2281,25 @@ pub const Runtime = struct {
         }
     }
 
+    /// Monitor thread: mark damage rectangles only without reading the capture worker's frame buffers.
+    fn deskDamageOnly(rt: *Runtime, rects: []const abi.Rect) void {
+        rt.desk_mu.lock();
+        defer rt.desk_mu.unlock();
+        rt.desk_s.desk.damageRects(sync.now(), rects);
+    }
+
     fn applyAx(rt: *Runtime) void {
         rt.ax_pending = false;
         const idx = rt.lastAxIndex();
         const c = &rt.ax_copy[idx];
         var evs: [64]abi.Event = undefined;
         var n: usize = 0;
-        // Focus binding: actions planned before a focus change are rejected by the engine (foreground lane).
-        evs[n] = .{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = c.pid, .window_id = c.window_id } } };
-        n += 1;
+        // Focus binding: when the X11 monitor is active, it is the authoritative focus source (so a background
+        // title-filtered AX snapshot does not clobber real focus); preserve AX focus fallback on macOS/no-monitor.
+        if (!rt.mon.active()) {
+            evs[n] = .{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = c.pid, .window_id = c.window_id } } };
+            n += 1;
+        }
         // Track window geometry in the core for window-relative cursor transforms & contradictory-AX validation.
         if (c.n_wins > 0) {
             for (c.wins[0..c.n_wins]) |*aw| {
@@ -2323,12 +2379,14 @@ pub const Runtime = struct {
         // Initial window list sync on startup.
         {
             var act_id: u64 = 0;
-            const nw = rt.mon.listWindows(&wins_buf, &act_id);
-            if (nw > 0) {
+            var complete = false;
+            const nw = rt.mon.listWindows(&wins_buf, &act_id, &complete);
+            if (nw > 0 or complete) {
                 rt.mon_mutex.lock();
                 rt.mon_n_wins = nw;
                 @memcpy(rt.mon_wins[0..nw], wins_buf[0..nw]);
                 rt.mon_active_win = act_id;
+                rt.mon_list_complete = complete;
                 rt.mon_mutex.unlock();
                 rt.post(.{ .kind = .window_sync });
             }
@@ -2345,16 +2403,18 @@ pub const Runtime = struct {
                     m.rects[i] = .{ .x = p[0], .y = p[1], .w = @max(1, s[0]), .h = @max(1, s[1]) };
                 }
                 m.n_rects = @intCast(cnt);
-                rt.deskFrame(m.rects[0..cnt]);
+                rt.deskDamageOnly(m.rects[0..cnt]);
                 rt.post(m);
             }
             if (ev.win_changed) {
                 var act_id: u64 = 0;
-                const nw = rt.mon.listWindows(&wins_buf, &act_id);
+                var complete = false;
+                const nw = rt.mon.listWindows(&wins_buf, &act_id, &complete);
                 rt.mon_mutex.lock();
                 rt.mon_n_wins = nw;
                 @memcpy(rt.mon_wins[0..nw], wins_buf[0..nw]);
                 rt.mon_active_win = act_id;
+                rt.mon_list_complete = complete;
                 rt.mon_mutex.unlock();
                 rt.post(.{ .kind = .window_sync });
             }
@@ -2499,6 +2559,7 @@ pub const Runtime = struct {
     fn axLoop(rt: *Runtime) void {
         const has_events = @hasDecl(mac.Ax, "pumpEvents") and !rt.opts.simulate;
         var last_ev_snap_ns: u64 = 0;
+        var pending_ax_ev = false;
         while (rt.running.load(.acquire)) {
             const deadline = if (has_events) sync.now() + 25 * std.time.ns_per_ms else std.math.maxInt(u64);
             if (rt.ax_q.pop(deadline)) |job| {
@@ -2528,10 +2589,12 @@ pub const Runtime = struct {
             }
             if (has_events) {
                 const ev = rt.ax.pumpEvents();
-                if (ev.count > 0) {
+                if (ev.count > 0) pending_ax_ev = true;
+                if (pending_ax_ev) {
                     const now = sync.now();
                     if (now -| last_ev_snap_ns >= 30 * std.time.ns_per_ms) {
                         last_ev_snap_ns = now;
+                        pending_ax_ev = false;
                         rt.doAxSnapshot();
                     }
                 }
@@ -2603,6 +2666,14 @@ pub const Runtime = struct {
                     var m: Msg = .{ .kind = .function_done, .a = job.fn_index, .b = @intFromBool(job.local), .flag = ok };
                     var b: [300]u8 = undefined;
                     m.setText(if (ok) (std.fmt.bufPrint(&b, "{s} opened", .{name}) catch "opened") else (std.fmt.bufPrint(&b, "no application named \"{s}\"", .{name}) catch "not found"));
+                    rt.post(m);
+                },
+                .desk_proc_run => {
+                    var out: [512]u8 = undefined;
+                    const res = rt.deskRun(job.text[0..job.len], &out);
+                    const ok = std.mem.startsWith(u8, res, "ok ");
+                    var m: Msg = .{ .kind = .function_done, .a = @intFromBool(job.from_task), .b = 2, .flag = ok };
+                    m.setText(res);
                     rt.post(m);
                 },
             }

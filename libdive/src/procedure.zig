@@ -289,6 +289,8 @@ pub const Recorder = struct {
             r.pre_id = e.id;
             r.pre_slot = slot;
             r.wslot = d.nodes[slot].win;
+        } else {
+            r.wslot = d.focus_win;
         }
         r.pending_step = st;
         r.pending = true;
@@ -586,7 +588,7 @@ pub const Runner = struct {
                 if (res.status != .exact and res.status != .likely) return false;
                 const e = d.elem(res.slot).?;
                 const mask: u32 = abi.AxFlag.checked | abi.AxFlag.selected | abi.AxFlag.expanded | abi.AxFlag.enabled;
-                return (e.flags & mask) != (r.pre_flags & mask) or e.ver > r.since_seq;
+                return (e.flags & mask) != (r.pre_flags & mask);
             },
             .title_changed => {
                 if (r.pre_win != desk_mod.no_win) {

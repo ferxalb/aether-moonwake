@@ -111,7 +111,7 @@ pub fn neighbors(d: *const Desk, slot: u32) [4]Nbr {
     const f = me.frame;
     var best_gap: [4]i64 = @splat(std.math.maxInt(i64));
     if (d.win(wi)) |w| {
-        if (w.spatial_valid) {
+        if (w.spatial_valid and d.cfg.display_w >= desk_mod.spatial_bands and d.cfg.display_h >= desk_mod.spatial_bands) {
             // Exact Y-band scan for left/right neighbors + overflow band
             const y0 = Desk.bandOf(f.y, d.cfg.display_h) -| 2;
             const y1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.y + f.h, d.cfg.display_h) + 2);
@@ -675,6 +675,12 @@ fn winMatches(d: *const Desk, q: *const Query, wslot: u16) bool {
 /// Relative queries pick, per target, the nearest satisfying reference, so "button right of 'Name'" ranks the
 /// closest button to the right of any element labelled Name.
 pub fn runQuery(d: *Desk, q: *const Query, out: []Hit) u32 {
+    var overflow_tied = false;
+    return runQueryTracked(d, q, out, &overflow_tied);
+}
+
+fn runQueryTracked(d: *Desk, q: *const Query, out: []Hit, overflow_tied: *bool) u32 {
+    overflow_tied.* = false;
     if (q.bad or out.len == 0) return 0;
     const text = q.text[0..q.text_len];
     // reference candidates for relative queries
@@ -733,11 +739,18 @@ pub fn runQuery(d: *Desk, q: *const Query, out: []Hit) u32 {
             }
         }
         if (at < out.len) {
+            if (count == out.len and out[out.len - 1].score == out[0].score and h.score == out[0].score) {
+                overflow_tied.* = true;
+            } else if (count > 0 and h.score > out[0].score) {
+                overflow_tied.* = false;
+            }
             const limit: u32 = if (count < out.len) count else @intCast(out.len - 1);
             var k = limit;
             while (k > at) : (k -= 1) out[k] = out[k - 1];
             out[at] = h;
             if (count < out.len) count += 1;
+        } else if (count > 0 and h.score == out[0].score) {
+            overflow_tied.* = true;
         }
     }
     _ = &skipped_nth;
@@ -771,24 +784,46 @@ fn isDescendantOf(d: *const Desk, child_slot: u32, anc_slot: u32) bool {
     return false;
 }
 
-/// True when two hits are a Chromium-style wrapper pair (parent interactive control + child node with the same label
-/// inside the same visual frame), rather than two distinct controls.
+fn isWrapperRole(role: u32) bool {
+    return role == 0 or role == 6 or role == 10 or role == 13; // unknown, static_text, group, image
+}
+
+fn nearSameRect(a: Rect, b: Rect) bool {
+    return @abs(a.x - b.x) <= 8 and @abs(a.y - b.y) <= 8 and @abs(a.w - b.w) <= 16 and @abs(a.h - b.h) <= 16;
+}
+
+/// True when two hits are a Chromium-style wrapper pair (parent interactive control + child label/wrapper node
+/// with the same label inside the same visual frame), rather than two independently selectable nested controls
+/// (e.g. nested treeitems or listitems).
 fn isSameControlWrapper(d: *const Desk, a: Hit, b: Hit) bool {
     if (a.win != b.win) return false;
     const ea = d.elem(a.slot) orelse return false;
     const eb = d.elem(b.slot) orelse return false;
     if (ea.label_hash != eb.label_hash) return false;
     if (!desk_mod.intersects(ea.frame, eb.frame)) return false;
-    return isDescendantOf(d, a.slot, b.slot) or isDescendantOf(d, b.slot, a.slot);
+    const a_in_b = isDescendantOf(d, a.slot, b.slot);
+    const b_in_a = !a_in_b and isDescendantOf(d, b.slot, a.slot);
+    if (!a_in_b and !b_in_a) return false;
+    const child = if (a_in_b) ea else eb;
+    const parent = if (a_in_b) eb else ea;
+    // Non-interactive child (static_text/group/image) inside an interactive control with the same label.
+    if (isWrapperRole(child.role) and elements.Store.isInteractive(parent.role)) return true;
+    // Direct Chromium button/link wrapper pair (same button/link role and closely matching bounding box).
+    if ((parent.role == 2 or parent.role == 5) and child.role == parent.role and nearSameRect(parent.frame, child.frame)) return true;
+    return false;
 }
 
 /// Resolve a text query to ONE element or refuse: exact when the best hit is clearly better than the runner-up,
 /// ambiguous when two distinct hits tie, missing when there is none. Never selects between distinct equals.
 pub fn resolveQuery(d: *Desk, q: *const Query) Answer {
     var hits: [8]Hit = undefined;
-    const n = runQuery(d, q, &hits);
+    var overflow_tied = false;
+    const n = runQueryTracked(d, q, &hits, &overflow_tied);
     if (n == 0) return .{ .status = .missing };
     if (n > 1 and hits[0].score == hits[1].score and q.nth == 0) {
+        if (overflow_tied) {
+            return .{ .status = .ambiguous, .hit = hits[0], .alt = hits[1], .n = n };
+        }
         // Deduplicate parent-child wrappers of the same visual control (e.g. Chromium link/button + inner text).
         var best = hits[0];
         var distinct_tie: ?Hit = null;

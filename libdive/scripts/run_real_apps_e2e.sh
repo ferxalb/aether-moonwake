@@ -48,7 +48,7 @@ export NO_AT_BRIDGE=0
 export GTK_MODULES=gail:atk-bridge
 export GTK_A11Y=atspi
 export GSK_RENDERER=cairo
-export OPENDIVE_SOCKET="$WORK/svc.sock"
+export TMPDIR="$WORK"
 export OPENDIVE_PROCEDURES="$WORK/procs.odp"
 unset OPENAI_API_KEY
 

@@ -950,8 +950,9 @@ pub const Monitor = struct {
     pub fn poll(_: *Monitor, _: i32, _: []OdlRect) struct { n_rects: usize, win_changed: bool } {
         return .{ .n_rects = 0, .win_changed = false };
     }
-    pub fn listWindows(_: *Monitor, _: []OdlWinInfo, active_id: *u64) usize {
+    pub fn listWindows(_: *Monitor, _: []OdlWinInfo, active_id: *u64, complete: *bool) usize {
         active_id.* = 0;
+        complete.* = false;
         return 0;
     }
 };

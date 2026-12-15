@@ -99,7 +99,7 @@ extern fn odl_capture_region_bgra(c: ?*OdlX11, rx: i32, ry: i32, rw: i32, rh: i3
 extern fn odl_capture_window_bgra(c: ?*OdlX11, win_id: u64, dst: [*]u8, max_w: u32, max_h: u32, out_w: *u32, out_h: *u32) c_int;
 extern fn odl_encode_png_bgra(bgra: [*]const u8, stride: u32, rw: u32, rh: u32, scratch: [*]u8, scratch_cap: usize, out: [*]u8, out_cap: usize) usize;
 extern fn odl_active_window(c: ?*OdlX11, win_id: *u64, pid: *i32) c_int;
-extern fn odl_list_windows(c: ?*OdlX11, out: [*]OdlWinInfo, cap: usize, out_active_id: *u64) usize;
+extern fn odl_list_windows(c: ?*OdlX11, out: [*]OdlWinInfo, cap: usize, out_active_id: *u64, out_complete: *c_int) usize;
 extern fn odl_query_pointer(c: ?*OdlX11, rx: *i32, ry: *i32, mask: *u32, win_id: *u64, pid: *i32) c_int;
 extern fn odl_query_keymap(c: ?*OdlX11, out_keys: *[32]u8) c_int;
 extern fn odl_escape_pressed(c: ?*OdlX11, keys: *const [32]u8) c_int;
@@ -236,15 +236,22 @@ pub const Capturer = struct {
     pub fn captureRegion(c: *Capturer, r: dive.abi.Rect, dst: []u8) ?struct { w: u32, h: u32 } {
         const x11 = c.x11 orelse return null;
         if (r.w <= 0 or r.h <= 0) return null;
-        const p0 = c.display.toPoint(r.x, r.y);
-        const p1 = c.display.toPoint(r.x + r.w, r.y + r.h);
+        const mw: i64 = @intCast(c.display.model_w);
+        const mh: i64 = @intCast(c.display.model_h);
+        const x0: i64 = std.math.clamp(@as(i64, r.x), 0, mw);
+        const y0: i64 = std.math.clamp(@as(i64, r.y), 0, mh);
+        const x1: i64 = std.math.clamp(@as(i64, r.x) + @as(i64, r.w), 0, mw);
+        const y1: i64 = std.math.clamp(@as(i64, r.y) + @as(i64, r.h), 0, mh);
+        if (x1 <= x0 or y1 <= y0) return null;
+        const dw: u32 = @intCast(x1 - x0);
+        const dh: u32 = @intCast(y1 - y0);
+        if (@as(usize, dw) * dh * 4 > dst.len) return null;
+        const p0 = c.display.toPoint(@intCast(x0), @intCast(y0));
+        const p1 = c.display.toPoint(@intCast(x1), @intCast(y1));
         const rx: i32 = @intFromFloat(@floor(p0.x));
         const ry: i32 = @intFromFloat(@floor(p0.y));
         const rw: i32 = @max(1, @as(i32, @intFromFloat(@ceil(p1.x))) - rx);
         const rh: i32 = @max(1, @as(i32, @intFromFloat(@ceil(p1.y))) - ry);
-        const dw: u32 = @intCast(r.w);
-        const dh: u32 = @intCast(r.h);
-        if (@as(usize, dw) * dh * 4 > dst.len) return null;
         if (odl_capture_region_bgra(x11, rx, ry, rw, rh, dst.ptr, dw, dh) == 0) return null;
         return .{ .w = dw, .h = dh };
     }
@@ -295,10 +302,13 @@ pub const Capturer = struct {
 
     /// Encode a clipped sub-rectangle of the current frame as compressed PNG.
     pub fn encodeRegion(c: *Capturer, r: dive.abi.Rect, out: []u8) ?[]u8 {
-        const x0: u32 = @intCast(std.math.clamp(r.x, 0, @as(i32, @intCast(c.display.model_w))));
-        const y0: u32 = @intCast(std.math.clamp(r.y, 0, @as(i32, @intCast(c.display.model_h))));
-        const x1: u32 = @intCast(std.math.clamp(r.x + @max(r.w, 0), 0, @as(i32, @intCast(c.display.model_w))));
-        const y1: u32 = @intCast(std.math.clamp(r.y + @max(r.h, 0), 0, @as(i32, @intCast(c.display.model_h))));
+        if (r.w <= 0 or r.h <= 0) return null;
+        const mw: i64 = @intCast(c.display.model_w);
+        const mh: i64 = @intCast(c.display.model_h);
+        const x0: u32 = @intCast(std.math.clamp(@as(i64, r.x), 0, mw));
+        const y0: u32 = @intCast(std.math.clamp(@as(i64, r.y), 0, mh));
+        const x1: u32 = @intCast(std.math.clamp(@as(i64, r.x) + @as(i64, r.w), 0, mw));
+        const y1: u32 = @intCast(std.math.clamp(@as(i64, r.y) + @as(i64, r.h), 0, mh));
         if (x1 <= x0 or y1 <= y0) return null;
         const base = c.bufs[c.cur][@as(usize, y0) * c.stride + @as(usize, x0) * 4 ..];
         const n = odl_encode_png_bgra(base.ptr, c.stride, x1 - x0, y1 - y0, c.png_scratch.ptr, c.png_scratch.len, out.ptr, out.len);
@@ -338,8 +348,11 @@ pub const Monitor = struct {
         return .{ .n_rects = nr, .win_changed = wc != 0 };
     }
 
-    pub fn listWindows(m: *Monitor, out: []OdlWinInfo, active_id: *u64) usize {
-        return odl_list_windows(m.x11, out.ptr, out.len, active_id);
+    pub fn listWindows(m: *Monitor, out: []OdlWinInfo, active_id: *u64, complete: *bool) usize {
+        var comp: c_int = 0;
+        const n = odl_list_windows(m.x11, out.ptr, out.len, active_id, &comp);
+        complete.* = comp != 0;
+        return n;
     }
 };
 
@@ -807,7 +820,7 @@ pub fn formatCapabilitiesJson(buf: []u8) []const u8 {
         c.portal_remote_desktop != 0,
         c.portal_screenshot != 0,
         c.pipewire_runtime != 0,
-        if (c.xcomposite != 0) "xcomposite" else if (c.x11_available != 0) "x11-clip" else if (c.portal_screencast != 0) "portal-screencast" else "none",
+        if (c.xcomposite != 0) "xcomposite" else if (c.x11_available != 0) "x11-clip" else "none",
     }) catch "{}";
 }
 
@@ -841,25 +854,44 @@ extern "c" fn posix_spawnp(
     envp: [*:null]const ?[*:0]u8,
 ) c_int;
 
-/// Launch a Linux desktop application by command name (bounded alphanumeric/dash/underscore/dot only).
-pub fn openApp(name: []const u8, _: u64) bool {
+const DesktopAppEntry = struct { alias: []const u8, prog: [*:0]const u8 };
+const allowed_desktop_apps = [_]DesktopAppEntry{
+    .{ .alias = "calculator", .prog = "galculator" },
+    .{ .alias = "galculator", .prog = "galculator" },
+    .{ .alias = "gnome-calculator", .prog = "gnome-calculator" },
+    .{ .alias = "kcalc", .prog = "kcalc" },
+    .{ .alias = "textedit", .prog = "mousepad" },
+    .{ .alias = "editor", .prog = "mousepad" },
+    .{ .alias = "notepad", .prog = "mousepad" },
+    .{ .alias = "mousepad", .prog = "mousepad" },
+    .{ .alias = "gedit", .prog = "gedit" },
+    .{ .alias = "kate", .prog = "kate" },
+    .{ .alias = "chrome", .prog = "google-chrome" },
+    .{ .alias = "chromium", .prog = "google-chrome" },
+    .{ .alias = "google-chrome", .prog = "google-chrome" },
+    .{ .alias = "chromium-browser", .prog = "chromium-browser" },
+    .{ .alias = "firefox", .prog = "firefox" },
+    .{ .alias = "libreoffice", .prog = "libreoffice" },
+    .{ .alias = "nautilus", .prog = "nautilus" },
+    .{ .alias = "thunar", .prog = "thunar" },
+    .{ .alias = "evince", .prog = "evince" },
+    .{ .alias = "eog", .prog = "eog" },
+    .{ .alias = "gimp", .prog = "gimp" },
+    .{ .alias = "vlc", .prog = "vlc" },
+};
+
+pub fn resolveAllowedDesktopApp(name: []const u8) ?[*:0]const u8 {
     const trimmed = std.mem.trim(u8, name, " \t\r\n");
-    if (trimmed.len == 0 or trimmed.len > 64) return false;
-    var cmd_buf: [65]u8 = undefined;
-    var resolved: []const u8 = trimmed;
-    if (std.ascii.eqlIgnoreCase(trimmed, "calculator")) {
-        resolved = "galculator";
-    } else if (std.ascii.eqlIgnoreCase(trimmed, "textedit") or std.ascii.eqlIgnoreCase(trimmed, "editor") or std.ascii.eqlIgnoreCase(trimmed, "notepad")) {
-        resolved = "mousepad";
-    } else if (std.ascii.eqlIgnoreCase(trimmed, "chrome") or std.ascii.eqlIgnoreCase(trimmed, "chromium")) {
-        resolved = "google-chrome";
+    if (trimmed.len == 0 or trimmed.len > 64) return null;
+    for (allowed_desktop_apps) |entry| {
+        if (std.ascii.eqlIgnoreCase(trimmed, entry.alias)) return entry.prog;
     }
-    for (resolved) |ch| {
-        if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return false;
-    }
-    @memcpy(cmd_buf[0..resolved.len], resolved);
-    cmd_buf[resolved.len] = 0;
-    const prog: [*:0]const u8 = @ptrCast(&cmd_buf);
+    return null;
+}
+
+/// Launch a registered Linux desktop GUI application from the explicit allowlist (never arbitrary PATH commands).
+pub fn openApp(name: []const u8, _: u64) bool {
+    const prog = resolveAllowedDesktopApp(name) orelse return false;
     const argv = [_:null]?[*:0]const u8{ prog, null };
     var pid: std.c.pid_t = 0;
     return posix_spawnp(&pid, prog, null, null, &argv, environ) == 0;

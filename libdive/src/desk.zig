@@ -518,6 +518,10 @@ pub const Desk = struct {
             n.nflags |= NodeFlag.fp_dirty;
             d.wins[slot].n_nodes += 1;
         }
+        const old_win = n.win;
+        if (old_win != no_win and old_win != slot and old_win < d.wins.len) {
+            d.wins[old_win].spatial_valid = false;
+        }
         n.win = slot;
         n.nflags |= NodeFlag.seen;
         if (ch.created or ch.geometry or ch.content) {
@@ -528,6 +532,7 @@ pub const Desk = struct {
             n.changed_ns = now;
             if (ch.geometry) n.nflags |= NodeFlag.fp_dirty;
             d.wins[slot].ax_dirty = true;
+            d.wins[slot].spatial_valid = false;
         } else {
             d.stats.ax_unchanged += 1;
         }
