@@ -1,0 +1,14 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+*.o
+build
+.build/
+.swiftpm/
+*.env.env.*
+.DS_Store
+*.log
+*.jsonl
+*.pem
+*.key
+evidence/

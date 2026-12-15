@@ -1,0 +1,145 @@
+//! On-demand local service: the same MCP dispatcher over a Unix-domain socket in the user's temporary directory
+//! (mode 0600, owner only). One client session at a time (a second client waits in the listen backlog); the process
+//! exits after `idle_s` without a client so it costs nothing when unused. `opendive call` starts it on demand, so
+//! repeated calls reuse one warm runtime (provider connection, AX state) instead of starting a process per call.
+const std = @import("std");
+const dive = @import("dive");
+const rtm = @import("runtime.zig");
+const mcp = @import("mcp.zig");
+const io = @import("stdio.zig");
+const sync = @import("sync.zig");
+const c = std.c;
+extern "c" fn getpeereid(fd: c.fd_t, uid: *c.uid_t, gid: *c.gid_t) c_int;
+
+pub fn socketPath(buf: []u8) ?[:0]const u8 {
+    const dir = if (c.getenv("TMPDIR")) |t| std.mem.span(t) else "/tmp";
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
+    const p = std.fmt.bufPrint(buf, "{s}/opendive-{d}.sock\x00", .{ trimmed, c.getuid() }) catch return null;
+    return p[0 .. p.len - 1 :0];
+}
+
+fn sockaddr(path: []const u8) ?c.sockaddr.un {
+    var sa: c.sockaddr.un = .{ .family = c.AF.UNIX, .path = undefined };
+    if (path.len >= sa.path.len) return null;
+    @memset(&sa.path, 0);
+    @memcpy(sa.path[0..path.len], path);
+    return sa;
+}
+
+pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
+    var pb: [256]u8 = undefined;
+    const path = socketPath(&pb) orelse return 3;
+    var sa = sockaddr(path) orelse return 3;
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return 3;
+    defer _ = c.close(fd);
+    // A stale socket from a crashed service is replaced; a live one makes bind fail below.
+    if (connectTo(path)) |live| {
+        _ = c.close(live);
+        io.print(2, "opendive serve: already running\n", .{});
+        return 0;
+    }
+    _ = c.unlink(path);
+    const old = c.umask(0o077);
+    const rc = c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un));
+    _ = c.umask(old);
+    if (rc != 0 or c.listen(fd, 4) != 0) {
+        io.print(2, "opendive serve: cannot listen\n", .{});
+        return 3;
+    }
+    defer _ = c.unlink(path);
+    io.print(2, "opendive serve: listening (idle exit after {d}s)\n", .{idle_s});
+    while (true) {
+        var pfd = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+        const timeout_ms: c_int = @intCast(@min(idle_s * 1000, std.math.maxInt(c_int)));
+        const r = c.poll(&pfd, 1, timeout_ms);
+        if (r == 0) {
+            if (rt.busy()) continue; // never exit under a running task
+            return 0;
+        }
+        if (r < 0) continue;
+        const conn = c.accept(fd, null, null);
+        if (conn < 0) continue;
+        // Only the owning user may connect (the socket mode already restricts this; checked again here).
+        var uid: c.uid_t = 0;
+        var gid: c.gid_t = 0;
+        if (getpeereid(conn, &uid, &gid) != 0 or uid != c.getuid()) {
+            _ = c.close(conn);
+            continue;
+        }
+        mcp.serveFds(gpa, rt, conn, conn) catch {};
+        _ = c.close(conn);
+    }
+}
+
+fn connectTo(path: []const u8) ?c.fd_t {
+    var sa = sockaddr(path) orelse return null;
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return null;
+    if (c.connect(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
+        _ = c.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+extern "c" var environ: [*:null]?[*:0]u8;
+
+/// Connects to the service, spawning `opendive serve` (this executable) if it is not running.
+fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
+    var pb: [256]u8 = undefined;
+    const path = socketPath(&pb) orelse return null;
+    if (connectTo(path)) |fd| return fd;
+    const self: [*:0]const u8 = args.vector[0];
+    const argv = [_:null]?[*:0]const u8{ self, "serve", null };
+    var pid: c.pid_t = 0;
+    if (c.posix_spawn(&pid, self, null, null, @ptrCast(&argv), @ptrCast(environ)) != 0) return null;
+    const deadline = sync.now() + 5 * std.time.ns_per_s;
+    while (sync.now() < deadline) {
+        sync.sleepNs(20 * std.time.ns_per_ms);
+        if (connectTo(path)) |fd| return fd;
+    }
+    return null;
+}
+
+/// `opendive call <tool> ['<json args>']`: one MCP tools/call over the service socket; prints the text content.
+pub fn callCmd(gpa: std.mem.Allocator, pos: []const []const u8, args: std.process.Args) u8 {
+    if (pos.len == 0) {
+        io.print(2, "usage: opendive call <opendive_task|opendive_local|opendive_status|opendive_cancel|opendive_screenshot> ['<json>']\n", .{});
+        return 3;
+    }
+    const fd = connectOrSpawn(args) orelse {
+        io.print(2, "opendive call: service unavailable\n", .{});
+        return 3;
+    };
+    defer _ = c.close(fd);
+    var mb: [8192]u8 = undefined;
+    var w = dive.json.Writer.init(&mb);
+    w.raw("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":");
+    w.str(pos[0]);
+    w.raw(",\"arguments\":");
+    w.raw(if (pos.len > 1) pos[1] else "{}");
+    w.raw("}}\n");
+    if (!w.ok()) return 3;
+    io.writeAll(fd, w.slice());
+    const buf = gpa.alloc(u8, 8 * 1024 * 1024) catch return 3;
+    defer gpa.free(buf);
+    var r = io.LineReader.init(fd, buf);
+    const line = r.next() orelse return 1;
+    const result = dive.json.get(line, "result") orelse {
+        io.writeAll(2, line);
+        io.writeAll(2, "\n");
+        return 1;
+    };
+    var it = dive.json.ArrayIter.init(dive.json.get(result, "content") orelse "[]");
+    const tb = gpa.alloc(u8, 64 * 1024) catch return 3;
+    defer gpa.free(tb);
+    while (it.next()) |item| {
+        if (dive.json.get(item, "text")) |t| {
+            io.writeAll(1, dive.json.str(t, tb) orelse "");
+            io.writeAll(1, "\n");
+        } else io.writeAll(1, "[image]\n");
+    }
+    const is_err = dive.json.boolean(dive.json.get(result, "isError") orelse "false") orelse false;
+    return if (is_err) 1 else 0;
+}

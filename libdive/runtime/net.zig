@@ -1,0 +1,250 @@
+//! TLS transports for provider sessions over Zig's std.http.Client (TLS 1.3, system root certificates, HTTP proxy
+//! environment honoured): a WebSocket client (Responses WebSocket mode, Realtime) and a streaming HTTP POST (SSE
+//! fallback). Framing and parsing are the core's sans-I/O codecs; this file only moves bytes.
+//!
+//! A connection is used from one thread only (std's TLS client may update write keys while reading).
+const std = @import("std");
+const dive = @import("dive");
+const sync = @import("sync.zig");
+const Io = std.Io;
+const http = std.http;
+
+pub const Net = struct {
+    gpa: std.mem.Allocator,
+    threaded: Io.Threaded,
+    client: http.Client = undefined,
+    proxies_arena: std.heap.ArenaAllocator,
+
+    pub fn init(n: *Net, gpa: std.mem.Allocator, environ: std.process.Environ) void {
+        n.* = .{ .gpa = gpa, .threaded = .init(gpa, .{ .environ = environ }), .proxies_arena = .init(gpa) };
+        n.client = .{ .allocator = gpa, .io = n.threaded.io() };
+        // A larger read buffer keeps whole provider events in one TLS read.
+        n.client.read_buffer_size = 64 * 1024;
+        n.client.write_buffer_size = 64 * 1024;
+    }
+
+    pub fn initProxies(n: *Net, env: *const std.process.Environ.Map) void {
+        n.client.initDefaultProxies(n.proxies_arena.allocator(), env) catch {};
+    }
+
+    pub fn io(n: *Net) Io {
+        return n.threaded.io();
+    }
+};
+
+pub const Error = error{ ConnectFailed, HandshakeFailed, Unauthorized, RateLimited, ServerError, HttpError, Closed, ProtocolError, Timeout, WriteFailed, ReadFailed, MessageTooLarge };
+
+// ------------------------------------------------------------------------------------------------ WebSocket
+
+pub const WebSocket = struct {
+    net: *Net,
+    req: http.Client.Request = undefined,
+    conn: *http.Client.Connection = undefined,
+    dec: dive.ws.Decoder,
+    fd: std.c.fd_t = -1,
+    open: bool = false,
+    status: u16 = 0,
+    /// error text from a failed handshake body (e.g. invalid key)
+    err_text: [256]u8 = undefined,
+    err_len: usize = 0,
+
+    pub fn init(net: *Net, acc: []u8, msg: []u8) WebSocket {
+        return .{ .net = net, .dec = dive.ws.Decoder.init(acc, msg) };
+    }
+
+    /// Opens wss://host/path with the given bearer token. Blocks for the TCP+TLS+HTTP handshake (bounded by the OS
+    /// connect timeout; the caller enforces its own deadline by abandoning the thread's work on cancel).
+    pub fn connect(w: *WebSocket, url: []const u8, bearer: []const u8) Error!void {
+        w.close();
+        w.dec.reset();
+        w.err_len = 0;
+        var nonce: [16]u8 = undefined;
+        w.net.io().random(&nonce);
+        var key: [24]u8 = undefined;
+        dive.ws.handshakeKey(nonce, &key);
+        var auth_buf: [512]u8 = undefined;
+        const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer}) catch return error.ConnectFailed;
+        const uri = std.Uri.parse(url) catch return error.ConnectFailed;
+        const extra = [_]http.Header{
+            .{ .name = "Upgrade", .value = "websocket" },
+            .{ .name = "Sec-WebSocket-Version", .value = "13" },
+            .{ .name = "Sec-WebSocket-Key", .value = &key },
+            .{ .name = "Authorization", .value = auth },
+        };
+        w.req = w.net.client.request(.GET, uri, .{
+            .keep_alive = false,
+            .redirect_behavior = .not_allowed,
+            .headers = .{ .connection = .{ .override = "Upgrade" }, .accept_encoding = .omit, .user_agent = .{ .override = "opendive/0.4" } },
+            // Zig 0.17.1's sendHead never emits privileged_headers, so the token goes in extra_headers (redirects are off).
+            .extra_headers = &extra,
+        }) catch return error.ConnectFailed;
+        errdefer w.abort();
+        w.req.sendBodiless() catch return error.ConnectFailed;
+        var redir: [1024]u8 = undefined;
+        const resp = w.req.receiveHead(&redir) catch return error.HandshakeFailed;
+        w.status = @intFromEnum(resp.head.status);
+        if (resp.head.status != .switching_protocols) {
+            // Read a bounded error body for diagnostics (never logged with credentials).
+            var body_buf: [256]u8 = undefined;
+            var r = resp;
+            const br = r.reader(&body_buf);
+            const n = br.readSliceShort(&w.err_text) catch 0;
+            w.err_len = n;
+            return switch (w.status) {
+                401, 403 => error.Unauthorized,
+                429 => error.RateLimited,
+                500...599 => error.ServerError,
+                else => error.HandshakeFailed,
+            };
+        }
+        var expect: [28]u8 = undefined;
+        dive.ws.acceptFor(&key, &expect);
+        var ok = false;
+        var hit = resp.head.iterateHeaders();
+        while (hit.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-accept") and std.mem.eql(u8, h.value, &expect)) ok = true;
+        }
+        if (!ok) return error.HandshakeFailed;
+        w.conn = w.req.connection.?;
+        w.fd = w.conn.stream_reader.stream.socket.handle;
+        setRecvTimeout(w.fd, 60);
+        w.open = true;
+    }
+
+    fn abort(w: *WebSocket) void {
+        if (w.req.connection) |cn| cn.closing = true;
+        w.req.deinit();
+        w.open = false;
+    }
+
+    pub fn close(w: *WebSocket) void {
+        if (!w.open) return;
+        // Best-effort close frame; the socket is torn down regardless.
+        var payload = [_]u8{ 0x03, 0xE8 };
+        w.sendFrame(dive.ws.Opcode.close, &payload) catch {};
+        w.abort();
+        w.fd = -1;
+    }
+
+    /// Sends one message. `data` is masked in place (the caller's buffer is consumed).
+    pub fn sendText(w: *WebSocket, data: []u8) Error!void {
+        return w.sendFrame(dive.ws.Opcode.text, data);
+    }
+
+    fn sendFrame(w: *WebSocket, op: u4, data: []u8) Error!void {
+        if (!w.open) return error.Closed;
+        var mk: [4]u8 = undefined;
+        w.net.io().random(&mk);
+        var hdr: [14]u8 = undefined;
+        const hl = dive.ws.encodeHeader(&hdr, op, true, data.len, mk);
+        dive.ws.mask(data, mk, 0);
+        const wr = w.conn.writer();
+        wr.writeAll(hdr[0..hl]) catch return error.WriteFailed;
+        wr.writeAll(data) catch return error.WriteFailed;
+        w.conn.flush() catch return error.WriteFailed;
+    }
+
+    /// True if decrypted or raw bytes are already buffered (poll(2) on the fd would not see them).
+    pub fn hasBuffered(w: *WebSocket) bool {
+        if (!w.open) return false;
+        return w.conn.reader().bufferedLen() > 0 or w.conn.stream_reader.interface.bufferedLen() > 0 or w.dec.acc_len >= 2;
+    }
+
+    /// Reads whatever is available (blocks until at least one TLS record arrives) into the decoder.
+    pub fn pump(w: *WebSocket) Error!void {
+        if (!w.open) return error.Closed;
+        const r = w.conn.reader();
+        if (r.bufferedLen() == 0) r.fillMore() catch return error.ReadFailed;
+        const avail = r.buffered();
+        const space = w.dec.space();
+        if (space.len == 0) {
+            if (w.dec.skipping()) {
+                _ = w.dec.next();
+                return;
+            }
+            return error.MessageTooLarge;
+        }
+        const n = @min(avail.len, space.len);
+        @memcpy(space[0..n], avail[0..n]);
+        w.dec.commit(n);
+        r.toss(n);
+    }
+
+    /// Next complete message (text/binary) after handling control frames. Null if more bytes are needed.
+    pub fn next(w: *WebSocket) Error!?dive.ws.Frame {
+        while (w.dec.next()) |f| {
+            switch (f.opcode) {
+                dive.ws.Opcode.ping => {
+                    var pong: [125]u8 = undefined;
+                    @memcpy(pong[0..f.payload.len], f.payload);
+                    try w.sendFrame(dive.ws.Opcode.pong, pong[0..f.payload.len]);
+                },
+                dive.ws.Opcode.pong => {},
+                dive.ws.Opcode.close => {
+                    w.abort();
+                    return error.Closed;
+                },
+                else => return f,
+            }
+        }
+        if (w.dec.protocol_error) return error.ProtocolError;
+        return null;
+    }
+
+    pub fn errorText(w: *const WebSocket) []const u8 {
+        return w.err_text[0..w.err_len];
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ HTTP + SSE
+
+/// One streaming POST; events are fed to `sink.onSse(event)` as they arrive. `cancelled()` is polled between reads
+/// so an abandoned request stops consuming (the connection is then closed, not reused).
+pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parser: *dive.sse.Parser, sink: anytype) Error!void {
+    var auth_buf: [512]u8 = undefined;
+    const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer}) catch return error.ConnectFailed;
+    const uri = std.Uri.parse(url) catch return error.ConnectFailed;
+    var req = net.client.request(.POST, uri, .{
+        .redirect_behavior = .not_allowed,
+        .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .omit, .user_agent = .{ .override = "opendive/0.4" } },
+        // Zig 0.17.1's sendHead never emits privileged_headers, so the token goes in extra_headers (redirects are off).
+        .extra_headers = &.{ .{ .name = "Accept", .value = "text/event-stream" }, .{ .name = "Authorization", .value = auth } },
+    }) catch return error.ConnectFailed;
+    defer req.deinit();
+    req.transfer_encoding = .{ .content_length = body.len };
+    // A stalled stream must not block the link thread forever: reads time out (the agent retries).
+    if (req.connection) |cn| setRecvTimeout(cn.stream_reader.stream.socket.handle, 60);
+    req.sendBodyComplete(body) catch return error.WriteFailed;
+    var redir: [1024]u8 = undefined;
+    var resp = req.receiveHead(&redir) catch return error.HandshakeFailed;
+    const st: u16 = @intFromEnum(resp.head.status);
+    var tbuf: [16 * 1024]u8 = undefined;
+    const br = resp.reader(&tbuf);
+    if (st != 200) {
+        var eb: [512]u8 = undefined;
+        const n = br.readSliceShort(&eb) catch 0;
+        sink.onHttpError(st, eb[0..n]);
+        return switch (st) {
+            401, 403 => error.Unauthorized,
+            429 => error.RateLimited,
+            500...599 => error.ServerError,
+            else => error.HttpError,
+        };
+    }
+    parser.reset();
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        if (sink.cancelled()) {
+            if (req.connection) |cn| cn.closing = true;
+            return;
+        }
+        const n = br.readSliceShort(&chunk) catch return error.ReadFailed;
+        if (n == 0) return;
+        parser.feed(chunk[0..n], sink, @TypeOf(sink.*).onSse);
+    }
+}
+
+fn setRecvTimeout(fd: std.c.fd_t, seconds: i64) void {
+    const tv: std.c.timeval = .{ .sec = @intCast(seconds), .usec = 0 };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(std.c.timeval));
+}
