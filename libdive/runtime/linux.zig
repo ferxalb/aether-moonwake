@@ -1,4 +1,4 @@
-//! Linux platform adapter in Zig over runtime/linux_pal.c (X11/XTest/XShape + AT-SPI 2).
+//! Linux platform adapter in Zig over runtime/linux_pal.c (X11/XDamage/XComposite/XTest/XShape + AT-SPI 2 + Portals).
 //! Provides the exact same runtime interface as mac.zig so the CLI, MCP, service and tests
 //! share one production Zig runtime.
 const std = @import("std");
@@ -7,6 +7,29 @@ const sync = @import("sync.zig");
 
 const OdlX11 = opaque {};
 const OdlAx = opaque {};
+const OdlX11Mon = opaque {};
+
+pub const OdlRect = extern struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+};
+
+pub const OdlWinInfo = extern struct {
+    window_id: u64 = 0,
+    pid: i32 = 0,
+    flags: u32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    z: u16 = 0,
+    title_len: u8 = 0,
+    app_len: u8 = 0,
+    title: [128]u8 = undefined,
+    app: [64]u8 = undefined,
+};
 
 const OdlAxNode = extern struct {
     id: u64,
@@ -22,6 +45,49 @@ const OdlAxNode = extern struct {
     value: [96]u8,
     value_len: u8,
     actionable: u8,
+    win_idx: u8,
+};
+
+pub const OdlAxWin = extern struct {
+    window_id: u64 = 0,
+    pid: i32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    node_start: u32 = 0,
+    node_count: u32 = 0,
+    active: u8 = 0,
+    app_len: u8 = 0,
+    title_len: u8 = 0,
+    app: [64]u8 = undefined,
+    title: [128]u8 = undefined,
+};
+
+pub const Capabilities = extern struct {
+    /// 0=headless, 1=x11, 2=xwayland, 3=wayland
+    session_type: u32 = 0,
+    x11_available: u8 = 0,
+    xdamage: u8 = 0,
+    xcomposite: u8 = 0,
+    xtest: u8 = 0,
+    xshape: u8 = 0,
+    atspi_bus: u8 = 0,
+    atspi_events: u8 = 0,
+    portal_desktop: u8 = 0,
+    portal_screencast: u8 = 0,
+    portal_remote_desktop: u8 = 0,
+    portal_screenshot: u8 = 0,
+    pipewire_runtime: u8 = 0,
+
+    pub fn sessionName(c: Capabilities) []const u8 {
+        return switch (c.session_type) {
+            1 => "x11",
+            2 => "xwayland",
+            3 => "wayland",
+            else => "headless",
+        };
+    }
 };
 
 extern fn odl_x11_open(enable_overlay: c_int) ?*OdlX11;
@@ -29,7 +95,11 @@ extern fn odl_x11_close(c: ?*OdlX11) void;
 extern fn odl_x11_display_size(c: ?*const OdlX11, w: *u32, h: *u32) void;
 extern fn odl_overlay_update(c: ?*OdlX11, visible: c_int, x: c_int, y: c_int, click_pulse: c_int) void;
 extern fn odl_capture_bgra(c: ?*OdlX11, dst: [*]u8, model_w: u32, model_h: u32) c_int;
+extern fn odl_capture_region_bgra(c: ?*OdlX11, rx: i32, ry: i32, rw: i32, rh: i32, dst: [*]u8, dst_w: u32, dst_h: u32) c_int;
+extern fn odl_capture_window_bgra(c: ?*OdlX11, win_id: u64, dst: [*]u8, max_w: u32, max_h: u32, out_w: *u32, out_h: *u32) c_int;
+extern fn odl_encode_png_bgra(bgra: [*]const u8, stride: u32, rw: u32, rh: u32, scratch: [*]u8, scratch_cap: usize, out: [*]u8, out_cap: usize) usize;
 extern fn odl_active_window(c: ?*OdlX11, win_id: *u64, pid: *i32) c_int;
+extern fn odl_list_windows(c: ?*OdlX11, out: [*]OdlWinInfo, cap: usize, out_active_id: *u64) usize;
 extern fn odl_query_pointer(c: ?*OdlX11, rx: *i32, ry: *i32, mask: *u32, win_id: *u64, pid: *i32) c_int;
 extern fn odl_query_keymap(c: ?*OdlX11, out_keys: *[32]u8) c_int;
 extern fn odl_escape_pressed(c: ?*OdlX11, keys: *const [32]u8) c_int;
@@ -39,25 +109,30 @@ extern fn odl_bg_scroll(c: ?*OdlX11, win_id: u64, rx: i32, ry: i32, dx: i32, dy:
 extern fn odl_bg_key(c: ?*OdlX11, win_id: u64, keysym: u32, mods: u32) c_int;
 extern fn odl_fg_move(c: ?*OdlX11, x: i32, y: i32) void;
 extern fn odl_fg_click(c: ?*OdlX11, x: i32, y: i32, button: u32, count: u32) void;
+extern fn odl_fg_scroll(c: ?*OdlX11, x: i32, y: i32, dx: i32, dy: i32) void;
 extern fn odl_fg_key(c: ?*OdlX11, keysym: u32, mods: u32) void;
+
+extern fn odl_mon_open() ?*OdlX11Mon;
+extern fn odl_mon_wake(m: ?*OdlX11Mon) void;
+extern fn odl_mon_close(m: ?*OdlX11Mon) void;
+extern fn odl_mon_poll(m: ?*OdlX11Mon, timeout_ms: c_int, out_rects: [*]OdlRect, max_rects: usize, out_n_rects: *usize, out_win_changed: *c_int) c_int;
 
 extern fn odl_ax_create() ?*OdlAx;
 extern fn odl_ax_destroy(a: ?*OdlAx) void;
-extern fn odl_ax_snapshot(
+extern fn odl_ax_pump_events(a: ?*OdlAx, out_flags: *u32, out_pid: *i32) u32;
+extern fn odl_ax_snapshot_multi(
     a: ?*OdlAx,
     target_pid: i32,
     target_title: ?[*:0]const u8,
-    out: [*]OdlAxNode,
-    cap: usize,
-    out_pid: *i32,
-    out_win_id: *u64,
-    app_buf: [*]u8,
-    app_len: *u8,
-    title_buf: [*]u8,
-    title_len: *u8,
+    out_nodes: [*]OdlAxNode,
+    node_cap: usize,
+    out_wins: [*]OdlAxWin,
+    win_cap: usize,
+    out_n_wins: *usize,
 ) usize;
 extern fn odl_ax_press(a: ?*OdlAx, id: u64) c_int;
 extern fn odl_ax_set_value(a: ?*OdlAx, id: u64, text: [*]const u8, len: usize) c_int;
+extern fn odl_probe_capabilities(out: *Capabilities) void;
 
 pub const opendive_tag: i64 = 0x0D17E_0000_0000;
 
@@ -109,12 +184,13 @@ pub const Display = struct {
     }
 };
 
-// ------------------------------------------------------------------------------------------------ capture + PNG
+// ------------------------------------------------------------------------------------------------ capture + compressed PNG
 
 pub const Capturer = struct {
     display: Display,
     x11: ?*OdlX11 = null,
     bufs: [2][]align(64) u8,
+    png_scratch: []u8,
     cur: u1 = 0,
     have_prev: bool = false,
     stride: u32,
@@ -124,10 +200,12 @@ pub const Capturer = struct {
     pub fn init(gpa: std.mem.Allocator, display: Display) !Capturer {
         const stride = display.model_w * 4;
         const enable_overlay: c_int = if (std.c.getenv("OPENDIVE_CURSOR_OVERLAY") != null) 1 else 0;
+        const scratch_len = (1 + @as(usize, display.model_w) * 3) * @as(usize, display.model_h);
         var c: Capturer = .{
             .display = display,
             .x11 = odl_x11_open(enable_overlay),
             .bufs = undefined,
+            .png_scratch = try gpa.alloc(u8, scratch_len),
             .stride = stride,
         };
         for (0..2) |i| {
@@ -152,6 +230,33 @@ pub const Capturer = struct {
         c.cur = next;
         c.frames += 1;
         c.last_capture_ns = sync.now();
+    }
+
+    /// Targeted screen region capture into `dst` (model-space rect -> scaled BGRA). Avoids full-screen capture.
+    pub fn captureRegion(c: *Capturer, r: dive.abi.Rect, dst: []u8) ?struct { w: u32, h: u32 } {
+        const x11 = c.x11 orelse return null;
+        if (r.w <= 0 or r.h <= 0) return null;
+        const p0 = c.display.toPoint(r.x, r.y);
+        const p1 = c.display.toPoint(r.x + r.w, r.y + r.h);
+        const rx: i32 = @intFromFloat(@floor(p0.x));
+        const ry: i32 = @intFromFloat(@floor(p0.y));
+        const rw: i32 = @max(1, @as(i32, @intFromFloat(@ceil(p1.x))) - rx);
+        const rh: i32 = @max(1, @as(i32, @intFromFloat(@ceil(p1.y))) - ry);
+        const dw: u32 = @intCast(r.w);
+        const dh: u32 = @intCast(r.h);
+        if (@as(usize, dw) * dh * 4 > dst.len) return null;
+        if (odl_capture_region_bgra(x11, rx, ry, rw, rh, dst.ptr, dw, dh) == 0) return null;
+        return .{ .w = dw, .h = dh };
+    }
+
+    /// Window-specific capture via XComposite offscreen pixmap (with root-clip fallback).
+    pub fn captureWindow(c: *Capturer, win_id: u64, dst: []u8, max_w: u32, max_h: u32) ?struct { w: u32, h: u32 } {
+        const x11 = c.x11 orelse return null;
+        if (@as(usize, max_w) * max_h * 4 > dst.len) return null;
+        var ow: u32 = 0;
+        var oh: u32 = 0;
+        if (odl_capture_window_bgra(x11, win_id, dst.ptr, max_w, max_h, &ow, &oh) == 0) return null;
+        return .{ .w = ow, .h = oh };
     }
 
     pub fn synthetic(c: *Capturer, version: u32) void {
@@ -182,111 +287,61 @@ pub const Capturer = struct {
     pub const Format = enum { jpeg, png };
     pub const default_mime = "image/png";
 
-    /// Pure-Zig uncompressed-zlib PNG encoder (zero external codec dependencies; valid image/png).
+    /// Zlib-compressed PNG encoder with Sub filter (reuses pre-allocated scratch; 0 steady-state allocs).
     pub fn encode(c: *Capturer, _: Format, _: f32, out: []u8) ?[]u8 {
-        return encodePngBgra(c.bufs[c.cur], c.display.model_w, c.display.model_h, out);
+        const n = odl_encode_png_bgra(c.bufs[c.cur].ptr, c.stride, c.display.model_w, c.display.model_h, c.png_scratch.ptr, c.png_scratch.len, out.ptr, out.len);
+        return if (n > 0) out[0..n] else null;
+    }
+
+    /// Encode a clipped sub-rectangle of the current frame as compressed PNG.
+    pub fn encodeRegion(c: *Capturer, r: dive.abi.Rect, out: []u8) ?[]u8 {
+        const x0: u32 = @intCast(std.math.clamp(r.x, 0, @as(i32, @intCast(c.display.model_w))));
+        const y0: u32 = @intCast(std.math.clamp(r.y, 0, @as(i32, @intCast(c.display.model_h))));
+        const x1: u32 = @intCast(std.math.clamp(r.x + @max(r.w, 0), 0, @as(i32, @intCast(c.display.model_w))));
+        const y1: u32 = @intCast(std.math.clamp(r.y + @max(r.h, 0), 0, @as(i32, @intCast(c.display.model_h))));
+        if (x1 <= x0 or y1 <= y0) return null;
+        const base = c.bufs[c.cur][@as(usize, y0) * c.stride + @as(usize, x0) * 4 ..];
+        const n = odl_encode_png_bgra(base.ptr, c.stride, x1 - x0, y1 - y0, c.png_scratch.ptr, c.png_scratch.len, out.ptr, out.len);
+        return if (n > 0) out[0..n] else null;
     }
 };
 
-fn encodePngBgra(bgra: []const u8, w: u32, h: u32, out: []u8) ?[]u8 {
-    var pos: usize = 0;
-    const sig = "\x89PNG\r\n\x1a\n";
-    if (out.len < 128) return null;
-    @memcpy(out[0..8], sig);
-    pos = 8;
+// ------------------------------------------------------------------------------------------------ X11 event monitor (XDamage + windows)
 
-    // IHDR: width, height, bit_depth=8, color_type=2 (RGB), compression=0, filter=0, interlace=0
-    var ihdr: [13]u8 = undefined;
-    std.mem.writeInt(u32, ihdr[0..4], w, .big);
-    std.mem.writeInt(u32, ihdr[4..8], h, .big);
-    ihdr[8] = 8;
-    ihdr[9] = 2;
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
-    pos = writeChunk(out, pos, "IHDR", &ihdr) orelse return null;
+pub const Monitor = struct {
+    raw: ?*OdlX11Mon = null,
+    x11: ?*OdlX11 = null,
 
-    // IDAT: zlib header (0x78 0x01) + stored deflate blocks + adler32
-    const row_bytes: usize = 1 + @as(usize, w) * 3;
-    const raw_total: usize = row_bytes * @as(usize, h);
-    const max_block: usize = 65535;
-    const n_blocks: usize = (raw_total + max_block - 1) / max_block;
-    const idat_len: usize = 2 + raw_total + n_blocks * 5 + 4;
-    if (pos + 12 + idat_len + 12 > out.len) return null;
-
-    const len_pos = pos;
-    std.mem.writeInt(u32, out[pos..][0..4], @intCast(idat_len), .big);
-    pos += 4;
-    const crc_start = pos;
-    @memcpy(out[pos..][0..4], "IDAT");
-    pos += 4;
-    out[pos] = 0x78;
-    out[pos + 1] = 0x01;
-    pos += 2;
-
-    var adler_a: u32 = 1;
-    var adler_b: u32 = 0;
-    var raw_idx: usize = 0;
-    var block_rem: usize = 0;
-
-    for (0..h) |y| {
-        const src_row = bgra[y * @as(usize, w) * 4 ..];
-        var col: usize = 0;
-        while (col < row_bytes) {
-            if (block_rem == 0) {
-                const left = raw_total - raw_idx;
-                const bsz: u16 = @intCast(@min(left, max_block));
-                const bfinal: u8 = if (left <= max_block) 1 else 0;
-                out[pos] = bfinal;
-                std.mem.writeInt(u16, out[pos + 1 ..][0..2], bsz, .little);
-                std.mem.writeInt(u16, out[pos + 3 ..][0..2], ~bsz, .little);
-                pos += 5;
-                block_rem = bsz;
-            }
-            const byte: u8 = if (col == 0) 0 else blk: {
-                const px = (col - 1) / 3;
-                const ch = (col - 1) % 3;
-                // BGRA -> RGB
-                break :blk src_row[px * 4 + (2 - ch)];
-            };
-            out[pos] = byte;
-            pos += 1;
-            adler_a = (adler_a + byte) % 65521;
-            adler_b = (adler_b + adler_a) % 65521;
-            col += 1;
-            raw_idx += 1;
-            block_rem -= 1;
-        }
+    pub fn open() Monitor {
+        return .{ .raw = odl_mon_open(), .x11 = odl_x11_open(0) };
     }
-    const adler: u32 = (adler_b << 16) | adler_a;
-    std.mem.writeInt(u32, out[pos..][0..4], adler, .big);
-    pos += 4;
-    _ = len_pos;
-    const crc = std.hash.Crc32.hash(out[crc_start..pos]);
-    std.mem.writeInt(u32, out[pos..][0..4], crc, .big);
-    pos += 4;
 
-    pos = writeChunk(out, pos, "IEND", &.{}) orelse return null;
-    return out[0..pos];
-}
-
-fn writeChunk(out: []u8, pos_in: usize, tag: *const [4]u8, data: []const u8) ?usize {
-    if (pos_in + 12 + data.len > out.len) return null;
-    var pos = pos_in;
-    std.mem.writeInt(u32, out[pos..][0..4], @intCast(data.len), .big);
-    pos += 4;
-    const crc_start = pos;
-    @memcpy(out[pos..][0..4], tag);
-    pos += 4;
-    if (data.len > 0) {
-        @memcpy(out[pos..][0..data.len], data);
-        pos += data.len;
+    pub fn active(m: *const Monitor) bool {
+        return m.raw != null;
     }
-    const crc = std.hash.Crc32.hash(out[crc_start..pos]);
-    std.mem.writeInt(u32, out[pos..][0..4], crc, .big);
-    pos += 4;
-    return pos;
-}
+
+    pub fn wake(m: *Monitor) void {
+        odl_mon_wake(m.raw);
+    }
+
+    pub fn close(m: *Monitor) void {
+        odl_mon_close(m.raw);
+        odl_x11_close(m.x11);
+        m.raw = null;
+        m.x11 = null;
+    }
+
+    pub fn poll(m: *Monitor, timeout_ms: i32, out_rects: []OdlRect) struct { n_rects: usize, win_changed: bool } {
+        var nr: usize = 0;
+        var wc: c_int = 0;
+        _ = odl_mon_poll(m.raw, timeout_ms, out_rects.ptr, out_rects.len, &nr, &wc);
+        return .{ .n_rects = nr, .win_changed = wc != 0 };
+    }
+
+    pub fn listWindows(m: *Monitor, out: []OdlWinInfo, active_id: *u64) usize {
+        return odl_list_windows(m.x11, out.ptr, out.len, active_id);
+    }
+};
 
 // ------------------------------------------------------------------------------------------------ input
 
@@ -314,19 +369,20 @@ pub const Input = struct {
     }
 
     pub fn bgKey(in: *const Input, window_id: u64, code: u16, mods: u32) bool {
-        return odl_bg_key(in.x11, window_id, macCodeToKeysym(code), mods) != 0;
+        const ks = macCodeToKeysym(code);
+        if (ks == 0) return false;
+        return odl_bg_key(in.x11, window_id, ks, mods) != 0;
     }
 
     pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8) bool {
         var ok = true;
         for (text) |ch| {
-            const ks: u32 = switch (ch) {
-                '\n', '\r' => 0xFF0D,
-                '\t' => 0xFF09,
-                else => ch,
-            };
-            const mods: u32 = if (ch >= 'A' and ch <= 'Z') 2 else 0;
-            if (odl_bg_key(in.x11, window_id, ks, mods) == 0) ok = false;
+            const ks = asciiToKeysym(ch);
+            if (ks == 0) {
+                ok = false;
+                continue;
+            }
+            if (odl_bg_key(in.x11, window_id, ks, 0) == 0) ok = false;
         }
         return ok;
     }
@@ -339,41 +395,115 @@ pub const Input = struct {
     }
 
     pub fn scroll(in: *const Input, p: Point, dx: i32, dy: i32, _: i64) void {
-        var win_id: u64 = 0;
-        var pid: i32 = 0;
-        _ = odl_active_window(in.x11, &win_id, &pid);
-        _ = odl_bg_scroll(in.x11, win_id, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy);
+        odl_fg_scroll(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy);
     }
 
     pub fn key(in: *const Input, code: u16, mods: u32, _: i64) void {
-        odl_fg_key(in.x11, macCodeToKeysym(code), mods);
+        const ks = macCodeToKeysym(code);
+        if (ks != 0) odl_fg_key(in.x11, ks, mods);
     }
 
     pub fn typeText(in: *const Input, text: []const u8, _: i64) void {
         for (text) |ch| {
-            const ks: u32 = switch (ch) {
-                '\n', '\r' => 0xFF0D,
-                '\t' => 0xFF09,
-                else => ch,
-            };
-            const mods: u32 = if (ch >= 'A' and ch <= 'Z') 2 else 0;
-            odl_fg_key(in.x11, ks, mods);
+            const ks = asciiToKeysym(ch);
+            if (ks != 0) odl_fg_key(in.x11, ks, 0);
         }
     }
 };
 
-fn macCodeToKeysym(code: u16) u32 {
+pub fn asciiToKeysym(ch: u8) u32 {
+    return switch (ch) {
+        '\n', '\r' => 0xFF0D, // XK_Return
+        '\t' => 0xFF09, // XK_Tab
+        0x08 => 0xFF08, // XK_BackSpace
+        0x1B => 0xFF1B, // XK_Escape
+        0x20...0x7E => ch, // X11 Latin-1 KeySyms match ASCII 0x20..0x7E directly; Shift handled by keysym_needs_shift
+        else => 0,
+    };
+}
+
+/// Complete mapping from portable virtual key codes (src/keys.zig & src/intent.zig) to X11 KeySyms.
+pub fn macCodeToKeysym(code: u16) u32 {
     return switch (code) {
+        // Control & navigation
         0x24 => 0xFF0D, // Return
         0x30 => 0xFF09, // Tab
         0x31 => 0x0020, // Space
         0x33 => 0xFF08, // BackSpace
+        0x75 => 0xFFFF, // Delete (ForwardDelete)
         0x35 => 0xFF1B, // Escape
         0x7B => 0xFF51, // Left
         0x7C => 0xFF53, // Right
         0x7D => 0xFF54, // Down
         0x7E => 0xFF52, // Up
-        else => code,
+        0x73 => 0xFF50, // Home
+        0x77 => 0xFF57, // End
+        0x74 => 0xFF55, // Page_Up
+        0x79 => 0xFF56, // Page_Down
+        // Function keys
+        0x7A => 0xFFBE, // F1
+        0x78 => 0xFFBF, // F2
+        0x63 => 0xFFC0, // F3
+        0x76 => 0xFFC1, // F4
+        0x60 => 0xFFC2, // F5
+        0x61 => 0xFFC3, // F6
+        0x62 => 0xFFC4, // F7
+        0x64 => 0xFFC5, // F8
+        0x65 => 0xFFC6, // F9
+        0x6D => 0xFFC7, // F10
+        0x67 => 0xFFC8, // F11
+        0x6F => 0xFFC9, // F12
+        // Letters a..z
+        0x00 => 'a',
+        0x0B => 'b',
+        0x08 => 'c',
+        0x02 => 'd',
+        0x0E => 'e',
+        0x03 => 'f',
+        0x05 => 'g',
+        0x04 => 'h',
+        0x22 => 'i',
+        0x26 => 'j',
+        0x28 => 'k',
+        0x25 => 'l',
+        0x2E => 'm',
+        0x2D => 'n',
+        0x1F => 'o',
+        0x23 => 'p',
+        0x0C => 'q',
+        0x0F => 'r',
+        0x01 => 's',
+        0x11 => 't',
+        0x20 => 'u',
+        0x09 => 'v',
+        0x0D => 'w',
+        0x07 => 'x',
+        0x10 => 'y',
+        0x06 => 'z',
+        // Digits 0..9
+        0x1D => '0',
+        0x12 => '1',
+        0x13 => '2',
+        0x14 => '3',
+        0x15 => '4',
+        0x17 => '5',
+        0x16 => '6',
+        0x1A => '7',
+        0x1C => '8',
+        0x19 => '9',
+        // Punctuation
+        0x1B => '-',
+        0x18 => '=',
+        0x21 => '[',
+        0x1E => ']',
+        0x29 => ';',
+        0x27 => '\'',
+        0x2B => ',',
+        0x2F => '.',
+        0x2C => '/',
+        0x2A => '\\',
+        0x32 => '`',
+        else => 0,
     };
 }
 
@@ -394,6 +524,15 @@ pub const Role = struct {
     pub const group: u32 = 12;
     pub const tab: u32 = 13;
     pub const secure_field: u32 = 14;
+    pub const list_item: u32 = 15;
+    pub const cell: u32 = 16;
+    pub const slider: u32 = 17;
+    pub const spin_button: u32 = 18;
+    pub const menu: u32 = 19;
+    pub const toolbar: u32 = 20;
+    pub const image: u32 = 21;
+    pub const tree_item: u32 = 22;
+    pub const dialog: u32 = 23;
     pub const other: u32 = 0;
 };
 
@@ -418,12 +557,17 @@ pub const Node = struct {
     value: [96]u8,
     value_len: u8,
     actionable: bool,
+    win_idx: u8 = 0,
 };
+
+pub const max_ax_wins = 8;
 
 pub const Ax = struct {
     raw: ?*OdlAx = null,
     tmp: []OdlAxNode,
     nodes: []Node,
+    wins: [max_ax_wins]OdlAxWin = @splat(.{}),
+    n_wins: usize = 0,
     n: usize = 0,
     pid: i32 = 0,
     window_id: u64 = 0,
@@ -457,23 +601,44 @@ pub const Ax = struct {
         @memcpy(a.target_title[0..n], title[0..n]);
     }
 
+    /// Non-blocking drain of subscribed AT-SPI 2 events on the AX thread.
+    pub fn pumpEvents(a: *Ax) struct { count: u32, flags: u32, pid: i32 } {
+        var flags: u32 = 0;
+        var pid: i32 = 0;
+        const cnt = odl_ax_pump_events(a.raw, &flags, &pid);
+        return .{ .count = cnt, .flags = flags, .pid = pid };
+    }
+
     pub fn snapshot(a: *Ax, _: u64) !void {
         a.n = 0;
+        a.n_wins = 0;
         a.timed_out = false;
         const tptr: ?[*:0]const u8 = if (a.target_title[0] != 0) @ptrCast(&a.target_title) else null;
-        const cnt = odl_ax_snapshot(
+        var nw: usize = 0;
+        const cnt = odl_ax_snapshot_multi(
             a.raw,
             a.target_pid,
             tptr,
             a.tmp.ptr,
             a.tmp.len,
-            &a.pid,
-            &a.window_id,
-            &a.app_name,
-            &a.app_name_len,
-            &a.window_title,
-            &a.window_title_len,
+            &a.wins,
+            max_ax_wins,
+            &nw,
         );
+        a.n_wins = nw;
+        if (nw > 0) {
+            a.pid = a.wins[0].pid;
+            a.window_id = a.wins[0].window_id;
+            a.app_name_len = a.wins[0].app_len;
+            @memcpy(a.app_name[0..a.app_name_len], a.wins[0].app[0..a.app_name_len]);
+            a.window_title_len = a.wins[0].title_len;
+            @memcpy(a.window_title[0..a.window_title_len], a.wins[0].title[0..a.window_title_len]);
+        } else {
+            a.pid = 0;
+            a.window_id = 0;
+            a.app_name_len = 0;
+            a.window_title_len = 0;
+        }
         for (a.tmp[0..cnt], 0..) |nd, i| {
             a.nodes[i] = .{
                 .id = nd.id,
@@ -489,6 +654,7 @@ pub const Ax = struct {
                 .value = nd.value,
                 .value_len = nd.value_len,
                 .actionable = nd.actionable != 0,
+                .win_idx = nd.win_idx,
             };
         }
         a.n = cnt;
@@ -615,7 +781,35 @@ pub const Tap = struct {
     }
 };
 
-// ------------------------------------------------------------------------------------------------ helpers
+// ------------------------------------------------------------------------------------------------ capabilities & helpers
+
+pub fn probeCapabilities() Capabilities {
+    var caps: Capabilities = .{};
+    odl_probe_capabilities(&caps);
+    return caps;
+}
+
+pub fn formatCapabilitiesJson(buf: []u8) []const u8 {
+    const c = probeCapabilities();
+    return std.fmt.bufPrint(buf,
+        \\{{"os":"linux","session":"{s}","x11":{},"xdamage":{},"xcomposite":{},"xtest":{},"xshape":{},"atspi_bus":{},"atspi_events":{},"portal_desktop":{},"portal_screencast":{},"portal_remote_desktop":{},"portal_screenshot":{},"pipewire_runtime":{},"window_capture":"{s}","compression":"zlib-png"}}
+    , .{
+        c.sessionName(),
+        c.x11_available != 0,
+        c.xdamage != 0,
+        c.xcomposite != 0,
+        c.xtest != 0,
+        c.xshape != 0,
+        c.atspi_bus != 0,
+        c.atspi_events != 0,
+        c.portal_desktop != 0,
+        c.portal_screencast != 0,
+        c.portal_remote_desktop != 0,
+        c.portal_screenshot != 0,
+        c.pipewire_runtime != 0,
+        if (c.xcomposite != 0) "xcomposite" else if (c.x11_available != 0) "x11-clip" else if (c.portal_screencast != 0) "portal-screencast" else "none",
+    }) catch "{}";
+}
 
 pub fn confirmAlert(_: []const u8, _: []const u8, _: f64) bool {
     return false; // headless Linux defaults to deny unless UI/explicit confirmation approves
@@ -636,8 +830,39 @@ pub fn screenRecordingGranted() bool {
 pub fn requestScreenRecording() bool {
     return true;
 }
-pub fn openApp(_: []const u8, _: u64) bool {
-    return false;
+
+extern "c" var environ: [*:null]?[*:0]u8;
+extern "c" fn posix_spawnp(
+    pid: *std.c.pid_t,
+    file: [*:0]const u8,
+    file_actions: ?*const anyopaque,
+    attrp: ?*const anyopaque,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]u8,
+) c_int;
+
+/// Launch a Linux desktop application by command name (bounded alphanumeric/dash/underscore/dot only).
+pub fn openApp(name: []const u8, _: u64) bool {
+    const trimmed = std.mem.trim(u8, name, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > 64) return false;
+    var cmd_buf: [65]u8 = undefined;
+    var resolved: []const u8 = trimmed;
+    if (std.ascii.eqlIgnoreCase(trimmed, "calculator")) {
+        resolved = "galculator";
+    } else if (std.ascii.eqlIgnoreCase(trimmed, "textedit") or std.ascii.eqlIgnoreCase(trimmed, "editor") or std.ascii.eqlIgnoreCase(trimmed, "notepad")) {
+        resolved = "mousepad";
+    } else if (std.ascii.eqlIgnoreCase(trimmed, "chrome") or std.ascii.eqlIgnoreCase(trimmed, "chromium")) {
+        resolved = "google-chrome";
+    }
+    for (resolved) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return false;
+    }
+    @memcpy(cmd_buf[0..resolved.len], resolved);
+    cmd_buf[resolved.len] = 0;
+    const prog: [*:0]const u8 = @ptrCast(&cmd_buf);
+    const argv = [_:null]?[*:0]const u8{ prog, null };
+    var pid: std.c.pid_t = 0;
+    return posix_spawnp(&pid, prog, null, null, &argv, environ) == 0;
 }
 
 pub const Mic = struct {
@@ -654,3 +879,48 @@ pub const Mic = struct {
         return 0;
     }
 };
+
+// ------------------------------------------------------------------------------------------------ unit tests
+
+test "linux keymap covers all portable key codes" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u32, 'a'), macCodeToKeysym(0x00));
+    try testing.expectEqual(@as(u32, 's'), macCodeToKeysym(0x01));
+    try testing.expectEqual(@as(u32, 'c'), macCodeToKeysym(0x08));
+    try testing.expectEqual(@as(u32, 'v'), macCodeToKeysym(0x09));
+    try testing.expectEqual(@as(u32, 'z'), macCodeToKeysym(0x06));
+    try testing.expectEqual(@as(u32, '0'), macCodeToKeysym(0x1D));
+    try testing.expectEqual(@as(u32, '9'), macCodeToKeysym(0x19));
+    try testing.expectEqual(@as(u32, 0xFF0D), macCodeToKeysym(0x24)); // Return
+    try testing.expectEqual(@as(u32, 0xFF50), macCodeToKeysym(0x73)); // Home
+    try testing.expectEqual(@as(u32, 0xFF57), macCodeToKeysym(0x77)); // End
+    try testing.expectEqual(@as(u32, 0xFF55), macCodeToKeysym(0x74)); // PageUp
+    try testing.expectEqual(@as(u32, 0xFF56), macCodeToKeysym(0x79)); // PageDown
+    try testing.expectEqual(@as(u32, 0xFFFF), macCodeToKeysym(0x75)); // ForwardDelete
+    try testing.expectEqual(@as(u32, 0xFFBE), macCodeToKeysym(0x7A)); // F1
+    try testing.expectEqual(@as(u32, 0xFFC9), macCodeToKeysym(0x6F)); // F12
+    try testing.expectEqual(@as(u32, '!'), asciiToKeysym('!'));
+    try testing.expectEqual(@as(u32, '@'), asciiToKeysym('@'));
+}
+
+test "zlib PNG encoder compresses UI frame far smaller than raw pixels" {
+    const testing = std.testing;
+    const w: u32 = 320;
+    const h: u32 = 240;
+    const bgra = try testing.allocator.alloc(u8, w * h * 4);
+    defer testing.allocator.free(bgra);
+    @memset(bgra, 0xE8);
+    // Draw a dark button box in the center
+    var y: u32 = 80;
+    while (y < 140) : (y += 1) {
+        @memset(bgra[(y * w + 100) * 4 .. (y * w + 220) * 4], 0x30);
+    }
+    const scratch = try testing.allocator.alloc(u8, (1 + w * 3) * h);
+    defer testing.allocator.free(scratch);
+    const out = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(out);
+    const n = odl_encode_png_bgra(bgra.ptr, w * 4, w, h, scratch.ptr, scratch.len, out.ptr, out.len);
+    try testing.expect(n > 64);
+    try testing.expect(n < 4096); // >50x compression vs 230 KB uncompressed RGB!
+    try testing.expectEqualSlices(u8, "\x89PNG\r\n\x1a\n", out[0..8]);
+}

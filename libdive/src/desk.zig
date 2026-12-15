@@ -20,6 +20,8 @@ const policy = @import("policy.zig");
 const Rect = abi.Rect;
 
 pub const no_win: u16 = 0xFFFF;
+pub const no_slot: u32 = 0xFFFF_FFFF;
+pub const spatial_bands: usize = 32;
 pub const title_cap = 48;
 pub const app_cap = 32;
 
@@ -82,6 +84,10 @@ pub const Win = struct {
     /// Visible fraction in 1/1000 (not covered by windows above it).
     vis_pm: u16 = 1000,
     ax_dirty: bool = true,
+    /// Spatial band index heads (bands 0..31 + overflow band 32) for O(N/k) neighbor search.
+    y_head: [spatial_bands + 1]u32 = @splat(no_slot),
+    x_head: [spatial_bands + 1]u32 = @splat(no_slot),
+    spatial_valid: bool = false,
 };
 
 pub const Config = struct {
@@ -111,6 +117,9 @@ pub const Desk = struct {
     dup_key: []u64,
     dup_cnt: []u16,
     dup_stamp: []u32,
+    // Spatial band index next-pointers (carved from caller block; 0 heap allocs).
+    y_next: []u32,
+    x_next: []u32,
     dup_gen: u32 = 0,
     z_next: u16 = 1,
     /// Damage events applied so far (independent of whoever stamped the tile map).
@@ -145,6 +154,8 @@ pub const Desk = struct {
         dup_key: usize,
         dup_cnt: usize,
         dup_stamp: usize,
+        y_next: usize,
+        x_next: usize,
     };
 
     fn dupLen(max_nodes: u32) u32 {
@@ -174,6 +185,8 @@ pub const Desk = struct {
             .{ "dup_key", u64, dupLen(c.max_nodes) },
             .{ "dup_cnt", u16, dupLen(c.max_nodes) },
             .{ "dup_stamp", u32, dupLen(c.max_nodes) },
+            .{ "y_next", u32, c.max_nodes },
+            .{ "x_next", u32, c.max_nodes },
         }) |f| {
             off = std.mem.alignForward(usize, off, @alignOf(f[1]));
             @field(l, f[0]) = off;
@@ -208,10 +221,14 @@ pub const Desk = struct {
             .dup_key = slice(u64, base + l.dup_key, dupLen(c.max_nodes)),
             .dup_cnt = slice(u16, base + l.dup_cnt, dupLen(c.max_nodes)),
             .dup_stamp = slice(u32, base + l.dup_stamp, dupLen(c.max_nodes)),
+            .y_next = slice(u32, base + l.y_next, c.max_nodes),
+            .x_next = slice(u32, base + l.x_next, c.max_nodes),
         };
         @memset(d.nodes, .{});
         @memset(d.wins, .{});
         @memset(d.dup_stamp, 0);
+        @memset(d.y_next, no_slot);
+        @memset(d.x_next, no_slot);
         d.store.init(
             slice(elements.Element, base + l.elems, c.max_nodes),
             slice(bool, base + l.live, c.max_nodes),
@@ -577,9 +594,71 @@ pub const Desk = struct {
             n.dup_n = d.dup_cnt[ds];
             if (n.dup_n > 1) n.nflags |= NodeFlag.ambiguous_label else n.nflags &= ~NodeFlag.ambiguous_label;
         }
+        d.rebuildSpatial(slot);
         w.ax_ver = d.seq;
         w.ax_ns = now;
         w.ax_dirty = false;
+    }
+
+    /// Map coordinate `v` within `0..dim` to a spatial band index in `0..spatial_bands - 1`.
+    pub fn bandOf(v: i32, dim: u32) usize {
+        if (v <= 0) return 0;
+        const d_i64: i64 = @max(@as(i64, dim), 1);
+        const idx: i64 = @divTrunc(@as(i64, v) * @as(i64, spatial_bands), d_i64);
+        if (idx >= @as(i64, spatial_bands)) return spatial_bands - 1;
+        return @intCast(idx);
+    }
+
+    /// Rebuild the per-window Y-band and X-band linked lists of labelled non-window controls (O(window_nodes)).
+    pub fn rebuildSpatial(d: *Desk, slot: u16) void {
+        if (slot >= d.wins.len or !d.wins[slot].live) return;
+        const w = &d.wins[slot];
+        w.y_head = @splat(no_slot);
+        w.x_head = @splat(no_slot);
+        const band_h: i32 = @intCast(@max(1, (d.cfg.display_h + spatial_bands - 1) / spatial_bands));
+        const band_w: i32 = @intCast(@max(1, (d.cfg.display_w + spatial_bands - 1) / spatial_bands));
+        for (d.nodes, 0..) |*n, i| {
+            if (n.win != slot or !d.store.live[i]) continue;
+            const e = &d.store.elems[i];
+            if (e.label_len == 0 or e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) continue;
+            const s: u32 = @intCast(i);
+            const yb: usize = if (e.frame.h > band_h * 2) spatial_bands else bandOf(e.frame.y + @divTrunc(e.frame.h, 2), d.cfg.display_h);
+            d.y_next[s] = w.y_head[yb];
+            w.y_head[yb] = s;
+            const xb: usize = if (e.frame.w > band_w * 3) spatial_bands else bandOf(e.frame.x + @divTrunc(e.frame.w, 2), d.cfg.display_w);
+            d.x_next[s] = w.x_head[xb];
+            w.x_head[xb] = s;
+        }
+        w.spatial_valid = true;
+    }
+
+    /// Incremental single-element update (for live AT-SPI event updates without rebuilding the full window).
+    pub fn upsertIncremental(d: *Desk, now: u64, slot: u16, u: abi.AxUpsert) bool {
+        if (!d.upsert(now, slot, u)) return false;
+        const es = d.store.find(u.id) orelse return true;
+        const w = &d.wins[slot];
+        const e = &d.store.elems[es];
+        const n = &d.nodes[es];
+        if (w.bounds.w > 0 and w.bounds.h > 0) n.rel = relRect(w.bounds, e.frame);
+        w.ax_ver = d.seq;
+        w.ax_ns = now;
+        d.rebuildSpatial(slot);
+        return true;
+    }
+
+    /// Incremental single-element removal (for live AT-SPI children-changed:remove events).
+    pub fn removeIncremental(d: *Desk, now: u64, id: u64) bool {
+        const es = d.store.find(id) orelse return false;
+        const wslot = d.nodes[es].win;
+        d.removeSlot(es);
+        d.seq += 1;
+        if (wslot != no_win and wslot < d.wins.len and d.wins[wslot].live) {
+            d.wins[wslot].n_nodes -|= 1;
+            d.wins[wslot].ax_ver = d.seq;
+            d.wins[wslot].ax_ns = now;
+            d.rebuildSpatial(wslot);
+        }
+        return true;
     }
 
     fn dupSlot(d: *Desk, key: u64) usize {

@@ -166,6 +166,36 @@ export fn odr_status_json(h: ?*Handle, buf: ?[*]u8, cap: usize) usize {
     return s.len;
 }
 
+/// Writes platform desktop capabilities as JSON; returns the length (0 if `cap` is too small).
+export fn odr_capabilities_json(buf: ?[*]u8, cap: usize) usize {
+    const b = buf orelse return 0;
+    var tmp: [1024]u8 = undefined;
+    const s = mac.formatCapabilitiesJson(&tmp);
+    if (s.len > cap) return 0;
+    @memcpy(b[0..s.len], s);
+    return s.len;
+}
+
+/// Executes a local desktop map query or action (`map`, `find <q>`, `act press <q>`, `proc ...`).
+export fn odr_desk_exec(h: ?*Handle, cmd: ?[*]const u8, cmd_len: usize, refresh: u32, out_buf: ?[*]u8, out_cap: usize) usize {
+    const x = h orelse return 0;
+    const c = cmd orelse return 0;
+    const b = out_buf orelse return 0;
+    const s = c[0..cmd_len];
+    if (std.mem.startsWith(u8, s, "act ")) {
+        const res = x.rt.deskActRun(s[4..]);
+        const n = @min(res.len, out_cap);
+        @memcpy(b[0..n], res[0..n]);
+        return n;
+    }
+    if (std.mem.startsWith(u8, s, "proc ") and !std.mem.startsWith(u8, s, "proc list") and !std.mem.startsWith(u8, s, "proc info") and !std.mem.startsWith(u8, s, "proc drop")) {
+        const res = x.rt.deskProc(s[5..], b[0..out_cap]);
+        return res.len;
+    }
+    if (refresh != 0) _ = x.rt.deskRefresh(1500);
+    return x.rt.deskExec(s, b[0..out_cap]);
+}
+
 export fn odr_cursor_state(h: ?*Handle, out: ?*dive.abi.CursorState) i32 {
     const x = h orelse return -1;
     const o = out orelse return -1;

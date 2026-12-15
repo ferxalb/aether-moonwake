@@ -34,7 +34,7 @@ pub const max_fail_streak = 3;
 pub const compat_min_pct = 60;
 
 pub const StepKind = enum(u8) { press = 1, set_value = 2, key = 3, scroll = 4, focus = 5, select = 6 };
-pub const ExpectKind = enum(u8) { none = 0, value_changed = 1, value_is_param = 2, appears = 3, gone = 4, window_changed = 5 };
+pub const ExpectKind = enum(u8) { none = 0, value_changed = 1, value_is_param = 2, appears = 3, gone = 4, window_changed = 5, state_changed = 6, title_changed = 7 };
 
 pub const Step = struct {
     kind: StepKind = .press,
@@ -233,6 +233,9 @@ pub const Recorder = struct {
     pending_step: Step = .{},
     pre_seq: u64 = 0,
     pre_hash: u64 = 0,
+    pre_flags: u32 = 0,
+    pre_id: u64 = 0,
+    pre_title_hash: u64 = 0,
     pre_slot: u32 = 0,
     pre_dmg: u32 = 0,
     wslot: u16 = desk_mod.no_win,
@@ -273,6 +276,8 @@ pub const Recorder = struct {
         var st: Step = .{ .kind = kind, .param = param, .key = key, .scroll_dy = scroll_dy };
         if (kind == .set_value and param == 0) return error.TextNotParameterized;
         if (kind == .key and keyConsequential(key)) st.consequential = true;
+        r.pre_flags = 0;
+        r.pre_id = 0;
         if (kind != .key) {
             const e = d.elem(slot) orelse return error.NoAnchor;
             if (e.flags & abi.AxFlag.secure != 0 or e.role == 14) return error.SecureTarget;
@@ -280,6 +285,8 @@ pub const Recorder = struct {
             if (!labelPersistable(st.anchor.role)) st.anchor.label_len = st.anchor.label_len; // kept in memory; stripped on save
             if (policy.classifyRisk(e.label[0..e.label_len], abi.ActionKind.click, false) >= 2) st.consequential = true;
             r.pre_hash = e.value_hash;
+            r.pre_flags = e.flags;
+            r.pre_id = e.id;
             r.pre_slot = slot;
             r.wslot = d.nodes[slot].win;
         }
@@ -287,7 +294,10 @@ pub const Recorder = struct {
         r.pending = true;
         r.pre_seq = d.seq;
         r.pre_dmg = if (r.wslot != desk_mod.no_win) d.wins[r.wslot].damage_count else 0;
+        r.pre_title_hash = if (r.wslot != desk_mod.no_win) d.wins[r.wslot].title_hash else 0;
     }
+
+    const state_mask: u32 = abi.AxFlag.checked | abi.AxFlag.selected | abi.AxFlag.expanded | abi.AxFlag.enabled;
 
     /// Call after the action ran and the desk was refreshed. `executed_ok` is the engine's own result. The expected
     /// result is derived from what actually changed since `beginStep` (never from what was planned).
@@ -296,16 +306,28 @@ pub const Recorder = struct {
         r.pending = false;
         if (!executed_ok) return; // a failed action is not part of the procedure
         var st = r.pending_step;
-        // Prefer a value change on the target, then an element appearing, then one disappearing, then any change.
+        // Prefer a value change on the target, then state toggle, then target gone, then title change, then another
+        // element's value, then an element appearing, then window damage.
         var appeared: ?u32 = null;
         var changed_other: ?u32 = null;
         var target_changed = false;
+        var target_state_changed = false;
+        var target_gone = false;
+        if (st.kind != .key and r.pre_id != 0) {
+            if (d.store.find(r.pre_id)) |cur_slot| {
+                const ce = &d.store.elems[cur_slot];
+                if (ce.value_hash != r.pre_hash) target_changed = true;
+                if ((ce.flags & state_mask) != (r.pre_flags & state_mask)) target_state_changed = true;
+            } else {
+                target_gone = true;
+            }
+        }
+        const title_changed = r.wslot != desk_mod.no_win and d.wins[r.wslot].live and r.pre_title_hash != 0 and d.wins[r.wslot].title_hash != r.pre_title_hash;
         for (d.nodes, 0..) |*nd, i| {
             if (!d.store.live[i] or nd.win == desk_mod.no_win or (r.wslot != desk_mod.no_win and nd.win != r.wslot)) continue;
             const e = &d.store.elems[i];
             if (e.ver <= r.pre_seq) continue;
             if (e.geom_ver > r.pre_seq and appeared == null and nd.nflags & desk_mod.NodeFlag.interactive != 0 and e.label_len > 0 and e.flags & abi.AxFlag.secure == 0) appeared = @intCast(i);
-            if (st.kind != .key and i == r.pre_slot and e.value_hash != r.pre_hash) target_changed = true;
             // Only value-bearing controls: a static text whose label IS its content changes identity when it changes.
             if (i != r.pre_slot and e.value_len > 0 and changed_other == null and e.flags & abi.AxFlag.secure == 0) changed_other = @intCast(i);
         }
@@ -313,6 +335,14 @@ pub const Recorder = struct {
             st.expect = if (st.param != 0 and st.kind == .set_value) .value_is_param else .value_changed;
             st.exp_param = if (st.expect == .value_is_param) st.param else 0;
             st.exp_anchor = st.anchor;
+        } else if (target_state_changed) {
+            st.expect = .state_changed;
+            st.exp_anchor = st.anchor;
+        } else if (target_gone) {
+            st.expect = .gone;
+            st.exp_anchor = st.anchor;
+        } else if (title_changed) {
+            st.expect = .title_changed;
         } else if (changed_other) |i| {
             st.expect = .value_changed;
             st.exp_anchor = resolve.makeAnchor(d, i, null) orelse st.anchor;
@@ -393,6 +423,9 @@ pub const Runner = struct {
     have: [max_params]bool = @splat(false),
     since_seq: u64 = 0,
     pre_hash: u64 = 0,
+    pre_flags: u32 = 0,
+    pre_win: u16 = desk_mod.no_win,
+    pre_title_hash: u64 = 0,
     exp_pre_present: bool = false,
     verify_deadline: u64 = 0,
     last_fail: Fail = .none,
@@ -464,6 +497,12 @@ pub const Runner = struct {
             if (policy.classifyRisk(e.label[0..e.label_len], abi.ActionKind.click, e.flags & abi.AxFlag.secure != 0) >= 2) act.force_confirm = true;
             if (e.flags & abi.AxFlag.secure != 0) return r.fail(.anchor_suspect);
             r.pre_hash = e.value_hash;
+            r.pre_flags = e.flags;
+            r.pre_win = act.win;
+            r.pre_title_hash = if (d.win(act.win)) |w| w.title_hash else 0;
+        } else {
+            r.pre_win = d.focus_win;
+            r.pre_title_hash = if (d.win(d.focus_win)) |w| w.title_hash else 0;
         }
         if (st.kind == .set_value) {
             if (st.param == 0 or st.param > r.proc.n_params) return r.fail(.bad_param);
@@ -541,6 +580,21 @@ pub const Runner = struct {
             .gone => {
                 const res = resolve.resolveAnchor(d, &st.exp_anchor, 0, null);
                 return res.status == .missing;
+            },
+            .state_changed => {
+                const res = resolve.resolveAnchor(d, &st.exp_anchor, 0, null);
+                if (res.status != .exact and res.status != .likely) return false;
+                const e = d.elem(res.slot).?;
+                const mask: u32 = abi.AxFlag.checked | abi.AxFlag.selected | abi.AxFlag.expanded | abi.AxFlag.enabled;
+                return (e.flags & mask) != (r.pre_flags & mask) or e.ver > r.since_seq;
+            },
+            .title_changed => {
+                if (r.pre_win != desk_mod.no_win) {
+                    if (d.win(r.pre_win)) |w| {
+                        if (r.pre_title_hash != 0 and w.title_hash != r.pre_title_hash) return true;
+                    }
+                }
+                return false;
             },
         }
     }
@@ -651,7 +705,7 @@ pub fn serialize(store: *const Store, buf: []u8) ?usize {
             w.raw("\n  a");
             putAnchor(&w, &st.anchor);
             w.raw("\n");
-            if (st.expect != .none and st.expect != .window_changed) {
+            if (st.expect != .none and st.expect != .window_changed and st.expect != .title_changed) {
                 w.raw("  x");
                 putAnchor(&w, &st.exp_anchor);
                 w.raw("\n");

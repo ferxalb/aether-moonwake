@@ -62,38 +62,91 @@ const Dir = enum(u2) { left, right, above, below };
 /// roles (labels, entries, list items) over other controls.
 pub const Nbr = struct { hash: u64 = 0, text: bool = false };
 
+fn checkNeighborHoriz(d: *const Desk, slot: u32, me: *const elements.Element, f: Rect, i: u32, out: *[4]Nbr, best_gap: *[4]i64) void {
+    if (i == slot or !d.store.live[i]) return;
+    const e = &d.store.elems[i];
+    if (e.label_len == 0 or e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) return;
+    if (e.id == me.parent or e.label_hash == me.label_hash) return;
+    const g = e.frame;
+    const ov_y = @min(f.y + f.h, g.y + g.h) - @max(f.y, g.y);
+    if (ov_y * 2 < @min(f.h, g.h)) return;
+    const text = e.role == 5 or e.role == 3 or e.role == 15 or e.role == 16;
+    const gap_l: i64 = @as(i64, f.x) - (g.x + g.w);
+    if (gap_l >= -2 and ((text and !out[0].text) or (text == out[0].text and gap_l < best_gap[0]))) {
+        out[0] = .{ .hash = e.label_hash, .text = text };
+        best_gap[0] = gap_l;
+    }
+    const gap_r: i64 = @as(i64, g.x) - (f.x + f.w);
+    if (gap_r >= -2 and ((text and !out[1].text) or (text == out[1].text and gap_r < best_gap[1]))) {
+        out[1] = .{ .hash = e.label_hash, .text = text };
+        best_gap[1] = gap_r;
+    }
+}
+
+fn checkNeighborVert(d: *const Desk, slot: u32, me: *const elements.Element, f: Rect, i: u32, out: *[4]Nbr, best_gap: *[4]i64) void {
+    if (i == slot or !d.store.live[i]) return;
+    const e = &d.store.elems[i];
+    if (e.label_len == 0 or e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) return;
+    if (e.id == me.parent or e.label_hash == me.label_hash) return;
+    const g = e.frame;
+    const ov_x = @min(f.x + f.w, g.x + g.w) - @max(f.x, g.x);
+    if (ov_x * 2 < @min(f.w, g.w)) return;
+    const text = e.role == 5 or e.role == 3 or e.role == 15 or e.role == 16;
+    const gap_a: i64 = @as(i64, f.y) - (g.y + g.h);
+    if (gap_a >= -2 and ((text and !out[2].text) or (text == out[2].text and gap_a < best_gap[2]))) {
+        out[2] = .{ .hash = e.label_hash, .text = text };
+        best_gap[2] = gap_a;
+    }
+    const gap_b: i64 = @as(i64, g.y) - (f.y + f.h);
+    if (gap_b >= -2 and ((text and !out[3].text) or (text == out[3].text and gap_b < best_gap[3]))) {
+        out[3] = .{ .hash = e.label_hash, .text = text };
+        best_gap[3] = gap_b;
+    }
+}
+
 pub fn neighbors(d: *const Desk, slot: u32) [4]Nbr {
     var out: [4]Nbr = @splat(.{});
     const me = d.elem(slot) orelse return out;
     const wi = d.nodes[slot].win;
     const f = me.frame;
     var best_gap: [4]i64 = @splat(std.math.maxInt(i64));
-    for (d.nodes, 0..) |*n, i| {
-        if (i == slot or n.win != wi or !d.store.live[i]) continue;
-        const e = &d.store.elems[i];
-        if (e.label_len == 0 or e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) continue;
-        if (e.id == me.parent or e.label_hash == me.label_hash) continue; // a repeated control says nothing about this one
-        const g = e.frame;
-        const text = e.role == 5 or e.role == 3 or e.role == 15 or e.role == 16;
-        const ov_y = @min(f.y + f.h, g.y + g.h) - @max(f.y, g.y);
-        const ov_x = @min(f.x + f.w, g.x + g.w) - @max(f.x, g.x);
-        const horiz = ov_y * 2 >= @min(f.h, g.h);
-        const vert = ov_x * 2 >= @min(f.w, g.w);
-        inline for (.{ Dir.left, Dir.right, Dir.above, Dir.below }, 0..) |dir, k| {
-            const ok = if (dir == .left or dir == .right) horiz else vert;
-            if (ok) {
-                const gap: i64 = switch (dir) {
-                    .left => @as(i64, f.x) - (g.x + g.w),
-                    .right => @as(i64, g.x) - (f.x + f.w),
-                    .above => @as(i64, f.y) - (g.y + g.h),
-                    .below => @as(i64, g.y) - (f.y + f.h),
-                };
-                if (gap >= -2 and ((text and !out[k].text) or (text == out[k].text and gap < best_gap[k]))) {
-                    out[k] = .{ .hash = e.label_hash, .text = text };
-                    best_gap[k] = gap;
+    if (d.win(wi)) |w| {
+        if (w.spatial_valid) {
+            // Exact Y-band scan for left/right neighbors + overflow band
+            const y0 = Desk.bandOf(f.y, d.cfg.display_h) -| 2;
+            const y1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.y + f.h, d.cfg.display_h) + 2);
+            var yb = y0;
+            while (yb <= y1) : (yb += 1) {
+                var cur = w.y_head[yb];
+                while (cur != desk_mod.no_slot) : (cur = d.y_next[cur]) {
+                    checkNeighborHoriz(d, slot, me, f, cur, &out, &best_gap);
                 }
             }
+            var cur_yo = w.y_head[desk_mod.spatial_bands];
+            while (cur_yo != desk_mod.no_slot) : (cur_yo = d.y_next[cur_yo]) {
+                checkNeighborHoriz(d, slot, me, f, cur_yo, &out, &best_gap);
+            }
+            // Exact X-band scan for above/below neighbors + overflow band
+            const x0 = Desk.bandOf(f.x, d.cfg.display_w) -| 2;
+            const x1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.x + f.w, d.cfg.display_w) + 2);
+            var xb = x0;
+            while (xb <= x1) : (xb += 1) {
+                var cur = w.x_head[xb];
+                while (cur != desk_mod.no_slot) : (cur = d.x_next[cur]) {
+                    checkNeighborVert(d, slot, me, f, cur, &out, &best_gap);
+                }
+            }
+            var cur_xo = w.x_head[desk_mod.spatial_bands];
+            while (cur_xo != desk_mod.no_slot) : (cur_xo = d.x_next[cur_xo]) {
+                checkNeighborVert(d, slot, me, f, cur_xo, &out, &best_gap);
+            }
+            return out;
         }
+    }
+    for (d.nodes, 0..) |*n, i| {
+        if (i == slot or n.win != wi or !d.store.live[i]) continue;
+        checkNeighborHoriz(d, slot, me, f, @intCast(i), &out, &best_gap);
+        checkNeighborVert(d, slot, me, f, @intCast(i), &out, &best_gap);
     }
     return out;
 }
@@ -706,15 +759,53 @@ pub const Answer = struct {
     n: u32 = 0,
 };
 
+fn isDescendantOf(d: *const Desk, child_slot: u32, anc_slot: u32) bool {
+    const anc = d.elem(anc_slot) orelse return false;
+    var cur = (d.elem(child_slot) orelse return false).parent;
+    var depth: u8 = 0;
+    while (cur != 0 and depth < 8) : (depth += 1) {
+        if (cur == anc.id) return true;
+        const ps = d.store.find(cur) orelse return false;
+        cur = d.store.elems[ps].parent;
+    }
+    return false;
+}
+
+/// True when two hits are a Chromium-style wrapper pair (parent interactive control + child node with the same label
+/// inside the same visual frame), rather than two distinct controls.
+fn isSameControlWrapper(d: *const Desk, a: Hit, b: Hit) bool {
+    if (a.win != b.win) return false;
+    const ea = d.elem(a.slot) orelse return false;
+    const eb = d.elem(b.slot) orelse return false;
+    if (ea.label_hash != eb.label_hash) return false;
+    if (!desk_mod.intersects(ea.frame, eb.frame)) return false;
+    return isDescendantOf(d, a.slot, b.slot) or isDescendantOf(d, b.slot, a.slot);
+}
+
 /// Resolve a text query to ONE element or refuse: exact when the best hit is clearly better than the runner-up,
-/// ambiguous when two hits tie, missing when there is none. Never selects between equals.
+/// ambiguous when two distinct hits tie, missing when there is none. Never selects between distinct equals.
 pub fn resolveQuery(d: *Desk, q: *const Query) Answer {
     var hits: [8]Hit = undefined;
     const n = runQuery(d, q, &hits);
     if (n == 0) return .{ .status = .missing };
     if (n > 1 and hits[0].score == hits[1].score and q.nth == 0) {
-        // Identical score: only distinct controls make it ambiguous (the same element cannot appear twice).
-        return .{ .status = .ambiguous, .hit = hits[0], .alt = hits[1], .n = n };
+        // Deduplicate parent-child wrappers of the same visual control (e.g. Chromium link/button + inner text).
+        var best = hits[0];
+        var distinct_tie: ?Hit = null;
+        var k: u32 = 1;
+        while (k < n and hits[k].score == best.score) : (k += 1) {
+            if (isSameControlWrapper(d, best, hits[k])) {
+                // Prefer the outer interactive ancestor over its inner wrapper child.
+                if (isDescendantOf(d, best.slot, hits[k].slot)) best = hits[k];
+            } else {
+                distinct_tie = hits[k];
+                break;
+            }
+        }
+        if (distinct_tie) |alt| {
+            return .{ .status = .ambiguous, .hit = best, .alt = alt, .n = n };
+        }
+        return .{ .status = if (best.score >= 100) .exact else .likely, .hit = best, .n = 1 };
     }
     return .{ .status = if (hits[0].score >= 100) .exact else .likely, .hit = hits[0], .n = n };
 }

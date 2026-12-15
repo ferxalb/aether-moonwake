@@ -17,6 +17,7 @@ typedef struct {
     GtkWidget *entry;
     GtkWidget *view;
     GtkWidget *secret;
+    GtkWidget *status;
     int order_reversed;
     int deleted[ROWS];
     int opened[ROWS];
@@ -28,6 +29,11 @@ typedef struct {
 static App app;
 
 static void flush_state(void) {
+    if (app.status) {
+        char st[96];
+        snprintf(st, sizeof(st), "Status: %s", app.last);
+        gtk_label_set_text(GTK_LABEL(app.status), st);
+    }
     if (!app.state_file) return;
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", app.state_file);
@@ -165,6 +171,9 @@ int main(int argc, char **argv) {
     gtk_widget_set_size_request(app.view, -1, 80);
     gtk_box_pack_start(GTK_BOX(root), app.view, FALSE, FALSE, 0);
     g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(app.view)), "changed", G_CALLBACK(on_changed), NULL);
+
+    app.status = gtk_label_new("Status: none");
+    gtk_box_pack_start(GTK_BOX(root), app.status, FALSE, FALSE, 0);
 
     gtk_widget_show_all(win);
     flush_state();

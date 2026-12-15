@@ -1,5 +1,5 @@
 /*
- * Linux X11 + XDamage + XTest + XShape + AT-SPI 2 platform interop layer for OpenDive runtime.
+ * Linux X11 + XDamage + XComposite + XTest + XShape + AT-SPI 2 + D-Bus Portal platform interop layer.
  * Compiled only into the Linux runtime (never part of sans-I/O libdive.a).
  */
 #define _POSIX_C_SOURCE 200809L
@@ -9,8 +9,14 @@
 #include <X11/keysym.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
+#include <X11/extensions/Xfixes.h>
+#include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/shape.h>
 #include <atspi/atspi.h>
+#include <dbus/dbus.h>
+#include <glib.h>
+#include <zlib.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +32,14 @@ typedef struct {
     int height;
     Atom atom_active_window;
     Atom atom_wm_pid;
+    Atom atom_client_list;
+    Atom atom_client_list_stacking;
+    Atom atom_wm_name;
+    Atom atom_utf8_string;
+    int has_composite;
+    int has_damage;
+    int has_xtest;
+    int has_shape;
     /* Optional visual cursor overlay window (excluded from capture, input passthrough). */
     Window overlay_win;
     GC overlay_gc;
@@ -38,6 +52,22 @@ typedef struct {
 } odl_x11;
 
 typedef struct {
+    int32_t x, y, w, h;
+} odl_rect;
+
+typedef struct {
+    uint64_t window_id;
+    int32_t pid;
+    uint32_t flags; /* bit 0 visible, bit 3 closed */
+    int32_t x, y, w, h;
+    uint16_t z;
+    uint8_t title_len;
+    uint8_t app_len;
+    char title[128];
+    char app[64];
+} odl_win_info;
+
+typedef struct {
     uint64_t id;
     uint64_t parent;
     uint32_t role;
@@ -48,7 +78,37 @@ typedef struct {
     char value[96];
     uint8_t value_len;
     uint8_t actionable;
+    uint8_t win_idx;
 } odl_ax_node;
+
+typedef struct {
+    uint64_t window_id;
+    int32_t pid;
+    int32_t x, y, w, h;
+    uint32_t node_start;
+    uint32_t node_count;
+    uint8_t active;
+    uint8_t app_len;
+    uint8_t title_len;
+    char app[64];
+    char title[128];
+} odl_ax_win;
+
+typedef struct {
+    uint32_t session_type; /* 0=headless, 1=x11, 2=xwayland, 3=wayland */
+    uint8_t x11_available;
+    uint8_t xdamage;
+    uint8_t xcomposite;
+    uint8_t xtest;
+    uint8_t xshape;
+    uint8_t atspi_bus;
+    uint8_t atspi_events;
+    uint8_t portal_desktop;
+    uint8_t portal_screencast;
+    uint8_t portal_remote_desktop;
+    uint8_t portal_screenshot;
+    uint8_t pipewire_runtime;
+} odl_caps;
 
 /* Matches mac.Role and elements.zig role codes */
 enum {
@@ -88,6 +148,7 @@ enum {
     ODL_AX_SELECTED = 1u << 6,
     ODL_AX_EXPANDED = 1u << 7,
     ODL_AX_EDITABLE = 1u << 8,
+    ODL_AX_HAS_ACTION = 1u << 9,
     ODL_AX_FOCUSABLE = 1u << 10,
     ODL_AX_MODAL = 1u << 11
 };
@@ -96,6 +157,14 @@ static int x11_err_handler(Display *d, XErrorEvent *e) {
     (void)d;
     (void)e;
     return 0;
+}
+
+static void copy_trunc(char *dst, uint8_t *dst_len, size_t cap, const char *src) {
+    if (!src) { *dst_len = 0; return; }
+    size_t n = strlen(src);
+    if (n > cap) n = cap;
+    memcpy(dst, src, n);
+    *dst_len = (uint8_t)n;
 }
 
 odl_x11 *odl_x11_open(int enable_overlay) {
@@ -112,6 +181,17 @@ odl_x11 *odl_x11_open(int enable_overlay) {
     c->height = DisplayHeight(dpy, c->screen);
     c->atom_active_window = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
     c->atom_wm_pid = XInternAtom(dpy, "_NET_WM_PID", False);
+    c->atom_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+    c->atom_client_list_stacking = XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False);
+    c->atom_wm_name = XInternAtom(dpy, "_NET_WM_NAME", False);
+    c->atom_utf8_string = XInternAtom(dpy, "UTF8_STRING", False);
+
+    int ev_base = 0, err_base = 0, maj = 0, min = 0;
+    c->has_damage = XDamageQueryExtension(dpy, &ev_base, &err_base) ? 1 : 0;
+    c->has_composite = XCompositeQueryExtension(dpy, &ev_base, &err_base) ? 1 : 0;
+    c->has_xtest = XTestQueryExtension(dpy, &ev_base, &err_base, &maj, &min) ? 1 : 0;
+    c->has_shape = XShapeQueryExtension(dpy, &ev_base, &err_base) ? 1 : 0;
+
     c->overlay_enabled = enable_overlay;
     if (enable_overlay) {
         XSetWindowAttributes swa;
@@ -127,8 +207,9 @@ odl_x11 *odl_x11_open(int enable_overlay) {
             CopyFromParent, InputOutput, CopyFromParent,
             CWOverrideRedirect | CWSaveUnder | CWBackPixel | CWBorderPixel, &swa
         );
-        /* Input passthrough: empty ShapeInput region so human clicks pass straight through. */
-        XShapeCombineRectangles(dpy, c->overlay_win, ShapeInput, 0, 0, NULL, 0, ShapeSet, 0);
+        if (c->has_shape) {
+            XShapeCombineRectangles(dpy, c->overlay_win, ShapeInput, 0, 0, NULL, 0, ShapeSet, 0);
+        }
         c->overlay_gc = XCreateGC(dpy, c->overlay_win, 0, NULL);
         XFlush(dpy);
     }
@@ -169,17 +250,14 @@ void odl_overlay_update(odl_x11 *c, int visible, int x, int y, int click_pulse) 
     } else {
         XRaiseWindow(c->dpy, c->overlay_win);
     }
-    /* Shape the overlay window to a crisp arrow polygon (plus ring on click_pulse). */
     XPoint arrow_outer[7] = {
         {0, 0}, {0, 19}, {5, 14}, {9, 22}, {12, 20}, {8, 12}, {15, 12}
     };
     XPoint arrow_inner[7] = {
         {2, 3}, {2, 15}, {5, 12}, {9, 19}, {10, 18}, {6, 10}, {12, 10}
     };
-    /* White outline */
     XSetForeground(c->dpy, c->overlay_gc, WhitePixel(c->dpy, c->screen));
     XFillPolygon(c->dpy, c->overlay_win, c->overlay_gc, arrow_outer, 7, Nonconvex, CoordModeOrigin);
-    /* Dark pointer fill */
     XSetForeground(c->dpy, c->overlay_gc, BlackPixel(c->dpy, c->screen));
     XFillPolygon(c->dpy, c->overlay_win, c->overlay_gc, arrow_inner, 7, Nonconvex, CoordModeOrigin);
     if (click_pulse > 0) {
@@ -190,6 +268,47 @@ void odl_overlay_update(odl_x11 *c, int visible, int x, int y, int click_pulse) 
     c->overlay_x = x;
     c->overlay_y = y;
     XFlush(c->dpy);
+}
+
+/* Fast BGRA extraction helper for standard 24/32-bit TrueColor XImages, with XGetPixel fallback. */
+static void blit_ximage_scaled_bgra(XImage *img, uint8_t *dst, uint32_t dst_w, uint32_t dst_h) {
+    uint32_t sw = (uint32_t)img->width;
+    uint32_t sh = (uint32_t)img->height;
+    int fast32 = (img->bits_per_pixel == 32 && img->byte_order == LSBFirst &&
+                  img->blue_mask == 0xFF && img->green_mask == 0xFF00 && img->red_mask == 0xFF0000);
+    if (fast32 && sw == dst_w && sh == dst_h) {
+        for (uint32_t y = 0; y < dst_h; y++) {
+            const uint8_t *src = (const uint8_t *)img->data + (size_t)y * (size_t)img->bytes_per_line;
+            uint8_t *row = dst + (size_t)y * dst_w * 4;
+            memcpy(row, src, (size_t)dst_w * 4);
+            for (uint32_t x = 0; x < dst_w; x++) row[x * 4 + 3] = 0xFF;
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < dst_h; y++) {
+        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / dst_h);
+        uint8_t *row = dst + (size_t)y * dst_w * 4;
+        if (fast32) {
+            const uint8_t *srow = (const uint8_t *)img->data + (size_t)sy * (size_t)img->bytes_per_line;
+            for (uint32_t x = 0; x < dst_w; x++) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dst_w);
+                const uint8_t *sp = srow + sx * 4;
+                row[x * 4 + 0] = sp[0];
+                row[x * 4 + 1] = sp[1];
+                row[x * 4 + 2] = sp[2];
+                row[x * 4 + 3] = 0xFF;
+            }
+        } else {
+            for (uint32_t x = 0; x < dst_w; x++) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dst_w);
+                unsigned long px = XGetPixel(img, (int)sx, (int)sy);
+                row[x * 4 + 0] = (uint8_t)(px & 0xFF);
+                row[x * 4 + 1] = (uint8_t)((px >> 8) & 0xFF);
+                row[x * 4 + 2] = (uint8_t)((px >> 16) & 0xFF);
+                row[x * 4 + 3] = 0xFF;
+            }
+        }
+    }
 }
 
 /* Capture display (scaled nearest-neighbor to model_w x model_h BGRA).
@@ -207,37 +326,219 @@ int odl_capture_bgra(odl_x11 *c, uint8_t *dst, uint32_t model_w, uint32_t model_
         XFlush(c->dpy);
     }
     if (!img) return 0;
-    uint32_t sw = (uint32_t)img->width;
-    uint32_t sh = (uint32_t)img->height;
-    for (uint32_t y = 0; y < model_h; y++) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / model_h);
-        uint8_t *row = dst + (size_t)y * model_w * 4;
-        for (uint32_t x = 0; x < model_w; x++) {
-            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / model_w);
-            unsigned long px = XGetPixel(img, (int)sx, (int)sy);
-            row[x * 4 + 0] = (uint8_t)(px & 0xFF);
-            row[x * 4 + 1] = (uint8_t)((px >> 8) & 0xFF);
-            row[x * 4 + 2] = (uint8_t)((px >> 16) & 0xFF);
-            row[x * 4 + 3] = 0xFF;
-        }
-    }
+    blit_ximage_scaled_bgra(img, dst, model_w, model_h);
     XDestroyImage(img);
     return 1;
 }
 
-static int32_t get_window_pid(odl_x11 *c, Window w) {
-    if (!w || w == None) return 0;
+/* Targeted screen region capture into a caller-owned BGRA buffer (no full-screen grab). */
+int odl_capture_region_bgra(odl_x11 *c, int32_t rx, int32_t ry, int32_t rw, int32_t rh, uint8_t *dst, uint32_t dst_w, uint32_t dst_h) {
+    if (!c || !c->dpy || !dst || rw <= 0 || rh <= 0 || dst_w == 0 || dst_h == 0) return 0;
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rx + rw > c->width) rw = c->width - rx;
+    if (ry + rh > c->height) rh = c->height - ry;
+    if (rw <= 0 || rh <= 0) return 0;
+    XImage *img = XGetImage(c->dpy, c->root, rx, ry, (unsigned int)rw, (unsigned int)rh, AllPlanes, ZPixmap);
+    if (!img) return 0;
+    blit_ximage_scaled_bgra(img, dst, dst_w, dst_h);
+    XDestroyImage(img);
+    return 1;
+}
+
+/* Window-specific capture via XComposite (offscreen pixmap when supported) with root-clip fallback. */
+int odl_capture_window_bgra(odl_x11 *c, uint64_t win_id, uint8_t *dst, uint32_t max_w, uint32_t max_h, uint32_t *out_w, uint32_t *out_h) {
+    if (!c || !c->dpy || !win_id || !dst || max_w == 0 || max_h == 0) return 0;
+    Window w = (Window)win_id;
+    XWindowAttributes attr;
+    if (!XGetWindowAttributes(c->dpy, w, &attr) || attr.map_state != IsViewable || attr.width <= 0 || attr.height <= 0) {
+        return 0;
+    }
+    uint32_t tw = (uint32_t)attr.width;
+    uint32_t th = (uint32_t)attr.height;
+    if (tw > max_w) {
+        th = (uint32_t)((uint64_t)th * max_w / tw);
+        tw = max_w;
+    }
+    if (th > max_h) {
+        tw = (uint32_t)((uint64_t)tw * max_h / th);
+        th = max_h;
+    }
+    if (tw == 0) tw = 1;
+    if (th == 0) th = 1;
+
+    XImage *img = NULL;
+    if (c->has_composite) {
+        XCompositeRedirectWindow(c->dpy, w, CompositeRedirectAutomatic);
+        XSync(c->dpy, False);
+        Pixmap pm = XCompositeNameWindowPixmap(c->dpy, w);
+        if (pm != None) {
+            img = XGetImage(c->dpy, pm, 0, 0, (unsigned int)attr.width, (unsigned int)attr.height, AllPlanes, ZPixmap);
+            XFreePixmap(c->dpy, pm);
+        }
+    }
+    if (!img) {
+        Window child = None;
+        int rx = 0, ry = 0;
+        if (!XTranslateCoordinates(c->dpy, w, c->root, 0, 0, &rx, &ry, &child)) return 0;
+        int rw = attr.width, rh = attr.height;
+        if (rx < 0) { rw += rx; rx = 0; }
+        if (ry < 0) { rh += ry; ry = 0; }
+        if (rx + rw > c->width) rw = c->width - rx;
+        if (ry + rh > c->height) rh = c->height - ry;
+        if (rw <= 0 || rh <= 0) return 0;
+        img = XGetImage(c->dpy, c->root, rx, ry, (unsigned int)rw, (unsigned int)rh, AllPlanes, ZPixmap);
+    }
+    if (!img) return 0;
+    blit_ximage_scaled_bgra(img, dst, tw, th);
+    XDestroyImage(img);
+    *out_w = tw;
+    *out_h = th;
+    return 1;
+}
+
+/* ---- Real zlib-compressed PNG encoder with Sub filter (caller-provided reusable buffers) ---- */
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xFF);
+}
+
+static size_t png_write_chunk(uint8_t *out, size_t cap, size_t pos, const char tag[4], const uint8_t *data, size_t len) {
+    if (pos + 12 + len > cap) return 0;
+    put_be32(out + pos, (uint32_t)len);
+    pos += 4;
+    size_t crc_start = pos;
+    memcpy(out + pos, tag, 4);
+    pos += 4;
+    if (len > 0) {
+        memcpy(out + pos, data, len);
+        pos += len;
+    }
+    uLong c = crc32(0L, Z_NULL, 0);
+    c = crc32(c, out + crc_start, (uInt)(4 + len));
+    put_be32(out + pos, (uint32_t)c);
+    pos += 4;
+    return pos;
+}
+
+/* Encodes BGRA region (rw x rh at stride) as zlib-compressed RGB PNG with Sub filter.
+ * Uses `scratch` (needs at least (1 + rw * 3) * rh bytes) for filtered scanlines. Returns PNG length or 0. */
+size_t odl_encode_png_bgra(
+    const uint8_t *bgra,
+    uint32_t stride,
+    uint32_t rw,
+    uint32_t rh,
+    uint8_t *scratch,
+    size_t scratch_cap,
+    uint8_t *out,
+    size_t out_cap
+) {
+    if (!bgra || !scratch || !out || rw == 0 || rh == 0 || out_cap < 128) return 0;
+    size_t row_bytes = 1 + (size_t)rw * 3;
+    size_t raw_len = row_bytes * (size_t)rh;
+    if (raw_len > scratch_cap) return 0;
+
+    /* Apply PNG Sub filter (type 1): UI screenshots compress 10x-40x smaller with zlib level 3. */
+    for (uint32_t y = 0; y < rh; y++) {
+        const uint8_t *src = bgra + (size_t)y * stride;
+        uint8_t *dst = scratch + (size_t)y * row_bytes;
+        dst[0] = 1; /* Sub filter */
+        uint8_t pr = 0, pg = 0, pb = 0;
+        for (uint32_t x = 0; x < rw; x++) {
+            uint8_t b = src[x * 4 + 0];
+            uint8_t g = src[x * 4 + 1];
+            uint8_t r = src[x * 4 + 2];
+            dst[1 + x * 3 + 0] = (uint8_t)(r - pr);
+            dst[1 + x * 3 + 1] = (uint8_t)(g - pg);
+            dst[1 + x * 3 + 2] = (uint8_t)(b - pb);
+            pr = r; pg = g; pb = b;
+        }
+    }
+
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    memcpy(out, sig, 8);
+    size_t pos = 8;
+
+    uint8_t ihdr[13];
+    put_be32(ihdr + 0, rw);
+    put_be32(ihdr + 4, rh);
+    ihdr[8] = 8;  /* bit depth */
+    ihdr[9] = 2;  /* RGB */
+    ihdr[10] = 0; /* deflate */
+    ihdr[11] = 0; /* adaptive filter */
+    ihdr[12] = 0; /* non-interlaced */
+    pos = png_write_chunk(out, out_cap, pos, "IHDR", ihdr, 13);
+    if (pos == 0) return 0;
+
+    /* Compress directly into IDAT payload space inside `out` (zero extra allocation). */
+    if (pos + 24 >= out_cap) return 0;
+    uLongf zlen = (uLongf)(out_cap - pos - 24);
+    int zrc = compress2(out + pos + 8, &zlen, scratch, (uLong)raw_len, 3);
+    if (zrc != Z_OK) return 0;
+
+    put_be32(out + pos, (uint32_t)zlen);
+    memcpy(out + pos + 4, "IDAT", 4);
+    uLong c = crc32(0L, Z_NULL, 0);
+    c = crc32(c, out + pos + 4, (uInt)(4 + zlen));
+    put_be32(out + pos + 8 + zlen, (uint32_t)c);
+    pos += 12 + (size_t)zlen;
+
+    pos = png_write_chunk(out, out_cap, pos, "IEND", NULL, 0);
+    return pos;
+}
+
+/* ---- X11 Window metadata & lifecycle queries ---- */
+
+static int32_t get_window_pid_raw(Display *dpy, Atom atom_wm_pid, Window w) {
+    if (!w || w == None || atom_wm_pid == None) return 0;
     Atom actual_type = None;
     int actual_format = 0;
     unsigned long nitems = 0, bytes_after = 0;
     unsigned char *prop = NULL;
-    if (XGetWindowProperty(c->dpy, w, c->atom_wm_pid, 0, 1, False, XA_CARDINAL,
+    if (XGetWindowProperty(dpy, w, atom_wm_pid, 0, 1, False, XA_CARDINAL,
                            &actual_type, &actual_format, &nitems, &bytes_after, &prop) == Success && prop) {
         int32_t pid = (nitems > 0) ? (int32_t)(*(unsigned long *)prop) : 0;
         XFree(prop);
         return pid;
     }
     return 0;
+}
+
+static int32_t get_window_pid(odl_x11 *c, Window w) {
+    return get_window_pid_raw(c->dpy, c->atom_wm_pid, w);
+}
+
+static void get_window_title_raw(Display *dpy, Atom atom_wm_name, Atom atom_utf8, Window w, char *buf, uint8_t *len, size_t cap) {
+    *len = 0;
+    if (!w || w == None) return;
+    if (atom_wm_name != None && atom_utf8 != None) {
+        Atom tt = None; int tf = 0; unsigned long tn = 0, tl = 0; unsigned char *td = NULL;
+        if (XGetWindowProperty(dpy, w, atom_wm_name, 0, 64, False, atom_utf8, &tt, &tf, &tn, &tl, &td) == Success && td) {
+            if (tn > 0) copy_trunc(buf, len, cap, (const char *)td);
+            XFree(td);
+            if (*len > 0) return;
+        }
+    }
+    char *wm_name = NULL;
+    if (XFetchName(dpy, w, &wm_name) && wm_name) {
+        copy_trunc(buf, len, cap, wm_name);
+        XFree(wm_name);
+    }
+}
+
+static void get_window_app_raw(Display *dpy, Window w, char *buf, uint8_t *len, size_t cap) {
+    *len = 0;
+    XClassHint ch;
+    memset(&ch, 0, sizeof(ch));
+    if (XGetClassHint(dpy, w, &ch)) {
+        if (ch.res_class && ch.res_class[0]) copy_trunc(buf, len, cap, ch.res_class);
+        else if (ch.res_name && ch.res_name[0]) copy_trunc(buf, len, cap, ch.res_name);
+        if (ch.res_name) XFree(ch.res_name);
+        if (ch.res_class) XFree(ch.res_class);
+    }
 }
 
 int odl_active_window(odl_x11 *c, uint64_t *win_id, int32_t *pid) {
@@ -267,6 +568,200 @@ int odl_active_window(odl_x11 *c, uint64_t *win_id, int32_t *pid) {
         return 1;
     }
     return 0;
+}
+
+/* List live top-level X11 windows in bottom-to-top stacking order via _NET_CLIENT_LIST_STACKING. */
+size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out_active_id) {
+    *out_active_id = 0;
+    if (!c || !c->dpy || !out || cap == 0) return 0;
+    int32_t apid = 0;
+    odl_active_window(c, out_active_id, &apid);
+
+    Atom prop_atom = c->atom_client_list_stacking;
+    Atom type = None; int fmt = 0; unsigned long n = 0, left = 0; unsigned char *data = NULL;
+    if (prop_atom == None ||
+        XGetWindowProperty(c->dpy, c->root, prop_atom, 0, 256, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success ||
+        !data || n == 0) {
+        if (data) { XFree(data); data = NULL; }
+        if (c->atom_client_list == None ||
+            XGetWindowProperty(c->dpy, c->root, c->atom_client_list, 0, 256, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success ||
+            !data) {
+            return 0;
+        }
+    }
+    Window *ws = (Window *)data;
+    size_t count = 0;
+    for (unsigned long i = 0; i < n && count < cap; i++) {
+        Window w = ws[i];
+        if (w == None || w == c->overlay_win) continue;
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(c->dpy, w, &attr)) continue;
+        if (attr.map_state != IsViewable || attr.width <= 0 || attr.height <= 0) continue;
+        Window child = None;
+        int rx = 0, ry = 0;
+        if (!XTranslateCoordinates(c->dpy, w, c->root, 0, 0, &rx, &ry, &child)) continue;
+
+        odl_win_info *wi = &out[count];
+        memset(wi, 0, sizeof(*wi));
+        wi->window_id = (uint64_t)w;
+        wi->pid = get_window_pid(c, w);
+        wi->flags = 1u; /* visible */
+        wi->x = rx;
+        wi->y = ry;
+        wi->w = attr.width;
+        wi->h = attr.height;
+        wi->z = (uint16_t)(count + 1);
+        get_window_title_raw(c->dpy, c->atom_wm_name, c->atom_utf8_string, w, wi->title, &wi->title_len, sizeof(wi->title));
+        get_window_app_raw(c->dpy, w, wi->app, &wi->app_len, sizeof(wi->app));
+        count++;
+    }
+    XFree(data);
+    return count;
+}
+
+/* ---- X11 Event-Driven Monitor (XDamage + SubstructureNotify + PropertyChange) ---- */
+
+typedef struct {
+    Display *dpy;
+    Window root;
+    int has_damage;
+    int dmg_event_base;
+    Damage root_dmg;
+    XserverRegion dmg_region;
+    Atom atom_client_list;
+    Atom atom_client_list_stacking;
+    Atom atom_active_window;
+    int wake_pipe[2];
+} odl_x11_mon;
+
+odl_x11_mon *odl_mon_open(void) {
+    XInitThreads();
+    XSetErrorHandler(x11_err_handler);
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) return NULL;
+    odl_x11_mon *m = (odl_x11_mon *)calloc(1, sizeof(odl_x11_mon));
+    if (!m) { XCloseDisplay(dpy); return NULL; }
+    m->dpy = dpy;
+    m->root = DefaultRootWindow(dpy);
+    m->wake_pipe[0] = -1;
+    m->wake_pipe[1] = -1;
+    if (pipe(m->wake_pipe) != 0) {
+        m->wake_pipe[0] = -1;
+        m->wake_pipe[1] = -1;
+    }
+    m->atom_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+    m->atom_client_list_stacking = XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False);
+    m->atom_active_window = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+
+    XSelectInput(dpy, m->root, SubstructureNotifyMask | PropertyChangeMask);
+    int err_base = 0;
+    if (XDamageQueryExtension(dpy, &m->dmg_event_base, &err_base)) {
+        m->root_dmg = XDamageCreate(dpy, m->root, XDamageReportDeltaRectangles);
+        m->dmg_region = XFixesCreateRegion(dpy, NULL, 0);
+        m->has_damage = (m->root_dmg != None) ? 1 : 0;
+    }
+    XFlush(dpy);
+    return m;
+}
+
+void odl_mon_wake(odl_x11_mon *m) {
+    if (!m || m->wake_pipe[1] < 0) return;
+    uint8_t b = 1;
+    ssize_t r = write(m->wake_pipe[1], &b, 1);
+    (void)r;
+}
+
+void odl_mon_close(odl_x11_mon *m) {
+    if (!m) return;
+    if (m->dpy) {
+        if (m->root_dmg != None) XDamageDestroy(m->dpy, m->root_dmg);
+        if (m->dmg_region != None) XFixesDestroyRegion(m->dpy, m->dmg_region);
+        XCloseDisplay(m->dpy);
+    }
+    if (m->wake_pipe[0] >= 0) close(m->wake_pipe[0]);
+    if (m->wake_pipe[1] >= 0) close(m->wake_pipe[1]);
+    free(m);
+}
+
+/* Blocks on X11 socket via poll() up to timeout_ms (0 = non-blocking).
+ * Drains XDamage rects into out_rects and sets *out_win_changed when window lifecycle/focus changes. */
+int odl_mon_poll(
+    odl_x11_mon *m,
+    int timeout_ms,
+    odl_rect *out_rects,
+    size_t max_rects,
+    size_t *out_n_rects,
+    int *out_win_changed
+) {
+    *out_n_rects = 0;
+    *out_win_changed = 0;
+    if (!m || !m->dpy) return 0;
+
+    if (XPending(m->dpy) == 0 && timeout_ms != 0) {
+        struct pollfd fds[2];
+        int nfds = 1;
+        fds[0].fd = ConnectionNumber(m->dpy);
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        if (m->wake_pipe[0] >= 0) {
+            fds[1].fd = m->wake_pipe[0];
+            fds[1].events = POLLIN;
+            fds[1].revents = 0;
+            nfds = 2;
+        }
+        int rc = poll(fds, (nfds_t)nfds, timeout_ms);
+        if (rc <= 0) return 0;
+        if (nfds == 2 && (fds[1].revents & POLLIN)) {
+            uint8_t tmp[64];
+            ssize_t r = read(m->wake_pipe[0], tmp, sizeof(tmp));
+            (void)r;
+        }
+    }
+
+    int got_damage = 0;
+    while (XPending(m->dpy) > 0) {
+        XEvent ev;
+        XNextEvent(m->dpy, &ev);
+        if (m->has_damage && ev.type == m->dmg_event_base + XDamageNotify) {
+            XDamageNotifyEvent *de = (XDamageNotifyEvent *)&ev;
+            got_damage = 1;
+            if (*out_n_rects < max_rects && de->area.width > 0 && de->area.height > 0) {
+                /* Merge into an overlapping rect if possible, else append. */
+                odl_rect nr = { de->area.x, de->area.y, de->area.width, de->area.height };
+                int merged = 0;
+                for (size_t i = 0; i < *out_n_rects; i++) {
+                    odl_rect *r = &out_rects[i];
+                    if (nr.x <= r->x + r->w && r->x <= nr.x + nr.w &&
+                        nr.y <= r->y + r->h && r->y <= nr.y + nr.h) {
+                        int32_t x0 = nr.x < r->x ? nr.x : r->x;
+                        int32_t y0 = nr.y < r->y ? nr.y : r->y;
+                        int32_t x1 = (nr.x + nr.w) > (r->x + r->w) ? (nr.x + nr.w) : (r->x + r->w);
+                        int32_t y1 = (nr.y + nr.h) > (r->y + r->h) ? (nr.y + nr.h) : (r->y + r->h);
+                        r->x = x0; r->y = y0; r->w = x1 - x0; r->h = y1 - y0;
+                        merged = 1;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    out_rects[*out_n_rects] = nr;
+                    (*out_n_rects)++;
+                }
+            }
+        } else if (ev.type == PropertyNotify) {
+            Atom a = ev.xproperty.atom;
+            if (a == m->atom_client_list || a == m->atom_client_list_stacking || a == m->atom_active_window) {
+                *out_win_changed = 1;
+            }
+        } else if (ev.type == CreateNotify || ev.type == DestroyNotify ||
+                   ev.type == MapNotify || ev.type == UnmapNotify || ev.type == ConfigureNotify) {
+            *out_win_changed = 1;
+        }
+    }
+    if (got_damage && m->root_dmg != None) {
+        XDamageSubtract(m->dpy, m->root_dmg, None, None);
+        XFlush(m->dpy);
+    }
+    return (*out_n_rects > 0 || *out_win_changed) ? 1 : 0;
 }
 
 /* Walk up from child window to find the top-level window with _NET_WM_PID. */
@@ -327,6 +822,21 @@ int odl_window_bounds(odl_x11 *c, uint64_t win_id, int32_t *x, int32_t *y, int32
     return 1;
 }
 
+/* Resolve whether a KeySym requires Shift on the active X11 keymap. */
+static int keysym_needs_shift(Display *dpy, KeySym ks, KeyCode *out_kc) {
+    KeyCode kc = XKeysymToKeycode(dpy, ks);
+    *out_kc = kc;
+    if (kc == 0) return 0;
+    int syms_per_kc = 0;
+    KeySym *syms = XGetKeyboardMapping(dpy, kc, 1, &syms_per_kc);
+    int need_shift = 0;
+    if (syms) {
+        if (syms_per_kc >= 2 && syms[0] != ks && syms[1] == ks) need_shift = 1;
+        XFree(syms);
+    }
+    return need_shift;
+}
+
 /* ---- Background window-targeted X11 input (XSendEvent: does NOT move physical pointer or steal focus) ---- */
 
 int odl_bg_click(odl_x11 *c, uint64_t win_id, int32_t rx, int32_t ry, uint32_t button, uint32_t count) {
@@ -361,29 +871,41 @@ int odl_bg_click(odl_x11 *c, uint64_t win_id, int32_t rx, int32_t ry, uint32_t b
     return 1;
 }
 
+static int scroll_ticks(int32_t delta) {
+    int32_t mag = delta < 0 ? -delta : delta;
+    if (mag == 0) return 0;
+    int ticks = (mag + 39) / 40;
+    if (ticks < 1) ticks = 1;
+    if (ticks > 10) ticks = 10;
+    return ticks;
+}
+
 int odl_bg_scroll(odl_x11 *c, uint64_t win_id, int32_t rx, int32_t ry, int32_t dx, int32_t dy) {
     if (!c || !c->dpy || !win_id) return 0;
     Window w = (Window)win_id;
     int32_t wx = 0, wy = 0, ww = 0, wh = 0;
     if (!odl_window_bounds(c, win_id, &wx, &wy, &ww, &wh)) return 0;
-    unsigned int xbtn = (dy >= 0) ? 5 : 4;
-    if (dx != 0 && dy == 0) xbtn = (dx >= 0) ? 7 : 6;
-    XEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.xbutton.type = ButtonPress;
-    ev.xbutton.display = c->dpy;
-    ev.xbutton.window = w;
-    ev.xbutton.root = c->root;
-    ev.xbutton.time = CurrentTime;
-    ev.xbutton.x = rx - wx;
-    ev.xbutton.y = ry - wy;
-    ev.xbutton.x_root = rx;
-    ev.xbutton.y_root = ry;
-    ev.xbutton.button = xbtn;
-    ev.xbutton.same_screen = True;
-    XSendEvent(c->dpy, w, True, ButtonPressMask, &ev);
-    ev.xbutton.type = ButtonRelease;
-    XSendEvent(c->dpy, w, True, ButtonReleaseMask, &ev);
+    int ticks = (dy != 0) ? scroll_ticks(dy) : scroll_ticks(dx);
+    if (ticks == 0) return 1;
+    unsigned int xbtn = (dy != 0) ? ((dy > 0) ? 5u : 4u) : ((dx > 0) ? 7u : 6u);
+    for (int i = 0; i < ticks; i++) {
+        XEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.xbutton.type = ButtonPress;
+        ev.xbutton.display = c->dpy;
+        ev.xbutton.window = w;
+        ev.xbutton.root = c->root;
+        ev.xbutton.time = CurrentTime;
+        ev.xbutton.x = rx - wx;
+        ev.xbutton.y = ry - wy;
+        ev.xbutton.x_root = rx;
+        ev.xbutton.y_root = ry;
+        ev.xbutton.button = xbtn;
+        ev.xbutton.same_screen = True;
+        XSendEvent(c->dpy, w, True, ButtonPressMask, &ev);
+        ev.xbutton.type = ButtonRelease;
+        XSendEvent(c->dpy, w, True, ButtonReleaseMask, &ev);
+    }
     XFlush(c->dpy);
     return 1;
 }
@@ -391,10 +913,11 @@ int odl_bg_scroll(odl_x11 *c, uint64_t win_id, int32_t rx, int32_t ry, int32_t d
 int odl_bg_key(odl_x11 *c, uint64_t win_id, uint32_t keysym, uint32_t mods) {
     if (!c || !c->dpy || !win_id) return 0;
     Window w = (Window)win_id;
-    KeyCode kc = XKeysymToKeycode(c->dpy, (KeySym)keysym);
+    KeyCode kc = 0;
+    int auto_shift = keysym_needs_shift(c->dpy, (KeySym)keysym, &kc);
     if (kc == 0) return 0;
     unsigned int state = 0;
-    if (mods & 2) state |= ShiftMask;
+    if ((mods & 2) || auto_shift) state |= ShiftMask;
     if (mods & 8) state |= ControlMask;
     if (mods & 4) state |= Mod1Mask;
     if (mods & 1) state |= Mod4Mask;
@@ -434,55 +957,96 @@ void odl_fg_click(odl_x11 *c, int32_t x, int32_t y, uint32_t button, uint32_t co
     XFlush(c->dpy);
 }
 
-void odl_fg_key(odl_x11 *c, uint32_t keysym, uint32_t mods) {
+void odl_fg_scroll(odl_x11 *c, int32_t x, int32_t y, int32_t dx, int32_t dy) {
     if (!c || !c->dpy) return;
-    KeyCode kc = XKeysymToKeycode(c->dpy, (KeySym)keysym);
-    if (kc == 0) return;
-    KeyCode shift = XKeysymToKeycode(c->dpy, XK_Shift_L);
-    KeyCode ctrl = XKeysymToKeycode(c->dpy, XK_Control_L);
-    if ((mods & 2) && shift) XTestFakeKeyEvent(c->dpy, shift, True, CurrentTime);
-    if ((mods & 8) && ctrl) XTestFakeKeyEvent(c->dpy, ctrl, True, CurrentTime);
-    XTestFakeKeyEvent(c->dpy, kc, True, CurrentTime);
-    XTestFakeKeyEvent(c->dpy, kc, False, CurrentTime);
-    if ((mods & 8) && ctrl) XTestFakeKeyEvent(c->dpy, ctrl, False, CurrentTime);
-    if ((mods & 2) && shift) XTestFakeKeyEvent(c->dpy, shift, False, CurrentTime);
+    int ticks = (dy != 0) ? scroll_ticks(dy) : scroll_ticks(dx);
+    if (ticks == 0) return;
+    unsigned int xbtn = (dy != 0) ? ((dy > 0) ? 5u : 4u) : ((dx > 0) ? 7u : 6u);
+    XTestFakeMotionEvent(c->dpy, c->screen, x, y, CurrentTime);
+    for (int i = 0; i < ticks; i++) {
+        XTestFakeButtonEvent(c->dpy, xbtn, True, CurrentTime);
+        XTestFakeButtonEvent(c->dpy, xbtn, False, CurrentTime);
+    }
     XFlush(c->dpy);
 }
 
-/* ---- AT-SPI 2 background semantic accessibility (works on unfocused background windows!) ---- */
+void odl_fg_key(odl_x11 *c, uint32_t keysym, uint32_t mods) {
+    if (!c || !c->dpy) return;
+    KeyCode kc = 0;
+    int auto_shift = keysym_needs_shift(c->dpy, (KeySym)keysym, &kc);
+    if (kc == 0) return;
+    KeyCode shift = XKeysymToKeycode(c->dpy, XK_Shift_L);
+    KeyCode ctrl = XKeysymToKeycode(c->dpy, XK_Control_L);
+    KeyCode alt = XKeysymToKeycode(c->dpy, XK_Alt_L);
+    KeyCode super = XKeysymToKeycode(c->dpy, XK_Super_L);
+    int use_shift = ((mods & 2) != 0 || auto_shift) && shift != 0;
+    int use_ctrl = (mods & 8) != 0 && ctrl != 0;
+    int use_alt = (mods & 4) != 0 && alt != 0;
+    int use_super = (mods & 1) != 0 && super != 0;
+    if (use_shift) XTestFakeKeyEvent(c->dpy, shift, True, CurrentTime);
+    if (use_ctrl) XTestFakeKeyEvent(c->dpy, ctrl, True, CurrentTime);
+    if (use_alt) XTestFakeKeyEvent(c->dpy, alt, True, CurrentTime);
+    if (use_super) XTestFakeKeyEvent(c->dpy, super, True, CurrentTime);
+    XTestFakeKeyEvent(c->dpy, kc, True, CurrentTime);
+    XTestFakeKeyEvent(c->dpy, kc, False, CurrentTime);
+    if (use_super) XTestFakeKeyEvent(c->dpy, super, False, CurrentTime);
+    if (use_alt) XTestFakeKeyEvent(c->dpy, alt, False, CurrentTime);
+    if (use_ctrl) XTestFakeKeyEvent(c->dpy, ctrl, False, CurrentTime);
+    if (use_shift) XTestFakeKeyEvent(c->dpy, shift, False, CurrentTime);
+    XFlush(c->dpy);
+}
+
+/* ---- AT-SPI 2 background semantic accessibility + live event subscriptions ---- */
 
 #define ODL_MAX_AX_REFS 2048
+#define ODL_MAX_TRACKED_WINS 8
 
 typedef struct {
     uint64_t ids[ODL_MAX_AX_REFS];
     AtspiAccessible *refs[ODL_MAX_AX_REFS];
     size_t count;
     int initialized;
-    Display *xd;       /* private connection: window origin lookup only */
-    int have_origin;   /* 1 when the toplevel's screen origin is known */
-    int ox, oy;        /* toplevel client origin in screen pixels */
+    Display *xd;       /* private connection: canonical X11 window ID & origin lookup */
+    int have_origin;
+    int ox, oy;
+    /* Live AT-SPI 2 event listener state (all called on AX worker thread) */
+    AtspiEventListener *listener;
+    int events_registered;
+    uint32_t ev_count;
+    uint32_t ev_flags; /* bit 0=state, bit 1=text/value, bit 2=tree, bit 3=window, bit 4=bounds */
+    int32_t ev_last_pid;
 } odl_ax;
 
 static uint32_t map_atspi_role(AtspiRole r) {
     switch (r) {
         case ATSPI_ROLE_FRAME:
-        case ATSPI_ROLE_DIALOG:
         case ATSPI_ROLE_WINDOW: return ODL_ROLE_WINDOW;
+        case ATSPI_ROLE_DIALOG:
+        case ATSPI_ROLE_FILE_CHOOSER:
+        case ATSPI_ROLE_ALERT: return ODL_ROLE_DIALOG;
         case ATSPI_ROLE_PUSH_BUTTON:
         case ATSPI_ROLE_TOGGLE_BUTTON: return ODL_ROLE_BUTTON;
         case ATSPI_ROLE_TEXT:
         case ATSPI_ROLE_ENTRY: return ODL_ROLE_TEXT_FIELD;
         case ATSPI_ROLE_PASSWORD_TEXT: return ODL_ROLE_SECURE_FIELD;
-        case ATSPI_ROLE_LABEL: return ODL_ROLE_STATIC_TEXT;
-        case ATSPI_ROLE_CHECK_BOX: return ODL_ROLE_CHECKBOX;
-        case ATSPI_ROLE_RADIO_BUTTON: return ODL_ROLE_RADIO;
+        case ATSPI_ROLE_LABEL:
+        case ATSPI_ROLE_HEADING:
+        case ATSPI_ROLE_STATIC: return ODL_ROLE_STATIC_TEXT;
+        case ATSPI_ROLE_CHECK_BOX:
+        case ATSPI_ROLE_CHECK_MENU_ITEM: return ODL_ROLE_CHECKBOX;
+        case ATSPI_ROLE_RADIO_BUTTON:
+        case ATSPI_ROLE_RADIO_MENU_ITEM: return ODL_ROLE_RADIO;
         case ATSPI_ROLE_COMBO_BOX: return ODL_ROLE_POPUP;
         case ATSPI_ROLE_MENU_ITEM: return ODL_ROLE_MENU_ITEM;
         case ATSPI_ROLE_LINK: return ODL_ROLE_LINK;
         case ATSPI_ROLE_SCROLL_PANE: return ODL_ROLE_SCROLL_AREA;
         case ATSPI_ROLE_PANEL:
         case ATSPI_ROLE_FILLER:
-        case ATSPI_ROLE_TOOL_BAR: return ODL_ROLE_GROUP;
+        case ATSPI_ROLE_LIST_BOX:
+        case ATSPI_ROLE_DOCUMENT_WEB:
+        case ATSPI_ROLE_DOCUMENT_FRAME: return ODL_ROLE_GROUP;
+        case ATSPI_ROLE_TOOL_BAR:
+        case ATSPI_ROLE_MENU_BAR: return ODL_ROLE_TOOLBAR;
         case ATSPI_ROLE_PAGE_TAB: return ODL_ROLE_TAB;
         case ATSPI_ROLE_LIST_ITEM: return ODL_ROLE_LIST_ITEM;
         case ATSPI_ROLE_TABLE_CELL: return ODL_ROLE_CELL;
@@ -496,8 +1060,6 @@ static uint32_t map_atspi_role(AtspiRole r) {
     }
 }
 
-/* splitmix64 finalizer: ids built by XOR-ing small integers into the seed collide for sibling controls
- * (index 3 + "7" == index 12 + "8"), so every component is mixed before the name is hashed. */
 static uint64_t mix64(uint64_t z) {
     z += 0x9E3779B97F4A7C15ULL;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -515,11 +1077,66 @@ static uint64_t hash_str64(const char *s, uint64_t seed) {
     return h | 1ULL;
 }
 
+static void on_atspi_event(AtspiEvent *event, void *user_data) {
+    odl_ax *a = (odl_ax *)user_data;
+    if (!a || !event) return;
+    a->ev_count++;
+    if (event->type) {
+        if (strncmp(event->type, "window:", 7) == 0) a->ev_flags |= (1u << 3);
+        else if (strncmp(event->type, "object:state-changed", 20) == 0) a->ev_flags |= (1u << 0);
+        else if (strncmp(event->type, "object:text-changed", 19) == 0 ||
+                 strncmp(event->type, "object:property-change", 22) == 0) a->ev_flags |= (1u << 1);
+        else if (strncmp(event->type, "object:children-changed", 23) == 0) a->ev_flags |= (1u << 2);
+        else if (strncmp(event->type, "object:bounds-changed", 21) == 0) a->ev_flags |= (1u << 4);
+    }
+    if (event->source) {
+        GError *err = NULL;
+        gint pid = (gint)atspi_accessible_get_process_id(event->source, &err);
+        if (err) { g_error_free(err); }
+        else if (pid > 0) a->ev_last_pid = pid;
+    }
+    g_boxed_free(ATSPI_TYPE_EVENT, event);
+}
+
+static void odl_ax_register_events(odl_ax *a) {
+    if (!a || !a->initialized || a->events_registered) return;
+    a->listener = atspi_event_listener_new(on_atspi_event, a, NULL);
+    if (!a->listener) return;
+    static const char *const ev_types[] = {
+        "window:activate",
+        "window:create",
+        "window:destroy",
+        "object:children-changed",
+        "object:state-changed:checked",
+        "object:state-changed:selected",
+        "object:state-changed:focused",
+        "object:state-changed:expanded",
+        "object:state-changed:showing",
+        "object:state-changed:sensitive",
+        "object:state-changed:armed",
+        "object:text-changed",
+        "object:property-change:accessible-name",
+        "object:property-change:accessible-value",
+        "object:bounds-changed",
+    };
+    int ok_any = 0;
+    for (size_t i = 0; i < sizeof(ev_types) / sizeof(ev_types[0]); i++) {
+        GError *err = NULL;
+        if (atspi_event_listener_register(a->listener, ev_types[i], &err)) {
+            ok_any = 1;
+        }
+        if (err) g_error_free(err);
+    }
+    a->events_registered = ok_any;
+}
+
 odl_ax *odl_ax_create(void) {
     odl_ax *a = (odl_ax *)calloc(1, sizeof(odl_ax));
     if (!a) return NULL;
-    if (atspi_init() == 0 || atspi_init() == 1) {
+    int rc = atspi_init();
+    if (rc == 0 || rc == 1) {
         a->initialized = 1;
+        odl_ax_register_events(a);
     }
     return a;
 }
@@ -535,16 +1152,74 @@ static void odl_ax_clear_refs(odl_ax *a) {
 
 void odl_ax_destroy(odl_ax *a) {
     if (!a) return;
+    if (a->listener) {
+        g_object_unref(a->listener);
+        a->listener = NULL;
+    }
+    if (a->xd) {
+        XCloseDisplay(a->xd);
+        a->xd = NULL;
+    }
     odl_ax_clear_refs(a);
     free(a);
 }
 
-static void copy_trunc(char *dst, uint8_t *dst_len, size_t cap, const char *src) {
-    if (!src) { *dst_len = 0; return; }
-    size_t n = strlen(src);
-    if (n > cap) n = cap;
-    memcpy(dst, src, n);
-    *dst_len = (uint8_t)n;
+/* Non-blocking drain of GLib/AT-SPI2 event loop on the AX thread. Returns event count since last call. */
+uint32_t odl_ax_pump_events(odl_ax *a, uint32_t *out_flags, int32_t *out_pid) {
+    *out_flags = 0;
+    *out_pid = 0;
+    if (!a || !a->initialized) return 0;
+    int iters = 0;
+    while (g_main_context_iteration(NULL, FALSE) && iters < 64) iters++;
+    uint32_t cnt = a->ev_count;
+    *out_flags = a->ev_flags;
+    *out_pid = a->ev_last_pid;
+    a->ev_count = 0;
+    a->ev_flags = 0;
+    return cnt;
+}
+
+/* Look up canonical X11 Window XID and screen origin for (pid, title) via _NET_CLIENT_LIST. */
+static int odl_find_x11_window(odl_ax *a, int32_t pid, const char *title, int *ox, int *oy, uint64_t *out_xwin) {
+    *out_xwin = 0;
+    if (!a->xd) {
+        a->xd = XOpenDisplay(NULL);
+        if (!a->xd) return 0;
+    }
+    Display *d = a->xd;
+    Window root = DefaultRootWindow(d);
+    Atom list = XInternAtom(d, "_NET_CLIENT_LIST", True);
+    Atom apid = XInternAtom(d, "_NET_WM_PID", True);
+    Atom aname = XInternAtom(d, "_NET_WM_NAME", True);
+    Atom utf8 = XInternAtom(d, "UTF8_STRING", True);
+    if (list == None) return 0;
+    Atom type = None; int fmt = 0; unsigned long n = 0, left = 0; unsigned char *data = NULL;
+    if (XGetWindowProperty(d, root, list, 0, 1024, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success || !data) return 0;
+    Window *ws = (Window *)data;
+    int found = 0, best = -1;
+    for (unsigned long i = 0; i < n; i++) {
+        int32_t wpid = get_window_pid_raw(d, apid, ws[i]);
+        if (wpid != pid) continue;
+        int score = 1;
+        if (title && title[0]) {
+            char tbuf[128];
+            uint8_t tlen = 0;
+            get_window_title_raw(d, aname, utf8, ws[i], tbuf, &tlen, sizeof(tbuf) - 1);
+            tbuf[tlen] = '\0';
+            if (tlen > 0) {
+                if (strcmp(tbuf, title) == 0) score = 3;
+                else if (strstr(tbuf, title) != NULL || strstr(title, tbuf) != NULL) score = 2;
+            }
+        }
+        if (score > best) {
+            Window child = None; int x = 0, y = 0;
+            if (XTranslateCoordinates(d, ws[i], root, 0, 0, &x, &y, &child)) {
+                *ox = x; *oy = y; *out_xwin = (uint64_t)ws[i]; best = score; found = 1;
+            }
+        }
+    }
+    XFree(data);
+    return found;
 }
 
 static void walk_atspi(
@@ -552,19 +1227,19 @@ static void walk_atspi(
     AtspiAccessible *node,
     uint64_t parent_id,
     int32_t pid,
+    uint8_t win_idx,
     odl_ax_node *out,
     size_t cap,
     size_t *out_n,
     int depth
 ) {
-    if (!node || *out_n >= cap || a->count >= ODL_MAX_AX_REFS || depth > 14) return;
+    if (!node || *out_n >= cap || a->count >= ODL_MAX_AX_REFS || depth > 16) return;
     GError *err = NULL;
     AtspiRole role = atspi_accessible_get_role(node, &err);
     if (err) { g_error_free(err); err = NULL; }
     gchar *name = atspi_accessible_get_name(node, &err);
     if (err) { g_error_free(err); err = NULL; }
 
-    /* Stable element id from (pid, parent_id, role, name, index-in-parent) */
     gint idx_in_parent = atspi_accessible_get_index_in_parent(node, &err);
     if (err) { g_error_free(err); err = NULL; idx_in_parent = 0; }
     uint64_t id = hash_str64(name ? name : "", mix64(mix64(((uint64_t)(uint32_t)pid << 32) ^ (uint64_t)(uint32_t)idx_in_parent) ^ mix64(parent_id) ^ ((uint64_t)role << 40)));
@@ -574,14 +1249,12 @@ static void walk_atspi(
     nd->id = id;
     nd->parent = parent_id;
     nd->role = map_atspi_role(role);
+    nd->win_idx = win_idx;
     copy_trunc(nd->label, &nd->label_len, sizeof(nd->label), name);
     if (name) g_free(name);
 
-    /* States: enabled, focused, password/secure */
     AtspiStateSet *ss = atspi_accessible_get_state_set(node);
     if (ss) {
-        /* SENSITIVE is the discriminator: some toolkits never set ENABLED, and a widget lacking SENSITIVE does not
-         * accept input whatever ENABLED says. */
         if (atspi_state_set_contains(ss, ATSPI_STATE_SENSITIVE)) nd->flags |= ODL_AX_ENABLED;
         if (atspi_state_set_contains(ss, ATSPI_STATE_SHOWING)) nd->flags |= ODL_AX_SHOWING;
         if (atspi_state_set_contains(ss, ATSPI_STATE_CHECKED)) nd->flags |= ODL_AX_CHECKED;
@@ -590,19 +1263,14 @@ static void walk_atspi(
         if (atspi_state_set_contains(ss, ATSPI_STATE_EDITABLE)) nd->flags |= ODL_AX_EDITABLE;
         if (atspi_state_set_contains(ss, ATSPI_STATE_FOCUSABLE)) nd->flags |= ODL_AX_FOCUSABLE;
         if (atspi_state_set_contains(ss, ATSPI_STATE_MODAL)) nd->flags |= ODL_AX_MODAL;
-        if (atspi_state_set_contains(ss, ATSPI_STATE_FOCUSED)) {
-            nd->flags |= ODL_AX_FOCUSED;
-        }
+        if (atspi_state_set_contains(ss, ATSPI_STATE_FOCUSED)) nd->flags |= ODL_AX_FOCUSED;
         g_object_unref(ss);
     }
     if (nd->role == ODL_ROLE_SECURE_FIELD) nd->flags |= ODL_AX_SECURE;
     if (nd->role != ODL_ROLE_OTHER && nd->role != ODL_ROLE_GROUP) nd->flags |= ODL_AX_AUTHORITATIVE;
 
-    /* Screen geometry via AtspiComponent */
     AtspiComponent *comp = atspi_accessible_get_component_iface(node);
     if (comp) {
-        /* Window-relative extents plus the toplevel's X11 origin: toolkits that cannot know their screen position
-         * (GTK 4 on X11 reports 0,0) still describe positions inside their own window correctly. */
         AtspiRect *r = atspi_component_get_extents(comp, a->have_origin ? ATSPI_COORD_TYPE_WINDOW : ATSPI_COORD_TYPE_SCREEN, &err);
         if (err) { g_error_free(err); err = NULL; }
         if (r) {
@@ -615,7 +1283,6 @@ static void walk_atspi(
         g_object_unref(comp);
     }
 
-    /* Value for non-secure text fields */
     if ((nd->flags & ODL_AX_SECURE) == 0 && (nd->role == ODL_ROLE_TEXT_FIELD || nd->role == ODL_ROLE_TEXT_AREA)) {
         AtspiText *txt = atspi_accessible_get_text_iface(node);
         if (txt) {
@@ -636,6 +1303,7 @@ static void walk_atspi(
     nd->actionable = (nd->role == ODL_ROLE_BUTTON || nd->role == ODL_ROLE_CHECKBOX ||
                       nd->role == ODL_ROLE_RADIO || nd->role == ODL_ROLE_MENU_ITEM ||
                       nd->role == ODL_ROLE_LINK || nd->role == ODL_ROLE_TAB) ? 1 : 0;
+    if (nd->actionable) nd->flags |= ODL_AX_HAS_ACTION;
 
     g_object_ref(node);
     a->ids[a->count] = id;
@@ -649,58 +1317,180 @@ static void walk_atspi(
         AtspiAccessible *kid = atspi_accessible_get_child_at_index(node, i, &err);
         if (err) { g_error_free(err); err = NULL; continue; }
         if (kid) {
-            walk_atspi(a, kid, id, pid, out, cap, out_n, depth + 1);
+            walk_atspi(a, kid, id, pid, win_idx, out, cap, out_n, depth + 1);
             g_object_unref(kid);
         }
     }
 }
 
-/* Screen origin of the client window owned by `pid` (preferring a matching title) via EWMH _NET_CLIENT_LIST. */
-static int odl_find_origin(odl_ax *a, int32_t pid, const char *title, int *ox, int *oy) {
-    if (!a->xd) {
-        a->xd = XOpenDisplay(NULL);
-        if (!a->xd) return 0;
-    }
-    Display *d = a->xd;
-    Window root = DefaultRootWindow(d);
-    Atom list = XInternAtom(d, "_NET_CLIENT_LIST", True);
-    Atom apid = XInternAtom(d, "_NET_WM_PID", True);
-    Atom aname = XInternAtom(d, "_NET_WM_NAME", True);
-    Atom utf8 = XInternAtom(d, "UTF8_STRING", True);
-    if (list == None) return 0;
-    Atom type; int fmt; unsigned long n = 0, left = 0; unsigned char *data = NULL;
-    if (XGetWindowProperty(d, root, list, 0, 1024, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success || !data) return 0;
-    Window *ws = (Window *)data;
-    int found = 0, best = -1;
-    for (unsigned long i = 0; i < n; i++) {
-        unsigned char *pd = NULL; unsigned long pn = 0, pl = 0; Atom pt; int pf;
-        int wpid = 0;
-        if (apid != None && XGetWindowProperty(d, ws[i], apid, 0, 1, False, XA_CARDINAL, &pt, &pf, &pn, &pl, &pd) == Success && pd) {
-            if (pn == 1) wpid = (int)*(unsigned long *)pd;
-            XFree(pd);
+/* Bounded multi-window AT-SPI 2 snapshot:
+ * - If target_pid > 0 or target_title is non-empty: captures matching windows + any sibling modal dialogs/file choosers
+ *   belonging to the same application PID (so file choosers and dialogs are always tracked!).
+ * - Otherwise: captures up to max_wins visible top-level windows (active window first). */
+size_t odl_ax_snapshot_multi(
+    odl_ax *a,
+    int32_t target_pid,
+    const char *target_title,
+    odl_ax_node *out_nodes,
+    size_t node_cap,
+    odl_ax_win *out_wins,
+    size_t win_cap,
+    size_t *out_n_wins
+) {
+    *out_n_wins = 0;
+    if (!a || !a->initialized || !out_nodes || !out_wins || node_cap == 0 || win_cap == 0) return 0;
+    if (win_cap > ODL_MAX_TRACKED_WINS) win_cap = ODL_MAX_TRACKED_WINS;
+    odl_ax_clear_refs(a);
+    AtspiAccessible *desktop = atspi_get_desktop(0);
+    if (!desktop) return 0;
+
+    GError *err = NULL;
+    gint n_apps = atspi_accessible_get_child_count(desktop, &err);
+    if (err) { g_error_free(err); g_object_unref(desktop); return 0; }
+
+    typedef struct {
+        AtspiAccessible *win;
+        int32_t pid;
+        int active;
+        int priority;
+        char app[64];
+        char title[128];
+        int win_index;
+    } cand_win;
+
+    cand_win cands[ODL_MAX_TRACKED_WINS * 2];
+    size_t n_cands = 0;
+    int32_t matched_title_pid = 0;
+    int has_filter = (target_pid > 0) || (target_title && target_title[0] != '\0');
+
+    /* Pass 1: find target PID if filtering by title so sibling dialogs/file-choosers of that app are included. */
+    if (target_title && target_title[0] != '\0' && target_pid <= 0) {
+        for (gint i = 0; i < n_apps && matched_title_pid == 0; i++) {
+            AtspiAccessible *app = atspi_accessible_get_child_at_index(desktop, i, &err);
+            if (err) { g_error_free(err); err = NULL; continue; }
+            if (!app) continue;
+            gint app_pid = (gint)atspi_accessible_get_process_id(app, &err);
+            if (err) { g_error_free(err); err = NULL; app_pid = 0; }
+            gint n_wins = atspi_accessible_get_child_count(app, &err);
+            if (err) { g_error_free(err); err = NULL; n_wins = 0; }
+            for (gint j = 0; j < n_wins; j++) {
+                AtspiAccessible *win = atspi_accessible_get_child_at_index(app, j, &err);
+                if (err) { g_error_free(err); err = NULL; continue; }
+                if (!win) continue;
+                gchar *wtitle = atspi_accessible_get_name(win, &err);
+                if (err) { g_error_free(err); err = NULL; }
+                if (wtitle && strstr(wtitle, target_title) != NULL) {
+                    matched_title_pid = app_pid;
+                }
+                if (wtitle) g_free(wtitle);
+                g_object_unref(win);
+                if (matched_title_pid != 0) break;
+            }
+            g_object_unref(app);
         }
-        if (wpid != pid) continue;
-        int score = 1;
-        if (title && title[0] && aname != None && utf8 != None) {
-            unsigned char *td = NULL; unsigned long tn = 0, tl = 0; Atom tt; int tf;
-            if (XGetWindowProperty(d, ws[i], aname, 0, 64, False, utf8, &tt, &tf, &tn, &tl, &td) == Success && td) {
-                if (strstr((const char *)td, title) != NULL) score = 2;
-                XFree(td);
+    }
+
+    for (gint i = 0; i < n_apps && n_cands < (sizeof(cands) / sizeof(cands[0])); i++) {
+        AtspiAccessible *app = atspi_accessible_get_child_at_index(desktop, i, &err);
+        if (err) { g_error_free(err); err = NULL; continue; }
+        if (!app) continue;
+        gint app_pid = (gint)atspi_accessible_get_process_id(app, &err);
+        if (err) { g_error_free(err); err = NULL; app_pid = 0; }
+        gchar *aname = atspi_accessible_get_name(app, &err);
+        if (err) { g_error_free(err); err = NULL; }
+        gint n_wins = atspi_accessible_get_child_count(app, &err);
+        if (err) { g_error_free(err); err = NULL; n_wins = 0; }
+        for (gint j = 0; j < n_wins && n_cands < (sizeof(cands) / sizeof(cands[0])); j++) {
+            AtspiAccessible *win = atspi_accessible_get_child_at_index(app, j, &err);
+            if (err) { g_error_free(err); err = NULL; continue; }
+            if (!win) continue;
+            gchar *wtitle = atspi_accessible_get_name(win, &err);
+            if (err) { g_error_free(err); err = NULL; }
+            int is_active = 0;
+            int is_showing = 1;
+            AtspiStateSet *ss = atspi_accessible_get_state_set(win);
+            if (ss) {
+                if (atspi_state_set_contains(ss, ATSPI_STATE_ACTIVE)) is_active = 1;
+                if (!atspi_state_set_contains(ss, ATSPI_STATE_SHOWING) &&
+                    !atspi_state_set_contains(ss, ATSPI_STATE_VISIBLE)) is_showing = 0;
+                g_object_unref(ss);
+            }
+            int keep = 0;
+            int prio = is_active ? 2 : 1;
+            if (has_filter) {
+                if (target_pid > 0 && app_pid == target_pid) { keep = 1; prio = 3; }
+                else if (target_title && target_title[0] && wtitle && strstr(wtitle, target_title) != NULL) { keep = 1; prio = 4; }
+                else if (matched_title_pid > 0 && app_pid == matched_title_pid && is_showing) { keep = 1; prio = 3; }
+            } else {
+                if (is_active || is_showing) keep = 1;
+            }
+            if (keep) {
+                cand_win *cw = &cands[n_cands++];
+                memset(cw, 0, sizeof(*cw));
+                cw->win = win;
+                g_object_ref(cw->win);
+                cw->pid = app_pid;
+                cw->active = is_active;
+                cw->priority = prio;
+                cw->win_index = (int)j;
+                if (aname) strncpy(cw->app, aname, sizeof(cw->app) - 1);
+                if (wtitle) strncpy(cw->title, wtitle, sizeof(cw->title) - 1);
+            }
+            if (wtitle) g_free(wtitle);
+            g_object_unref(win);
+        }
+        if (aname) g_free(aname);
+        g_object_unref(app);
+    }
+    g_object_unref(desktop);
+
+    /* Sort candidates by priority descending (active/target windows first). */
+    for (size_t i = 0; i < n_cands; i++) {
+        for (size_t j = i + 1; j < n_cands; j++) {
+            if (cands[j].priority > cands[i].priority) {
+                cand_win tmp = cands[i];
+                cands[i] = cands[j];
+                cands[j] = tmp;
             }
         }
-        if (score > best) {
-            Window child; int x = 0, y = 0;
-            if (XTranslateCoordinates(d, ws[i], root, 0, 0, &x, &y, &child)) {
-                *ox = x; *oy = y; best = score; found = 1;
-            }
+    }
+
+    size_t n_nodes = 0;
+    size_t w_count = 0;
+    for (size_t i = 0; i < n_cands && w_count < win_cap && n_nodes < node_cap; i++) {
+        cand_win *cw = &cands[i];
+        uint64_t xwin = 0;
+        a->have_origin = odl_find_x11_window(a, cw->pid, cw->title, &a->ox, &a->oy, &xwin);
+        /* Canonical X11 Window ID stays stable across title changes; fallback is stable per (pid, win_index). */
+        uint64_t wid = (xwin != 0) ? xwin : mix64(((uint64_t)(uint32_t)cw->pid << 32) ^ (uint64_t)(uint32_t)cw->win_index ^ 0xA75B1ULL);
+
+        uint32_t start = (uint32_t)n_nodes;
+        walk_atspi(a, cw->win, 0, cw->pid, (uint8_t)w_count, out_nodes, node_cap, &n_nodes, 0);
+        uint32_t added = (uint32_t)n_nodes - start;
+        if (added > 0) {
+            odl_ax_win *ow = &out_wins[w_count++];
+            memset(ow, 0, sizeof(*ow));
+            ow->window_id = wid;
+            ow->pid = cw->pid;
+            ow->x = out_nodes[start].x;
+            ow->y = out_nodes[start].y;
+            ow->w = out_nodes[start].w;
+            ow->h = out_nodes[start].h;
+            ow->node_start = start;
+            ow->node_count = added;
+            ow->active = (uint8_t)cw->active;
+            copy_trunc(ow->app, &ow->app_len, sizeof(ow->app), cw->app);
+            copy_trunc(ow->title, &ow->title_len, sizeof(ow->title), cw->title);
         }
     }
-    XFree(data);
-    return found;
+    for (size_t i = 0; i < n_cands; i++) {
+        if (cands[i].win) g_object_unref(cands[i].win);
+    }
+    *out_n_wins = w_count;
+    return n_nodes;
 }
 
-/* Snapshot a specific target app/window (by target_pid if > 0, or target_title substring, or active window).
- * Works on unfocused background windows! */
+/* Single-window compatibility wrapper (calls multi-window and returns primary window metadata). */
 size_t odl_ax_snapshot(
     odl_ax *a,
     int32_t target_pid,
@@ -718,78 +1508,21 @@ size_t odl_ax_snapshot(
     *out_win_id = 0;
     *app_len = 0;
     *title_len = 0;
-    if (!a || !a->initialized) return 0;
-    odl_ax_clear_refs(a);
-    AtspiAccessible *desktop = atspi_get_desktop(0);
-    if (!desktop) return 0;
-    GError *err = NULL;
-    gint n_apps = atspi_accessible_get_child_count(desktop, &err);
-    if (err) { g_error_free(err); err = NULL; g_object_unref(desktop); return 0; }
-
-    AtspiAccessible *chosen_win = NULL;
-    int32_t chosen_pid = 0;
-    char chosen_app[64] = {0};
-    char chosen_title[128] = {0};
-
-    for (gint i = 0; i < n_apps && !chosen_win; i++) {
-        AtspiAccessible *app = atspi_accessible_get_child_at_index(desktop, i, &err);
-        if (err) { g_error_free(err); err = NULL; continue; }
-        if (!app) continue;
-        gint app_pid = (gint)atspi_accessible_get_process_id(app, &err);
-        if (err) { g_error_free(err); err = NULL; app_pid = 0; }
-        gchar *aname = atspi_accessible_get_name(app, &err);
-        if (err) { g_error_free(err); err = NULL; }
-        gint n_wins = atspi_accessible_get_child_count(app, &err);
-        if (err) { g_error_free(err); err = NULL; n_wins = 0; }
-        for (gint j = 0; j < n_wins; j++) {
-            AtspiAccessible *win = atspi_accessible_get_child_at_index(app, j, &err);
-            if (err) { g_error_free(err); err = NULL; continue; }
-            if (!win) continue;
-            gchar *wtitle = atspi_accessible_get_name(win, &err);
-            if (err) { g_error_free(err); err = NULL; }
-            int match = 0;
-            if (target_pid > 0 && app_pid == target_pid) {
-                match = 1;
-            } else if (target_title && target_title[0] != '\0' && wtitle && strstr(wtitle, target_title) != NULL) {
-                match = 1;
-            } else if (target_pid <= 0 && (!target_title || target_title[0] == '\0')) {
-                AtspiStateSet *ss = atspi_accessible_get_state_set(win);
-                if (ss) {
-                    if (atspi_state_set_contains(ss, ATSPI_STATE_ACTIVE)) match = 1;
-                    g_object_unref(ss);
-                }
-            }
-            if (match) {
-                chosen_win = win;
-                g_object_ref(chosen_win);
-                chosen_pid = app_pid;
-                if (aname) strncpy(chosen_app, aname, sizeof(chosen_app) - 1);
-                if (wtitle) strncpy(chosen_title, wtitle, sizeof(chosen_title) - 1);
-                if (wtitle) g_free(wtitle);
-                g_object_unref(win);
-                break;
-            }
-            if (wtitle) g_free(wtitle);
-            g_object_unref(win);
-        }
-        if (aname) g_free(aname);
-        g_object_unref(app);
-    }
-    g_object_unref(desktop);
-
-    if (!chosen_win) return 0;
-    *out_pid = chosen_pid;
-    *out_win_id = hash_str64(chosen_title, ((uint64_t)(uint32_t)chosen_pid << 32) ^ 0xA75B1ULL);
-    copy_trunc(app_buf, app_len, 64, chosen_app);
-    copy_trunc(title_buf, title_len, 128, chosen_title);
-    a->have_origin = odl_find_origin(a, chosen_pid, chosen_title, &a->ox, &a->oy);
-    size_t n_nodes = 0;
-    walk_atspi(a, chosen_win, 0, chosen_pid, out, cap, &n_nodes, 0);
-    g_object_unref(chosen_win);
-    return n_nodes;
+    odl_ax_win wins[1];
+    size_t nw = 0;
+    size_t n = odl_ax_snapshot_multi(a, target_pid, target_title, out, cap, wins, 1, &nw);
+    if (nw == 0) return 0;
+    *out_pid = wins[0].pid;
+    *out_win_id = wins[0].window_id;
+    *app_len = wins[0].app_len;
+    memcpy(app_buf, wins[0].app, wins[0].app_len);
+    *title_len = wins[0].title_len;
+    memcpy(title_buf, wins[0].title, wins[0].title_len);
+    return n;
 }
 
-/* Execute semantic background press via AT-SPI2 AtspiAction (no physical pointer move, no focus steal). */
+/* Execute semantic background press via AT-SPI2 AtspiAction (no physical pointer move, no focus steal).
+ * Prefers named primary actions ("click", "press", "activate", "jump") for Chromium/GTK compatibility. */
 int odl_ax_press(odl_ax *a, uint64_t id) {
     if (!a || !a->initialized) return 0;
     for (size_t i = 0; i < a->count; i++) {
@@ -797,7 +1530,20 @@ int odl_ax_press(odl_ax *a, uint64_t id) {
         AtspiAction *act = atspi_accessible_get_action_iface(a->refs[i]);
         if (!act) return 0;
         GError *err = NULL;
-        gboolean ok = atspi_action_do_action(act, 0, &err);
+        gint n_act = atspi_action_get_n_actions(act, &err);
+        if (err) { g_error_free(err); err = NULL; n_act = 1; }
+        gint chosen = 0;
+        for (gint k = 0; k < n_act; k++) {
+            gchar *aname = atspi_action_get_action_name(act, k, &err);
+            if (err) { g_error_free(err); err = NULL; continue; }
+            if (aname) {
+                int match = (strcmp(aname, "click") == 0 || strcmp(aname, "press") == 0 ||
+                             strcmp(aname, "activate") == 0 || strcmp(aname, "jump") == 0);
+                g_free(aname);
+                if (match) { chosen = k; break; }
+            }
+        }
+        gboolean ok = atspi_action_do_action(act, chosen, &err);
         if (err) { g_error_free(err); ok = FALSE; }
         g_object_unref(act);
         return ok ? 1 : 0;
@@ -821,7 +1567,6 @@ int odl_ax_set_value(odl_ax *a, uint64_t id, const char *text, size_t len) {
         if (err) { g_error_free(err); ok = FALSE; }
         g_object_unref(ed);
         if (!ok) return 0;
-        /* Read-back verification */
         AtspiText *txt = atspi_accessible_get_text_iface(a->refs[i]);
         if (txt) {
             gchar *got = atspi_text_get_text(txt, 0, (gint)n + 16, &err);
@@ -834,4 +1579,93 @@ int odl_ax_set_value(odl_ax *a, uint64_t id, const char *text, size_t len) {
         return 1;
     }
     return 0;
+}
+
+/* ---- Wayland / XWayland / X11 + XDG Desktop Portal + AT-SPI 2 capability probe ---- */
+
+static int dbus_has_name(DBusConnection *conn, const char *name) {
+    if (!conn || !name) return 0;
+    DBusError err;
+    dbus_error_init(&err);
+    dbus_bool_t has = dbus_bus_name_has_owner(conn, name, &err);
+    if (dbus_error_is_set(&err)) {
+        dbus_error_free(&err);
+        return 0;
+    }
+    return has ? 1 : 0;
+}
+
+static int dbus_portal_has_iface(DBusConnection *conn, const char *iface) {
+    if (!conn || !iface) return 0;
+    DBusMessage *msg = dbus_message_new_method_call(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.DBus.Properties",
+        "Get"
+    );
+    if (!msg) return 0;
+    const char *prop = "version";
+    dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &prop, DBUS_TYPE_INVALID);
+    DBusError err;
+    dbus_error_init(&err);
+    DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, 300, &err);
+    dbus_message_unref(msg);
+    if (dbus_error_is_set(&err)) {
+        dbus_error_free(&err);
+        if (reply) dbus_message_unref(reply);
+        return 0;
+    }
+    int ok = (reply != NULL && dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+    if (reply) dbus_message_unref(reply);
+    return ok;
+}
+
+void odl_probe_capabilities(odl_caps *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *disp = getenv("DISPLAY");
+    const char *stype = getenv("XDG_SESSION_TYPE");
+    int has_wl = (wl && wl[0] != '\0');
+    int has_x = (disp && disp[0] != '\0');
+    if (has_wl && has_x) out->session_type = 2; /* XWayland */
+    else if (has_wl || (stype && strcmp(stype, "wayland") == 0)) out->session_type = 3; /* native Wayland */
+    else if (has_x || (stype && strcmp(stype, "x11") == 0)) out->session_type = 1; /* X11 */
+    else out->session_type = 0; /* headless */
+
+    odl_x11 *x11 = odl_x11_open(0);
+    if (x11) {
+        out->x11_available = 1;
+        out->xdamage = (uint8_t)x11->has_damage;
+        out->xcomposite = (uint8_t)x11->has_composite;
+        out->xtest = (uint8_t)x11->has_xtest;
+        out->xshape = (uint8_t)x11->has_shape;
+        odl_x11_close(x11);
+    }
+
+    DBusError err;
+    dbus_error_init(&err);
+    DBusConnection *bus = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    if (dbus_error_is_set(&err)) {
+        dbus_error_free(&err);
+        bus = NULL;
+    }
+    if (bus) {
+        out->atspi_bus = (uint8_t)dbus_has_name(bus, "org.a11y.Bus");
+        out->atspi_events = out->atspi_bus;
+        out->portal_desktop = (uint8_t)dbus_has_name(bus, "org.freedesktop.portal.Desktop");
+        if (out->portal_desktop) {
+            out->portal_screencast = (uint8_t)dbus_portal_has_iface(bus, "org.freedesktop.portal.ScreenCast");
+            out->portal_remote_desktop = (uint8_t)dbus_portal_has_iface(bus, "org.freedesktop.portal.RemoteDesktop");
+            out->portal_screenshot = (uint8_t)dbus_portal_has_iface(bus, "org.freedesktop.portal.Screenshot");
+        }
+        dbus_connection_unref(bus);
+    }
+
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    if (xdg_rt && xdg_rt[0]) {
+        char pw_path[256];
+        snprintf(pw_path, sizeof(pw_path), "%s/pipewire-0", xdg_rt);
+        if (access(pw_path, F_OK) == 0) out->pipewire_runtime = 1;
+    }
 }

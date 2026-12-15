@@ -4,14 +4,16 @@ const std = @import("std");
 const dive = @import("dive");
 const sync = @import("sync.zig");
 const rtm = @import("runtime.zig");
+const mac = @import("platform.zig");
 const Runtime = rtm.Runtime;
 const json = dive.json;
 
 pub const tools_json = stripNewlines(
-    \\[{"name":"opendive_task","description":"Perform a task on the user's macOS desktop from a natural-language instruction (computer use). Runs until the task finishes, fails, is stopped by the user, or the wait elapses. Consequential steps ask the human for confirmation locally. While a task runs, calling this again corrects it.","inputSchema":{"type":"object","properties":{"instruction":{"type":"string"},"wait_seconds":{"type":"number","description":"max seconds to wait for completion (default 300)"},"new_task":{"type":"boolean","description":"start a new task instead of correcting or following up the current one"}},"required":["instruction"]}},
-    \\{"name":"opendive_local","description":"Run a deterministic local desktop command without a model: open <app>, click <label>, type <text>, press <keys> (e.g. cmd+s), scroll up|down, find <label>, elements, windows, stop, resume, help.","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},
-    \\{"name":"opendive_desk","description":"Query and act on the local desktop map without a model: act press/click <ref or query> (executes through the normal safety path), map, windows, find <query>, resolve <query>, ref <ref>, actions <ref>, plan, cond <condition>, proc list, stats, help. Deterministic grammar, not natural language; refs are snapshot-bound. Set refresh=false to skip the accessibility refresh.","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"refresh":{"type":"boolean"}},"required":["command"]}},
-    \\{"name":"opendive_screenshot","description":"Capture the main display as a JPEG at model resolution.","inputSchema":{"type":"object","properties":{}}},
+    \\[{"name":"opendive_task","description":"Perform a task on the user's desktop from a natural-language instruction (computer use). Simple local intents and trusted procedures resolve locally without a model; novel or ambiguous goals escalate to the configured model. Consequential steps ask the human for confirmation locally.","inputSchema":{"type":"object","properties":{"instruction":{"type":"string"},"wait_seconds":{"type":"number","description":"max seconds to wait for completion (default 300)"},"new_task":{"type":"boolean","description":"start a new task instead of correcting or following up the current one"}},"required":["instruction"]}},
+    \\{"name":"opendive_local","description":"Run a deterministic local desktop command without a model: open <app>, click <label or spatial query>, type <text>, press <keys> (e.g. ctrl+s, cmd+s), scroll up|down, find <label>, elements, windows, stop, resume, help.","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},
+    \\{"name":"opendive_desk","description":"Query and act on the live desktop map without a model: act press|click|set|key|scroll <ref or query> (executes through the normal safety and verification path), map, windows, find <query>, resolve <query>, ref <ref>, actions <ref>, plan, cond <condition>, proc list|start|end|run|info|drop, stats, help. Refs are snapshot-bound. Set refresh=false to skip an extra accessibility refresh.","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"refresh":{"type":"boolean"}},"required":["command"]}},
+    \\{"name":"opendive_capabilities","description":"Inspect platform desktop capabilities (session type: x11/xwayland/wayland/macos/headless, XDamage, XComposite, AT-SPI 2, XDG Desktop Portals, PipeWire, and permissions).","inputSchema":{"type":"object","properties":{}}},
+    \\{"name":"opendive_screenshot","description":"Capture the main display as a compressed image (PNG on Linux, JPEG on macOS) at model resolution.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"opendive_cancel","description":"Stop the running task immediately (pending input is discarded).","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"opendive_resume","description":"Resume a task paused by a human takeover.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"opendive_status","description":"Engine and session statistics (requests, actions, tokens, latency).","inputSchema":{"type":"object","properties":{}}}]
@@ -83,10 +85,16 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         const n = rt.deskExec(cmd, out);
         return textResult(w, out[0..n], std.mem.startsWith(u8, out[0..n], "err "));
     }
+    if (std.mem.eql(u8, name, "opendive_capabilities")) {
+        var cb: [1024]u8 = undefined;
+        return textResult(w, mac.formatCapabilitiesJson(&cb), false);
+    }
     if (std.mem.eql(u8, name, "opendive_screenshot")) {
-        const jpg = rt.screenshot(img_buf) orelse return textResult(w, "screenshot failed (Screen Recording permission?)", true);
-        w.raw("[{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"");
-        w.base64(jpg);
+        const img = rt.screenshot(img_buf) orelse return textResult(w, "screenshot failed (display / screen capture unavailable?)", true);
+        w.raw("[{\"type\":\"image\",\"mimeType\":\"");
+        w.raw(mac.Capturer.default_mime);
+        w.raw("\",\"data\":\"");
+        w.base64(img);
         w.raw("\"}]");
         return true;
     }
