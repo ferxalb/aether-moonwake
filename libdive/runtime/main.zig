@@ -28,6 +28,7 @@ const usage =
     \\  opendive do "<command>"           local command without a model (try: opendive do help)
     \\  opendive mcp [options]            MCP server over stdio
     \\  opendive serve [--idle SECONDS]   local service (MCP over a Unix socket)
+    \\  opendive desk "<command>"         local desktop map query without a model (try: opendive desk help)
     \\  opendive call <tool> ['<json>']   call a service tool, starting the service on demand
     \\  opendive key set|status|delete    API key in the Keychain (set reads the key from stdin)
     \\  opendive doctor                   check permissions, key and timings
@@ -135,6 +136,7 @@ pub fn main(init: std.process.Init) u8 {
         return if (ax and sc) 0 else 1;
     }
     if (eq(cmd, "bench")) return bench(gpa, &f);
+    if (eq(cmd, "desk")) return service.deskCmd(gpa, f.positional[0..f.n_pos], init.minimal.args);
     if (eq(cmd, "call")) return service.callCmd(gpa, f.positional[0..f.n_pos], init.minimal.args);
     if (eq(cmd, "-h") or eq(cmd, "--help") or eq(cmd, "help")) {
         io.print(1, usage, .{rtm.version});

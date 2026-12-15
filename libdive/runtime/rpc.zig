@@ -10,6 +10,7 @@ const json = dive.json;
 pub const tools_json = stripNewlines(
     \\[{"name":"opendive_task","description":"Perform a task on the user's macOS desktop from a natural-language instruction (computer use). Runs until the task finishes, fails, is stopped by the user, or the wait elapses. Consequential steps ask the human for confirmation locally. While a task runs, calling this again corrects it.","inputSchema":{"type":"object","properties":{"instruction":{"type":"string"},"wait_seconds":{"type":"number","description":"max seconds to wait for completion (default 300)"},"new_task":{"type":"boolean","description":"start a new task instead of correcting or following up the current one"}},"required":["instruction"]}},
     \\{"name":"opendive_local","description":"Run a deterministic local desktop command without a model: open <app>, click <label>, type <text>, press <keys> (e.g. cmd+s), scroll up|down, find <label>, elements, windows, stop, resume, help.","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},
+    \\{"name":"opendive_desk","description":"Query and act on the local desktop map without a model: act press/click <ref or query> (executes through the normal safety path), map, windows, find <query>, resolve <query>, ref <ref>, actions <ref>, plan, cond <condition>, proc list, stats, help. Deterministic grammar, not natural language; refs are snapshot-bound. Set refresh=false to skip the accessibility refresh.","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"refresh":{"type":"boolean"}},"required":["command"]}},
     \\{"name":"opendive_screenshot","description":"Capture the main display as a JPEG at model resolution.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"opendive_cancel","description":"Stop the running task immediately (pending input is discarded).","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"opendive_resume","description":"Resume a task paused by a human takeover.","inputSchema":{"type":"object","properties":{}}},
@@ -58,6 +59,29 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         drain(rt);
         rt.submit(cmd, .local);
         return waitFinished(rt, 10, w, progress, true);
+    }
+    if (std.mem.eql(u8, name, "opendive_desk")) {
+        const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
+        const refresh = if (json.get(args, "refresh")) |v| (json.boolean(v) orelse true) else true;
+        if (std.mem.startsWith(u8, cmd, "target")) {
+            const t = std.mem.trim(u8, cmd[6..], " \t");
+            rt.deskSetTarget(if (std.mem.eql(u8, t, "active")) "" else t);
+            return textResult(w, "target set", false);
+        }
+        if (std.mem.startsWith(u8, cmd, "act ")) {
+            drain(rt);
+            const res = rt.deskActRun(cmd[4..]);
+            return textResult(w, res, !std.mem.startsWith(u8, res, "Done"));
+        }
+        if (std.mem.startsWith(u8, cmd, "proc ") and !std.mem.startsWith(u8, cmd, "proc list") and !std.mem.startsWith(u8, cmd, "proc info") and !std.mem.startsWith(u8, cmd, "proc drop")) {
+            drain(rt);
+            const res = rt.deskProc(cmd[5..], img_buf[0..@min(img_buf.len, 4096)]);
+            return textResult(w, res, std.mem.startsWith(u8, res, "refused") or std.mem.startsWith(u8, res, "failed") or std.mem.startsWith(u8, res, "usage") or std.mem.startsWith(u8, res, "unknown") or std.mem.startsWith(u8, res, "cannot") or std.mem.startsWith(u8, res, "bad"));
+        }
+        if (refresh) _ = rt.deskRefresh(1500);
+        const out = img_buf[0..@min(img_buf.len, 64 * 1024)];
+        const n = rt.deskExec(cmd, out);
+        return textResult(w, out[0..n], std.mem.startsWith(u8, out[0..n], "err "));
     }
     if (std.mem.eql(u8, name, "opendive_screenshot")) {
         const jpg = rt.screenshot(img_buf) orelse return textResult(w, "screenshot failed (Screen Recording permission?)", true);

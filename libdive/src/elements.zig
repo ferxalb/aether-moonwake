@@ -272,12 +272,12 @@ pub const Store = struct {
         // Matches AccessibilityPAL.roleCode: 2=Button, 3=TextField, 4=TextArea, 6=CheckBox,
         // 7=RadioButton, 8=PopUpButton, 9=MenuItem, 10=Link, 13=Tab, 14=SecureTextField
         return switch (role) {
-            2, 3, 4, 6, 7, 8, 9, 10, 13, 14 => true,
+            2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 17, 18, 22 => true,
             else => false,
         };
     }
 
-    fn roleName(role: u32) []const u8 {
+    pub fn roleName(role: u32) []const u8 {
         return switch (role) {
             1 => "window",
             2 => "button",
@@ -293,6 +293,15 @@ pub const Store = struct {
             12 => "group",
             13 => "tab",
             14 => "securetextfield",
+            15 => "listitem",
+            16 => "cell",
+            17 => "slider",
+            18 => "spinbutton",
+            19 => "menu",
+            20 => "toolbar",
+            21 => "image",
+            22 => "treeitem",
+            23 => "dialog",
             else => "",
         };
     }

@@ -152,6 +152,7 @@ const Msg = struct {
 
     const Kind = enum {
         submit,
+        desk_act,
         cancel,
         resume_task,
         stop,
@@ -193,6 +194,11 @@ pub const Runtime = struct {
     display: mac.Display,
     engine_mem: []align(64) u8,
     engine: *Engine,
+    /// Local spatial/semantic map. Guarded by desk_mu: written by the decision thread (AX snapshots), the capture
+    /// thread (damage, fingerprints) and read by tool calls; every critical section is short and allocation-free.
+    desk_mem: []align(64) u8 = undefined,
+    desk_s: *dive.deskapi.Session = undefined,
+    desk_mu: sync.Mutex = .{},
     agent: Agent = .{},
 
     // Decision-thread inbox. Overflow: producers retry briefly (workers) or drop with a counter (tap/frames:
@@ -235,6 +241,9 @@ pub const Runtime = struct {
     ax_copy: [2]AxCopy,
     ax_copy_ready: u8 = 0, // index+1 of the copy the decision thread should read
     ax_mutex: sync.Mutex = .{},
+    ax_applied: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    local_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    local_ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     ax_fresh_seq: u64 = 0, // engine seq when the last snapshot was applied
     ax_pending: bool = false,
     // Element ids of the last applied snapshot and the one being applied (swapped; capacity reserved at create).
@@ -376,6 +385,14 @@ pub const Runtime = struct {
         var eng: ?*Engine = null;
         if (dive.dive_create(&cfg, mem.ptr, mem.len, &eng) != .ok) return error.EngineCreate;
 
+        var dcfg: dive.deskapi.Config = .{};
+        dcfg.desk.display_w = display.model_w;
+        dcfg.desk.display_h = display.model_h;
+        dcfg.desk.tile_px = 16;
+        const dl = dive.deskapi.Session.layout(dcfg) orelse return error.InvalidConfig;
+        const dmem = try gpa.alignedAlloc(u8, .@"64", dl.total);
+        errdefer gpa.free(dmem);
+        const dsess = dive.deskapi.Session.create(dcfg, dmem, null) catch return error.InvalidConfig;
         const rt = try gpa.create(Runtime);
         errdefer gpa.destroy(rt);
         const frame_bytes = @as(usize, display.model_w) * display.model_h * 4;
@@ -386,6 +403,8 @@ pub const Runtime = struct {
             .display = display,
             .engine_mem = mem,
             .engine = eng.?,
+            .desk_mem = dmem,
+            .desk_s = dsess,
             .cap = try mac.Capturer.init(gpa, display),
             .obs_frame = try gpa.alignedAlloc(u8, .@"64", frame_bytes),
             .obs_jpeg = try gpa.alloc(u8, 4 * 1024 * 1024),
@@ -675,6 +694,7 @@ pub const Runtime = struct {
         switch (m.kind) {
             .wake, .shutdown => {},
             .submit => rt.onSubmit(m.textSlice(), @enumFromInt(m.a)),
+            .desk_act => rt.onDeskAct(m),
             .cancel, .stop => {
                 if (rt.agent.active()) {
                     rt.agent.stop(now);
@@ -827,6 +847,342 @@ pub const Runtime = struct {
         rt.emitf(.status, 0, "Task: {s}", .{text});
     }
 
+    const DeskKind = enum(u8) { press, click, set_value, key };
+
+    /// Decision thread: execute a desk-resolved step through the normal engine action path, so policy, confirmation,
+    /// staleness and disabled-target checks all still apply. The desk only chooses the target; it never decides risk.
+    fn onDeskAct(rt: *Runtime, m: *const Msg) void {
+        if (rt.local.active) rt.finishLocal("Superseded.");
+        rt.local = .{ .active = true, .kind = intent.IntentKind.click };
+        const kb: u8 = @truncate(m.b);
+        if (kb > @intFromEnum(DeskKind.key)) return rt.finishLocal("Bad step.");
+        const kind: DeskKind = @enumFromInt(kb);
+        const risk: u32 = if (m.b & 0x100 != 0) 100 else 0; // a cached step can only raise the risk
+        if (kind == .key) return rt.localPropose(.{ .kind = abi.ActionKind.key, .arg = @intCast(m.a), .risk = risk });
+        const ll: usize = m.text[0];
+        if (1 + ll > m.len) return rt.finishLocal("Bad step.");
+        const label = m.text[1 .. 1 + ll];
+        const value = m.text[1 + ll .. m.len];
+        const el = rt.engine.store.get(m.a) orelse return rt.finishLocal("Target is not in the live accessibility state; nothing executed.");
+        if (!std.mem.eql(u8, el.label[0..el.label_len], label)) return rt.finishLocal("Target label changed; nothing executed.");
+        var p: abi.Propose = .{ .target = m.a, .planned_at = rt.engine.seq, .x = el.frame.x + @divTrunc(el.frame.w, 2), .y = el.frame.y + @divTrunc(el.frame.h, 2), .risk = risk, .window_id = rt.ax_copy[rt.lastAxIndex()].window_id };
+        switch (kind) {
+            .press => p.kind = abi.ActionKind.ax_press,
+            .click => p.kind = abi.ActionKind.click,
+            .set_value => {
+                p.kind = abi.ActionKind.set_value;
+                p.text = .{ .ptr = value.ptr, .len = @intCast(value.len) };
+            },
+            .key => unreachable,
+        }
+        rt.localPropose(p);
+    }
+
+    /// Tool thread: run one step and wait for the engine's verdict (up to a human-confirmation timeout when forced).
+    fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) bool {
+        if (label.len > 255 or 1 + label.len + value.len > text_cap) return false;
+        var m: Msg = .{ .kind = .desk_act, .a = if (kind == .key) key else id, .b = @as(u64, @intFromEnum(kind)) | (if (force) @as(u64, 0x100) else 0) };
+        m.text[0] = @intCast(label.len);
+        @memcpy(m.text[1..][0..label.len], label);
+        @memcpy(m.text[1 + label.len ..][0..value.len], value);
+        m.len = @intCast(1 + label.len + value.len);
+        const s0 = rt.local_seq.load(.acquire);
+        rt.post(m);
+        const wait: u64 = if (force) 90 * std.time.ns_per_s else 15 * std.time.ns_per_s;
+        const deadline = sync.now() + wait;
+        while (rt.local_seq.load(.acquire) == s0) {
+            if (sync.now() > deadline) return false;
+            sync.sleepNs(2 * std.time.ns_per_ms);
+        }
+        return rt.local_ok.load(.acquire);
+    }
+
+    extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+    extern "c" fn fclose(f: *anyopaque) c_int;
+    extern "c" fn fread(p: [*]u8, sz: usize, n: usize, f: *anyopaque) usize;
+    extern "c" fn fwrite(p: [*]const u8, sz: usize, n: usize, f: *anyopaque) usize;
+
+    /// Tool thread: procedure management and verified replay. Replay still goes through the engine for every step.
+    pub fn deskProc(rt: *Runtime, rest: []const u8, out: []u8) []const u8 {
+        const P = dive.procedure;
+        const sp = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+        const sub = rest[0..sp];
+        const arg = std.mem.trim(u8, rest[sp..], " \t");
+        var w = dive.resolve.BufWriter{ .buf = out };
+        if (std.mem.eql(u8, sub, "record")) {
+            _ = rt.deskRefresh(1500);
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            const d = rt.desk_s.desk;
+            const ws: u16 = if (d.focus_win != dive.desk.no_win and d.wins[d.focus_win].live) d.focus_win else blk: {
+                for (d.wins, 0..) |*x, i| if (x.live) break :blk @intCast(i);
+                return "no window to record against";
+            };
+            const wn = &d.wins[ws];
+            if (!rt.desk_s.rec.begin(arg, wn.app[0..wn.app_len], wn.app_hash)) return "bad procedure name (letters, digits, _ - .)";
+            return "recording; act steps are learned; finish with: proc stop";
+        } else if (std.mem.eql(u8, sub, "stop")) {
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            const idx = rt.desk_s.rec.finish(rt.desk_s.desk, &rt.desk_s.store) catch return "nothing learned (no executed steps, or store full)";
+            w.print("learned {s} with {d} steps", .{ rt.desk_s.store.procs[idx].nameSlice(), rt.desk_s.store.procs[idx].n_steps });
+            return out[0..w.len];
+        } else if (std.mem.eql(u8, sub, "cancel")) {
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            rt.desk_s.rec = .{};
+            return "recording discarded";
+        } else if (std.mem.eql(u8, sub, "run")) {
+            return rt.deskRun(arg, out);
+        } else if (std.mem.eql(u8, sub, "save") or std.mem.eql(u8, sub, "load")) {
+            var pb: [512]u8 = undefined;
+            if (arg.len == 0 or arg.len >= pb.len) return "usage: proc save|load <path>";
+            @memcpy(pb[0..arg.len], arg);
+            pb[arg.len] = 0;
+            const path: [*:0]const u8 = @ptrCast(&pb);
+            var buf: [64 * 1024]u8 = undefined;
+            if (sub[0] == 's') {
+                rt.desk_mu.lock();
+                const n = P.serialize(&rt.desk_s.store, &buf);
+                rt.desk_mu.unlock();
+                const len = n orelse return "procedures do not fit the export buffer";
+                const f = fopen(path, "wb") orelse return "cannot open file";
+                defer _ = fclose(f);
+                if (fwrite(&buf, 1, len, f) != len) return "write failed";
+                w.print("saved {d} bytes", .{len});
+                return out[0..w.len];
+            }
+            const f = fopen(path, "rb") orelse return "cannot open file";
+            defer _ = fclose(f);
+            const n = fread(&buf, 1, buf.len, f);
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            const r = P.load(&rt.desk_s.store, buf[0..n]);
+            w.print("loaded={d} rejected={d} (imported procedures are untrusted until a verified run is approved)", .{ r.loaded, r.rejected });
+            return out[0..w.len];
+        }
+        return "usage: proc record <name> | stop | cancel | run <name> [k=v ...] | save|load <path> | list | info <name> | drop <name>";
+    }
+
+    fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
+        const P = dive.procedure;
+        var w = dive.resolve.BufWriter{ .buf = out };
+        var it = std.mem.tokenizeAny(u8, arg, " \t");
+        const name = it.next() orelse return "usage: proc run <name> [k=v ...]";
+        _ = rt.deskRefresh(1500);
+        rt.desk_mu.lock();
+        const s = rt.desk_s;
+        const d = s.desk;
+        s.n.proc_runs += 1;
+        const idx = s.store.find(name) orelse {
+            rt.desk_mu.unlock();
+            return "unknown procedure";
+        };
+        // Imported procedures stay untrusted until a human-approved run: `trusted=` is never granted implicitly.
+        const f = s.run.start(d, &s.store, idx, sync.now(), false);
+        if (f != .none) {
+            s.n.proc_refused += 1;
+            rt.desk_mu.unlock();
+            w.print("refused: {s}", .{P.failName(f)});
+            return out[0..w.len];
+        }
+        while (it.next()) |kv| {
+            const eq_at = std.mem.indexOfScalar(u8, kv, '=') orelse {
+                s.run.active = false;
+                rt.desk_mu.unlock();
+                return "parameters are k=v";
+            };
+            if (!s.run.setParam(kv[0..eq_at], kv[eq_at + 1 ..])) {
+                s.run.active = false;
+                rt.desk_mu.unlock();
+                return "bad parameter";
+            }
+        }
+        rt.desk_mu.unlock();
+        var steps: u32 = 0;
+        var result: ?P.Fail = null;
+        while (true) {
+            _ = rt.deskRefresh(1500);
+            var act: P.Act = undefined;
+            var id: u64 = 0;
+            var lab: [64]u8 = undefined;
+            var lab_len: usize = 0;
+            var txt: [P.param_value_cap]u8 = undefined;
+            var txt_len: usize = 0;
+            {
+                rt.desk_mu.lock();
+                defer rt.desk_mu.unlock();
+                switch (s.run.next(d, sync.now(), null)) {
+                    .done => break,
+                    .fail => |why| {
+                        result = why;
+                        break;
+                    },
+                    .act => |a| act = a,
+                }
+                if (act.kind != .key) {
+                    const e = d.elem(act.slot).?;
+                    id = e.id;
+                    lab_len = @min(e.label_len, lab.len);
+                    @memcpy(lab[0..lab_len], e.label[0..lab_len]);
+                }
+                txt_len = @min(act.text.len, txt.len);
+                @memcpy(txt[0..txt_len], act.text[0..txt_len]);
+            }
+            const kind: DeskKind = switch (act.kind) {
+                .press, .focus, .select => .press,
+                .set_value => .set_value,
+                .key => .key,
+                .scroll => {
+                    result = .aborted;
+                    break;
+                },
+            };
+            const ok = rt.deskStep(kind, id, lab[0..lab_len], txt[0..txt_len], act.key, act.force_confirm);
+            rt.desk_mu.lock();
+            const bad = s.run.executed(sync.now(), ok, 1500 * std.time.ns_per_ms);
+            rt.desk_mu.unlock();
+            if (bad) |why| {
+                result = why;
+                break;
+            }
+            while (true) {
+                _ = rt.deskRefresh(1500);
+                rt.desk_mu.lock();
+                const v = s.run.poll(d, sync.now());
+                rt.desk_mu.unlock();
+                if (v == .ok) break;
+                if (v == .failed) {
+                    result = s.run.last_fail;
+                    break;
+                }
+                sync.sleepNs(20 * std.time.ns_per_ms);
+            }
+            if (result != null) break;
+            steps += 1;
+        }
+        rt.desk_mu.lock();
+        defer rt.desk_mu.unlock();
+        const ok = result == null;
+        s.run.conclude(&s.store, idx, ok);
+        if (ok) s.n.proc_ok += 1 else s.n.proc_refused += 1;
+        if (ok) w.print("ok steps={d}", .{steps}) else w.print("failed: {s} at step {d} (best={d} runner-up={d})", .{ P.failName(result.?), s.run.failed_step + 1, s.run.last_res.score, s.run.last_res.second });
+        return out[0..w.len];
+    }
+
+    const Target = union(enum) { slot: u32, refuse: []const u8 };
+
+    /// Resolve a snapshot ref or a query to one live element. Ambiguity, staleness and conflicting pixels all refuse.
+    fn deskTarget(d: *dive.desk.Desk, target: []const u8) Target {
+        const as_ref = if (target.len >= 9 and target[0] == 'e') dive.deskapi.Session.parseRef(target) else null;
+        if (as_ref) |r| {
+            const c = d.checkRef(r);
+            if (c.state != .ok) return .{ .refuse = switch (c.state) {
+                .gone => "stale ref: element is gone; nothing executed",
+                .relabeled => "stale ref: element was relabeled; nothing executed",
+                .moved, .window_moved => "stale ref: element moved since the ref was issued; resolve again",
+                else => "invalid ref; nothing executed",
+            } };
+            return .{ .slot = c.slot };
+        }
+        const q = dive.resolve.parseQuery(target);
+        if (q.bad) return .{ .refuse = "bad query" };
+        const a = dive.resolve.resolveQuery(d, &q);
+        return switch (a.status) {
+            .exact, .likely => .{ .slot = a.hit.slot },
+            .ambiguous => .{ .refuse = "ambiguous target; refine the query or use a ref" },
+            .missing => .{ .refuse = "no such element" },
+            .suspect => .{ .refuse = "accessibility data conflicts with the pixels; refusing to act" },
+        };
+    }
+
+    /// Tool thread: `press|click <ref or query>`, `set <ref or query> = <text or {param}>`, `key <keys>`.
+    /// Returns the result text. While a recording is active, each executed step is learned.
+    pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
+        const usage = "usage: act press|click <target> | act set <target> = <text> | act key <keys>";
+        const t = std.mem.trim(u8, args, " \t");
+        const sp = std.mem.indexOfAny(u8, t, " \t") orelse return usage;
+        const verb = t[0..sp];
+        var rest = std.mem.trim(u8, t[sp..], " \t");
+        var kind: DeskKind = .press;
+        var key: u32 = 0;
+        var value: []const u8 = "";
+        if (std.mem.eql(u8, verb, "click")) kind = .click else if (std.mem.eql(u8, verb, "set")) {
+            kind = .set_value;
+            const eq_at = std.mem.indexOf(u8, rest, " = ") orelse return usage;
+            value = std.mem.trim(u8, rest[eq_at + 3 ..], " \t");
+            rest = std.mem.trim(u8, rest[0..eq_at], " \t");
+        } else if (std.mem.eql(u8, verb, "key")) {
+            kind = .key;
+            var kb: [64]u8 = undefined;
+            const line = std.fmt.bufPrint(&kb, "press {s}", .{rest}) catch return usage;
+            const it = intent.parse(line);
+            if (it.kind != intent.IntentKind.press_key) return "unsupported key";
+            key = it.arg;
+        } else if (!std.mem.eql(u8, verb, "press")) return usage;
+        if (kind != .key and !rt.deskRefresh(1500)) return "accessibility refresh failed; nothing executed";
+
+        var id: u64 = 0;
+        var lab: [64]u8 = undefined;
+        var lab_len: usize = 0;
+        var force = false;
+        {
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            const d = rt.desk_s.desk;
+            const rec = &rt.desk_s.rec;
+            var param: u8 = 0;
+            if (kind == .set_value and rec.active) {
+                // Recorded text must be a declared parameter: `{name}`. The literal is never stored.
+                // Recorded text must be a declared parameter: `{name}=example`. Only the name is stored, never the example.
+                if (value.len < 4 or value[0] != '{') return "recording: typed text must be a declared parameter, e.g. {text}=example";
+                const close = std.mem.indexOfScalar(u8, value, '}') orelse return "recording: bad parameter";
+                if (close + 1 >= value.len or value[close + 1] != '=') return "recording: give an example value, e.g. {text}=example";
+                param = rec.declareParam(value[1..close]) catch return "bad parameter name";
+                value = value[close + 2 ..];
+            }
+            if (kind != .key) {
+                const tg = deskTarget(d, rest);
+                const slot = switch (tg) {
+                    .slot => |s| s,
+                    .refuse => |why| return why,
+                };
+                const e = d.elem(slot) orelse return "element vanished";
+                const nd = d.nodeAt(slot) orelse return "element vanished";
+                if (e.flags & abi.AxFlag.enabled == 0) return "target is disabled; nothing executed";
+                if (kind == .click) {
+                    const top = d.topWindowAt(e.frame.x + @divTrunc(e.frame.w, 2), e.frame.y + @divTrunc(e.frame.h, 2)) orelse return "target point is not on any window";
+                    if (top != nd.win) return "target is covered by another window; use press";
+                }
+                if (kind == .set_value and e.flags & abi.AxFlag.secure != 0) return "secure fields are never filled by cached or desk-resolved steps";
+                id = e.id;
+                lab_len = @min(e.label_len, lab.len);
+                @memcpy(lab[0..lab_len], e.label[0..lab_len]);
+                if (rec.active) {
+                    const sk: dive.procedure.StepKind = if (kind == .set_value) .set_value else .press;
+                    rec.beginStep(d, sk, slot, param, 0, 0, null) catch |err| return switch (err) {
+                        error.SecureTarget => "recording: secure targets are never recorded",
+                        error.TextNotParameterized => "recording: typed text must be a parameter",
+                        error.Full => "recording: procedure is full",
+                        else => "recording: this target cannot be anchored",
+                    };
+                    force = rec.pending_step.consequential;
+                }
+            } else if (rec.active) {
+                rec.beginStep(d, .key, 0, 0, key, 0, null) catch return "recording: key step refused";
+                force = rec.pending_step.consequential;
+            }
+        }
+        const ok = rt.deskStep(kind, id, lab[0..lab_len], value, key, force);
+        if (rt.desk_s.rec.active) {
+            _ = rt.deskRefresh(1500);
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            rt.desk_s.rec.endStep(rt.desk_s.desk, ok);
+        }
+        return if (ok) "Done." else "Not executed (declined, stale, disabled or rejected by the engine).";
+    }
+
     fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent) void {
         const arg = text[it.arg_off - @min(it.arg_off, 0) ..][0..0];
         _ = arg;
@@ -885,6 +1241,8 @@ pub const Runtime = struct {
     fn finishLocal(rt: *Runtime, text: []const u8) void {
         if (!rt.local.active) return;
         rt.local.active = false;
+        rt.local_ok.store(std.mem.startsWith(u8, text, "Done"), .release);
+        _ = rt.local_seq.fetchAdd(1, .release);
         rt.emit(.local_result, 0, text);
         if (!rt.agent.active()) rt.tap.arm(false);
     }
@@ -1421,6 +1779,65 @@ pub const Runtime = struct {
         return if (rt.ax_copy_ready == 2) 1 else 0;
     }
 
+    /// Mirror one accessibility snapshot into the local map (decision thread).
+    fn deskFeedAx(rt: *Runtime, c: *const AxCopy) void {
+        if (c.window_id == 0 or c.n == 0) return;
+        const now = sync.now();
+        rt.desk_mu.lock();
+        defer rt.desk_mu.unlock();
+        const d = rt.desk_s.desk;
+        const ws: abi.WindowState = .{ .window_id = c.window_id, .pid = c.pid, .flags = abi.WindowFlag.visible, .bounds = c.nodes[0].rect };
+        const slot = d.updateWindow(now, ws, c.title[0..c.title_len], c.app[0..c.app_len]) orelse return;
+        d.beginSnapshot(slot);
+        for (c.nodes[0..c.n]) |*nd| {
+            _ = d.upsert(now, slot, .{ .id = nd.id, .parent = nd.parent, .role = nd.role, .flags = nd.flags, .frame = nd.rect, .label = .{ .ptr = &nd.label, .len = nd.label_len }, .value = .{ .ptr = &nd.value, .len = nd.value_len } });
+        }
+        d.endSnapshot(now, slot);
+        _ = d.expire(now, 30 * std.time.ns_per_s);
+        // A window whose process exited can never be re-snapshotted: single-window AX does not report closures.
+        for (d.wins, 0..) |*wn, i| {
+            if (!wn.live or wn.pid <= 0 or wn.pid == c.pid) continue;
+            if (std.c.kill(wn.pid, @as(std.c.SIG, @enumFromInt(0))) != 0 and std.posix.errno(-1) == .SRCH) d.closeWindow(@intCast(i));
+        }
+    }
+
+    /// Ask the AX worker for a fresh snapshot and wait (bounded) until the map has absorbed it.
+    pub fn deskRefresh(rt: *Runtime, timeout_ms: u32) bool {
+        const before = rt.ax_applied.load(.acquire);
+        if (!rt.ax_q.push(.snapshot)) return false;
+        const t0 = sync.now();
+        while (rt.ax_applied.load(.acquire) == before) {
+            if (sync.now() - t0 > @as(u64, timeout_ms) * std.time.ns_per_ms) return false;
+            sync.sleepNs(2 * std.time.ns_per_ms);
+        }
+        return true;
+    }
+
+    /// Select which window the accessibility worker snapshots next (title substring; empty = the active window).
+    pub fn deskSetTarget(rt: *Runtime, title: []const u8) void {
+        rt.desk_mu.lock();
+        rt.desk_s.desk.dropAll();
+        rt.desk_mu.unlock();
+        rt.ax.setTarget(0, title);
+    }
+
+    /// Run one deterministic desk command (thread-safe). Returns bytes written to `out`.
+    pub fn deskExec(rt: *Runtime, line: []const u8, out: []u8) usize {
+        rt.desk_mu.lock();
+        defer rt.desk_mu.unlock();
+        return rt.desk_s.exec(sync.now(), line, out);
+    }
+
+    /// Capture thread: apply this frame's damage to the map and refresh a bounded number of fingerprints.
+    fn deskFrame(rt: *Runtime, rects: []const abi.Rect) void {
+        rt.desk_mu.lock();
+        defer rt.desk_mu.unlock();
+        const d = rt.desk_s.desk;
+        d.damageRects(sync.now(), rects);
+        const fr: dive.vision.Frame = .{ .px = rt.cap.current(), .w = rt.display.model_w, .h = rt.display.model_h, .stride = rt.cap.stride };
+        _ = d.pixels(fr);
+    }
+
     fn applyAx(rt: *Runtime) void {
         rt.ax_pending = false;
         const idx = rt.lastAxIndex();
@@ -1476,6 +1893,8 @@ pub const Runtime = struct {
             var acc: u32 = 0;
             _ = rt.engine.feed(sync.now(), evs[0..n], &acc);
         }
+        rt.deskFeedAx(c);
+        _ = rt.ax_applied.fetchAdd(1, .release);
         std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &rt.ax_ids, &rt.ax_seen);
         rt.ax_fresh_seq = rt.engine.seq;
         if (rt.local.active and rt.local.waiting_ax) rt.resolveLocal();
@@ -1578,6 +1997,7 @@ pub const Runtime = struct {
                 rt.cap_mutex.unlock();
                 want_shot = false;
             }
+            if (m.n_rects > 0 and m.a != 2) rt.deskFrame(m.rects[0..m.n_rects]);
             interval = 0;
             if (m.n_rects > 0 or m.flag or m.a == 2) {
                 delivered_frames += 1;

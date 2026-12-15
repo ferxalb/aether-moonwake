@@ -190,6 +190,16 @@ pub const AxFlag = struct {
     pub const secure: u32 = 1 << 1;
     pub const focused: u32 = 1 << 2;
     pub const enabled: u32 = 1 << 3;
+    // Additive state bits (ignored by revision-1 consumers).
+    pub const showing: u32 = 1 << 4;
+    pub const checked: u32 = 1 << 5;
+    pub const selected: u32 = 1 << 6;
+    pub const expanded: u32 = 1 << 7;
+    pub const editable: u32 = 1 << 8;
+    pub const has_action: u32 = 1 << 9;
+    pub const focusable: u32 = 1 << 10;
+    pub const modal: u32 = 1 << 11;
+    pub const offscreen: u32 = 1 << 12;
 };
 
 pub const AxUpsert = extern struct {
