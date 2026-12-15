@@ -18,6 +18,7 @@ const damage = @import("damage.zig");
 const elements = @import("elements.zig");
 const policy = @import("policy.zig");
 const context = @import("context.zig");
+const cursor_mod = @import("cursor.zig");
 const Rect = abi.Rect;
 const Command = abi.Command;
 const Cmd = abi.Cmd;
@@ -149,6 +150,15 @@ pub const Engine = struct {
     provider_flags: u32 = abi.ProviderCapFlag.accepts_images | abi.ProviderCapFlag.supports_crops,
     ctx: context.Context = .{},
 
+    // independent logical agent cursor, tracked window geometry, and explicit foreground authorization
+    cursor: cursor_mod.Cursor = .{},
+    windows: cursor_mod.WindowTable = .{},
+    fg_auth_until: u64 = 0,
+    fg_auth_window: u64 = 0,
+    active_lane: u32 = abi.ExecLane.none,
+    active_window_id: u64 = 0,
+    active_target_rect: Rect = .{},
+
     stats: abi.Stats = .{},
 
     // ------------------------------------------------------------ layout
@@ -258,6 +268,10 @@ pub const Engine = struct {
         e.pend_provider_cancel = true;
         e.pend_audio_stop = true;
         e.pend_overlay_clear = true;
+        e.active_lane = abi.ExecLane.none;
+        e.active_window_id = 0;
+        e.active_target_rect = .{};
+        e.cursor.cancel(g);
         e.ctx.markObsoleteBefore(g);
         e.stats.gen = g;
     }
@@ -383,11 +397,37 @@ pub const Engine = struct {
                 return .ok;
             },
             abi.Ev.user_input => {
-                // Human input pre-empts the agent only while the agent is acting; otherwise it is ordinary use.
-                if (e.session and !e.takeover and e.agentActing()) {
+                const inp = ev.u.input;
+                if (!e.session or e.takeover) return .ok;
+                // Emergency cancellation always wins immediately, regardless of lane or activity.
+                if (inp.flags & abi.UserInputFlag.emergency != 0) {
                     e.takeover = true;
                     e.stats.takeover += 1;
                     e.bumpGen(abi.GenReason.takeover);
+                    return .ok;
+                }
+                if (!e.agentActing()) return .ok;
+                if (e.cfg.flags & abi.ConfigFlag.background_first == 0) {
+                    // Legacy mode: any human input while acting triggers takeover.
+                    e.takeover = true;
+                    e.stats.takeover += 1;
+                    e.bumpGen(abi.GenReason.takeover);
+                    return .ok;
+                }
+                // Background-first mode: conflict-aware interruption.
+                const lane = e.currentActiveLane();
+                if (lane == abi.ExecLane.foreground_shared or lane == abi.ExecLane.none) {
+                    // Strict human priority during shared foreground control.
+                    e.takeover = true;
+                    e.stats.takeover += 1;
+                    e.bumpGen(abi.GenReason.takeover);
+                    return .ok;
+                }
+                // Background lane (semantic or window-targeted): interrupt only on conflict or uncertain context.
+                if (e.inputConflictsWithBackground(inp)) {
+                    e.takeover = true;
+                    e.stats.takeover += 1;
+                    e.bumpGen(abi.GenReason.conflict);
                 }
                 return .ok;
             },
@@ -416,6 +456,9 @@ pub const Engine = struct {
                     e.bumpGen(abi.GenReason.cancel_event);
                     e.active_until = 0;
                     e.recur = @splat(.{});
+                    e.windows.clear();
+                    e.fg_auth_until = 0;
+                    e.fg_auth_window = 0;
                     e.resetPending();
                     e.req_keyframe = false;
                     e.req_ax_full = false;
@@ -431,15 +474,18 @@ pub const Engine = struct {
                 if (r.ok == 0) {
                     e.reject(a.p.action_id, abi.RejectReason.failed);
                     e.popAction();
+                    if (e.act_len == 0) e.cursor.setIdle(e.gen);
                 } else if (a.sent < a.text_len) {
                     a.state = .confirmed; // more slices to post
                 } else if (e.cfg.flags & abi.ConfigFlag.sched_plan != 0) {
                     e.startVerify(a);
                     e.popAction();
+                    if (e.act_len == 0) e.cursor.setIdle(e.gen);
                 } else {
                     e.pushDone(a.p.action_id);
                     e.popAction();
                     e.active_until = e.now + 2 * e.cfg.settle_ns;
+                    if (e.act_len == 0) e.cursor.setIdle(e.gen);
                 }
                 return .ok;
             },
@@ -450,8 +496,14 @@ pub const Engine = struct {
                 if (c.approved != 0) {
                     a.state = .confirmed;
                 } else {
-                    e.reject(a.p.action_id, abi.RejectReason.denied);
+                    const rej_reason = if (e.cfg.flags & abi.ConfigFlag.background_first != 0 and
+                        actionLane(a.p.kind) == abi.ExecLane.foreground_shared and !e.isForegroundAuthorized(a.p.window_id))
+                        abi.RejectReason.foreground_required
+                    else
+                        abi.RejectReason.denied;
+                    e.reject(a.p.action_id, rej_reason);
                     e.popAction();
+                    if (e.act_len == 0) e.cursor.setIdle(e.gen);
                 }
                 return .ok;
             },
@@ -511,8 +563,13 @@ pub const Engine = struct {
                     e.focus_window_id = f.window_id;
                     e.focus_ver = e.seq;
                     if (e.session) {
-                        e.req_keyframe = true;
-                        e.noteChange();
+                        // In background-first mode, focus changes do not force a keyframe while background actions execute.
+                        if (e.cfg.flags & abi.ConfigFlag.background_first == 0 or
+                            e.currentActiveLane() == abi.ExecLane.foreground_shared)
+                        {
+                            e.req_keyframe = true;
+                            e.noteChange();
+                        }
                     }
                 }
                 return .ok;
@@ -546,6 +603,36 @@ pub const Engine = struct {
                 if (pc.patch_px >= 8 and pc.patch_px <= 1024) e.cfg.patch_px = pc.patch_px;
                 if (pc.keyframe_token_cap > 0) e.cfg.keyframe_token_cap = pc.keyframe_token_cap;
                 if (pc.token_budget_per_min > 0) e.cfg.token_budget_per_min = pc.token_budget_per_min;
+                return .ok;
+            },
+            abi.Ev.window_state => {
+                const ws = ev.u.window_state;
+                if (ws.window_id == 0) return .invalid;
+                const res = e.windows.upsert(ws, e.seq + 1);
+                if (res.changed) {
+                    e.seq += 1;
+                    // Update cursor window-relative coordinates if tracking this window.
+                    if (e.cursor.state.window_id == ws.window_id) {
+                        if (ws.flags & (abi.WindowFlag.closed | abi.WindowFlag.off_workspace) != 0) {
+                            e.cursor.state.visible = 0;
+                            e.cursor.dirty = true;
+                        } else {
+                            e.cursor.updateWindowCoords(ws.bounds);
+                        }
+                    }
+                }
+                return .ok;
+            },
+            abi.Ev.foreground_auth => {
+                const fa = ev.u.foreground_auth;
+                if (fa.authorized != 0) {
+                    const dur = if (fa.duration_ns == 0) 30 * std.time.ns_per_s else fa.duration_ns;
+                    e.fg_auth_until = e.now +| dur;
+                    e.fg_auth_window = fa.window_id;
+                } else {
+                    e.fg_auth_until = 0;
+                    e.fg_auth_window = 0;
+                }
                 return .ok;
             },
             else => return .invalid,
@@ -849,39 +936,151 @@ pub const Engine = struct {
         return .ok;
     }
 
+    fn actionLane(kind: u32) u32 {
+        return switch (kind) {
+            abi.ActionKind.ax_press, abi.ActionKind.set_value => abi.ExecLane.background_semantic,
+            abi.ActionKind.bg_click, abi.ActionKind.bg_double_click, abi.ActionKind.bg_scroll, abi.ActionKind.bg_type, abi.ActionKind.bg_key => abi.ExecLane.background_window,
+            abi.ActionKind.click, abi.ActionKind.double_click, abi.ActionKind.type_text, abi.ActionKind.key, abi.ActionKind.scroll, abi.ActionKind.move, abi.ActionKind.drag => abi.ExecLane.foreground_shared,
+            else => abi.ExecLane.none,
+        };
+    }
+
+    fn currentActiveLane(e: *const Engine) u32 {
+        if (e.act_len > 0) return actionLane(e.actions[e.act_head].p.kind);
+        if (e.active_lane != abi.ExecLane.none and (e.verify != null or e.now < e.active_until)) return e.active_lane;
+        return abi.ExecLane.none;
+    }
+
+    fn isForegroundAuthorized(e: *const Engine, window_id: u64) bool {
+        if (e.fg_auth_until == 0 or e.now >= e.fg_auth_until) return false;
+        if (e.fg_auth_window != 0 and window_id != 0 and e.fg_auth_window != window_id) return false;
+        return true;
+    }
+
+    /// True if human input conflicts with the currently executing background operation or its context is uncertain.
+    fn inputConflictsWithBackground(e: *const Engine, inp: abi.UserInput) bool {
+        const win_id = if (e.act_len > 0 and e.actions[e.act_head].p.window_id != 0)
+            e.actions[e.act_head].p.window_id
+        else
+            e.active_window_id;
+        // 1. Same window: human clicked, typed, or interacted inside the agent's target window.
+        if (win_id != 0 and inp.window_id != 0) {
+            if (inp.window_id == win_id) return true;
+            // Explicitly attributed to a DIFFERENT window: unrelated human activity does not conflict.
+            return false;
+        }
+        // 2. Uncertain attribution (window_id == 0): conservatively check spatial overlap or keyboard ambiguity.
+        const target_rect = e.active_target_rect;
+        if (inp.flags & abi.UserInputFlag.keyboard != 0) {
+            // Unattributed keyboard input conflicts if the agent is currently typing/keying, or if active window is unknown.
+            if (win_id == 0) return true;
+            if (e.act_len > 0) {
+                const k = e.actions[e.act_head].p.kind;
+                if (k == abi.ActionKind.bg_type or k == abi.ActionKind.bg_key or k == abi.ActionKind.set_value) return true;
+            }
+            return false;
+        }
+        if (target_rect.w > 0 and target_rect.h > 0) {
+            const m = cursor_mod.conflict_margin_px;
+            const expanded: Rect = .{
+                .x = target_rect.x -| m,
+                .y = target_rect.y -| m,
+                .w = target_rect.w +| (2 * m),
+                .h = target_rect.h +| (2 * m),
+            };
+            if (contains(expanded, inp.x, inp.y)) return true;
+        }
+        // If we have no window attribution and no target rect to bound the conflict, treat clicks as conflicting.
+        if (win_id == 0 and (inp.flags & abi.UserInputFlag.click != 0)) return true;
+        return false;
+    }
+
+    fn cursorInteractionFor(kind: u32) u32 {
+        return switch (kind) {
+            abi.ActionKind.click, abi.ActionKind.double_click, abi.ActionKind.ax_press, abi.ActionKind.bg_click, abi.ActionKind.bg_double_click => abi.CursorInteraction.clicking,
+            abi.ActionKind.type_text, abi.ActionKind.key, abi.ActionKind.set_value, abi.ActionKind.bg_type, abi.ActionKind.bg_key => abi.CursorInteraction.typing,
+            abi.ActionKind.drag => abi.CursorInteraction.dragging,
+            abi.ActionKind.scroll, abi.ActionKind.bg_scroll => abi.CursorInteraction.scrolling,
+            abi.ActionKind.move => abi.CursorInteraction.moving,
+            else => abi.CursorInteraction.hovering,
+        };
+    }
+
     /// Preconditions. Returns a reject reason or 0.
     fn check(e: *Engine, a: *const Action) u32 {
         const p = a.p;
         const spatial = isSpatial(p.kind);
+        const lane = actionLane(p.kind);
         if (spatial and p.planned_at == 0) return abi.RejectReason.invalid;
         if ((p.kind == abi.ActionKind.ax_press or p.kind == abi.ActionKind.set_value) and p.target == 0) return abi.RejectReason.invalid;
-        // Snapshot-bound focus validation (Cua Driver semantics): if the focused app/window changed
-        // after the observation this action was planned against, reject so we never click/type into the wrong window.
-        if (p.planned_at > 0 and e.focus_ver > p.planned_at and (spatial or p.target != 0)) {
+        if (lane == abi.ExecLane.background_window and p.window_id == 0 and p.target == 0) return abi.RejectReason.invalid;
+
+        // Tracked window validation (existence, closure, and geometry freshness).
+        const win_entry: ?*const cursor_mod.WindowEntry = if (p.window_id != 0) e.windows.get(p.window_id) else null;
+        if (p.window_id != 0) {
+            if (win_entry) |w| {
+                if (w.flags & abi.WindowFlag.closed != 0) return abi.RejectReason.stale;
+                if (p.planned_at > 0 and w.geom_ver > p.planned_at) return abi.RejectReason.stale;
+            }
+        }
+
+        // Snapshot-bound focus validation: required for foreground actions (and in legacy mode for all targeted actions).
+        const check_focus = (e.cfg.flags & abi.ConfigFlag.background_first == 0) or (lane == abi.ExecLane.foreground_shared);
+        if (check_focus and p.planned_at > 0 and e.focus_ver > p.planned_at and (spatial or p.target != 0)) {
             return abi.RejectReason.focus_changed;
         }
+
         if (p.target != 0) {
             const el = e.store.get(p.target) orelse return abi.RejectReason.stale;
             if (el.geom_ver > p.planned_at) return abi.RejectReason.stale;
+            // Conservative handling of contradictory or invalid accessibility metadata.
+            if (e.cfg.flags & abi.ConfigFlag.background_first != 0) {
+                if (el.frame.w <= 0 or el.frame.h <= 0) return abi.RejectReason.ax_contradiction;
+                if ((el.flags & abi.AxFlag.enabled) == 0 and
+                    (p.kind == abi.ActionKind.ax_press or p.kind == abi.ActionKind.set_value))
+                {
+                    return abi.RejectReason.ax_contradiction;
+                }
+                if (win_entry) |w| {
+                    if (w.bounds.w > 0 and w.bounds.h > 0 and !intersects(w.bounds, el.frame)) {
+                        return abi.RejectReason.ax_contradiction;
+                    }
+                }
+                if (e.cfg.flags & abi.ConfigFlag.trust_ax == 0 and struckEl(el) and
+                    (p.kind == abi.ActionKind.ax_press or p.kind == abi.ActionKind.set_value))
+                {
+                    return abi.RejectReason.ax_contradiction;
+                }
+            }
             if (spatial and !contains(el.frame, p.x, p.y)) return abi.RejectReason.invalid;
             // Untrusted AX: AX carries no z-order, so a window or dialog raised over an unchanged target is invisible
             // to the element check. Pixels at the point changing after the plan's observation make the plan stale.
-            if (spatial and e.cfg.flags & abi.ConfigFlag.trust_ax == 0 and
+            if (spatial and lane == abi.ExecLane.foreground_shared and e.cfg.flags & abi.ConfigFlag.trust_ax == 0 and
                 e.tiles.maxSeqIn(.{ .x = p.x, .y = p.y, .w = 1, .h = 1 }) > p.planned_at) return abi.RejectReason.stale;
         } else if (spatial) {
-            const s = e.tiles.maxSeqIn(.{ .x = p.x, .y = p.y, .w = 1, .h = 1 });
-            if (s > p.planned_at) return abi.RejectReason.stale;
+            if (lane == abi.ExecLane.foreground_shared or e.windows.get(p.window_id) == null) {
+                const s = e.tiles.maxSeqIn(.{ .x = p.x, .y = p.y, .w = 1, .h = 1 });
+                if (s > p.planned_at) return abi.RejectReason.stale;
+            }
         }
         return 0;
     }
 
     fn needsConfirm(e: *Engine, a: *const Action) bool {
         var risk = a.p.risk;
+        // Background-first mode: never silently switch to global/foreground input without explicit authorization.
+        if (e.cfg.flags & abi.ConfigFlag.background_first != 0 and
+            actionLane(a.p.kind) == abi.ExecLane.foreground_shared and
+            !e.isForegroundAuthorized(a.p.window_id))
+        {
+            return true;
+        }
         if (a.p.target != 0) {
             if (e.store.get(a.p.target)) |el| {
                 const secure = (el.flags & abi.AxFlag.secure) != 0;
                 if (secure and (a.p.kind == abi.ActionKind.type_text or a.p.kind == abi.ActionKind.click or
-                    a.p.kind == abi.ActionKind.set_value or a.p.kind == abi.ActionKind.ax_press))
+                    a.p.kind == abi.ActionKind.set_value or a.p.kind == abi.ActionKind.ax_press or
+                    a.p.kind == abi.ActionKind.bg_click or a.p.kind == abi.ActionKind.bg_type))
                 {
                     risk = @max(risk, e.cfg.confirm_risk);
                 }
@@ -902,7 +1101,7 @@ pub const Engine = struct {
         const full = e.pollInto(out, &n, &deadline);
         // Output buffer full, or notices produced late in this poll: the host must call again immediately.
         const backlog = e.rej_len > 0 or e.pend_gen != null or e.pend_provider_cancel or e.pend_audio_stop or
-            e.pend_overlay_clear or e.pend_ax_resync;
+            e.pend_overlay_clear or e.pend_ax_resync or e.cursor.dirty;
         next_deadline.* = if (full or backlog) e.now else deadline;
         return n;
     }
@@ -911,10 +1110,15 @@ pub const Engine = struct {
     fn pollInto(e: *Engine, out: []Command, n: *u32, deadline: *u64) bool {
         const cap: u32 = @intCast(@min(out.len, std.math.maxInt(u32)));
 
-        // 0. timeouts (pure state transitions, no output)
+        // 0. timeouts & deterministic cursor animation (pure state transitions, no output)
         e.timeouts(deadline);
         e.verifyStep(deadline);
         e.burstEnds(deadline);
+        if (e.cfg.flags & abi.ConfigFlag.background_first != 0 or e.cursor.state.visible != 0) {
+            const win_bounds: ?Rect = if (e.windows.get(e.cursor.state.window_id)) |w| w.bounds else null;
+            const cdl = e.cursor.step(e.now, win_bounds);
+            deadline.* = @min(deadline.*, cdl);
+        }
 
         // 1. generation change and consequences
         if (e.pend_gen) |g| {
@@ -963,6 +1167,7 @@ pub const Engine = struct {
                         if (a.state == .queued and e.needsConfirm(a)) {
                             a.state = .awaiting_confirm;
                             a.deadline = e.now +| e.cfg.confirm_timeout_ns;
+                            if (e.cfg.flags & abi.ConfigFlag.background_first != 0) e.cursor.setBlocked(e.gen);
                             out[n.*] = e.cmd(Cmd.confirm_request, a.p.action_id, .{ .post = postOf(a, 0) });
                             n.* += 1;
                             deadline.* = @min(deadline.*, a.deadline);
@@ -980,11 +1185,48 @@ pub const Engine = struct {
                     a.deadline = e.now +| e.cfg.action_timeout_ns;
                     e.stats.actions_posted += 1;
                     e.last_post = @max(e.now, 1);
+                    const lane = actionLane(a.p.kind);
+                    e.active_lane = lane;
+                    e.active_window_id = if (a.p.window_id != 0) a.p.window_id else e.focus_window_id;
+                    var target_rect: Rect = .{};
+                    var cx: i32 = a.p.x;
+                    var cy: i32 = a.p.y;
                     if (a.p.target != 0) {
-                        if (e.store.get(a.p.target)) |el| e.last_target = el.frame;
-                    } else if (a.p.kind != abi.ActionKind.type_text and a.p.kind != abi.ActionKind.key) {
+                        if (e.store.get(a.p.target)) |el| {
+                            target_rect = el.frame;
+                            e.last_target = el.frame;
+                            if (cx == 0 and cy == 0) {
+                                cx = el.frame.x + @divTrunc(el.frame.w, 2);
+                                cy = el.frame.y + @divTrunc(el.frame.h, 2);
+                            }
+                        }
+                    } else if (a.p.kind != abi.ActionKind.type_text and a.p.kind != abi.ActionKind.key and
+                        a.p.kind != abi.ActionKind.bg_type and a.p.kind != abi.ActionKind.bg_key)
+                    {
                         const ts: i32 = @intCast(e.cfg.tile_px);
-                        e.last_target = .{ .x = a.p.x -| ts, .y = a.p.y -| ts, .w = 3 * ts, .h = 3 * ts };
+                        target_rect = .{ .x = a.p.x -| ts, .y = a.p.y -| ts, .w = 3 * ts, .h = 3 * ts };
+                        e.last_target = target_rect;
+                    }
+                    e.active_target_rect = target_rect;
+                    if (e.cfg.flags & abi.ConfigFlag.background_first != 0) {
+                        const we = e.windows.get(e.active_window_id);
+                        const wb: ?Rect = if (we) |w| w.bounds else null;
+                        const pid: i32 = if (we) |w| w.pid else e.focus_pid;
+                        const hidden = if (we) |w| (w.flags & abi.WindowFlag.off_workspace != 0) else false;
+                        e.cursor.moveTo(
+                            e.now,
+                            e.gen,
+                            cx,
+                            cy,
+                            a.p.target,
+                            e.active_window_id,
+                            pid,
+                            target_rect,
+                            cursorInteractionFor(a.p.kind),
+                            lane,
+                            wb,
+                            hidden,
+                        );
                     }
                     deadline.* = @min(deadline.*, a.deadline);
                     break;
@@ -994,6 +1236,14 @@ pub const Engine = struct {
 
         // notices produced by the action stage (stale/invalid) go out in the same poll
         if (e.drainNotices(out, n, cap)) return true;
+
+        // 4b. independent logical cursor update (optional visual overlay consumes this; headless ignores it)
+        if (e.cursor.dirty) {
+            if (n.* == cap) return true;
+            _ = e.cursor.takeDirty();
+            out[n.*] = e.cmd(Cmd.cursor_update, 0, .{ .cursor = e.cursor.state });
+            n.* += 1;
+        }
 
         // 5. observation
         if (n.* == cap) return true;
@@ -1019,7 +1269,7 @@ pub const Engine = struct {
 
     fn postOf(a: *const Action, chunk: u16) abi.Post {
         const text: abi.Bytes = if (chunk > 0) .{ .ptr = a.text[a.sent..].ptr, .len = chunk } else .{};
-        return .{ .kind = a.p.kind, .arg = a.p.arg, .x = a.p.x, .y = a.p.y, .text = text };
+        return .{ .kind = a.p.kind, .arg = a.p.arg, .x = a.p.x, .y = a.p.y, .text = text, .window_id = a.p.window_id };
     }
 
     fn timeouts(e: *Engine, deadline: *u64) void {
@@ -1510,10 +1760,11 @@ pub const Engine = struct {
     }
 };
 
-/// Actions aimed at a screen point: their target pixels must be unchanged since the plan's observation.
+/// Actions aimed at a screen point: their target pixels or window bounds must be fresh since the plan's observation.
 fn isSpatial(kind: u32) bool {
     return kind == abi.ActionKind.click or kind == abi.ActionKind.double_click or kind == abi.ActionKind.scroll or
-        kind == abi.ActionKind.drag;
+        kind == abi.ActionKind.drag or kind == abi.ActionKind.bg_click or kind == abi.ActionKind.bg_double_click or
+        kind == abi.ActionKind.bg_scroll;
 }
 
 fn contains(r: Rect, x: i32, y: i32) bool {

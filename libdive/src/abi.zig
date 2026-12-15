@@ -129,7 +129,10 @@ pub const ConfigFlag = struct {
     pub const sched_plan: u32 = 1 << 5;
     /// The revision 2 scheduler (all strategies). Untrusted AX is the default and is not part of this set.
     pub const sched_v2: u32 = sched_absolute | sched_noise | sched_adaptive_capture | sched_plan;
-    pub const all: u32 = no_ax_cover | trust_ax | sched_v2;
+    /// Background-first execution: independent virtual cursor, conflict-aware interruption, and explicit
+    /// foreground authorization before global/foreground input.
+    pub const background_first: u32 = 1 << 6;
+    pub const all: u32 = no_ax_cover | trust_ax | sched_v2 | background_first;
 };
 
 // ---------------------------------------------------------------- events (host -> engine)
@@ -159,6 +162,10 @@ pub const Ev = struct {
     pub const correction: u32 = 17;
     /// provider capability negotiation (adjusts patch_px, token budget, and vision mode dynamically).
     pub const provider_caps: u32 = 18;
+    /// tracked window geometry/visibility/occlusion update for background targeting and coordinate transforms.
+    pub const window_state: u32 = 19;
+    /// explicit foreground/global-input authorization grant or revocation.
+    pub const foreground_auth: u32 = 20;
 };
 
 pub const FrameStatus = struct {
@@ -199,11 +206,22 @@ pub const AxId = extern struct {
     id: u64 = 0,
 };
 
+pub const UserInputFlag = struct {
+    /// Emergency cancellation (e.g. kill-switch / double Escape): always preempts all lanes.
+    pub const emergency: u32 = 1 << 0;
+    pub const keyboard: u32 = 1 << 1;
+    pub const pointer: u32 = 1 << 2;
+    pub const click: u32 = 1 << 3;
+};
+
 pub const UserInput = extern struct {
     device: u32 = 0,
-    _pad: u32 = 0,
+    flags: u32 = 0,
     x: i32 = 0,
     y: i32 = 0,
+    pid: i32 = 0,
+    _pad2: u32 = 0,
+    window_id: u64 = 0,
 };
 
 pub const ActionKind = struct {
@@ -220,7 +238,17 @@ pub const ActionKind = struct {
     pub const ax_press: u32 = 8;
     /// replace the value of the accessibility element `target` with `text` (posted whole, not sliced).
     pub const set_value: u32 = 9;
-    pub const max: u32 = 9;
+    /// window-targeted background click (no physical cursor movement, no focus theft).
+    pub const bg_click: u32 = 10;
+    /// window-targeted background double click.
+    pub const bg_double_click: u32 = 11;
+    /// window-targeted background scroll.
+    pub const bg_scroll: u32 = 12;
+    /// window-targeted background text input.
+    pub const bg_type: u32 = 13;
+    /// window-targeted background key event.
+    pub const bg_key: u32 = 14;
+    pub const max: u32 = 14;
 };
 
 pub const Propose = extern struct {
@@ -234,6 +262,8 @@ pub const Propose = extern struct {
     risk: u32 = 0,
     arg: u32 = 0,
     text: Bytes = .{},
+    /// Target window id for background-window delivery or snapshot-bound window validation (0 = unspecified).
+    window_id: u64 = 0,
 };
 
 pub const Result = extern struct {
@@ -314,6 +344,27 @@ pub const ProviderCaps = extern struct {
     token_budget_per_min: u32 = 0,
 };
 
+pub const WindowFlag = struct {
+    pub const visible: u32 = 1 << 0;
+    pub const occluded: u32 = 1 << 1;
+    pub const off_workspace: u32 = 1 << 2;
+    pub const closed: u32 = 1 << 3;
+};
+
+pub const WindowState = extern struct {
+    window_id: u64 = 0,
+    pid: i32 = 0,
+    flags: u32 = 0,
+    bounds: Rect = .{},
+};
+
+pub const ForegroundAuth = extern struct {
+    authorized: u32 = 0,
+    _pad: u32 = 0,
+    window_id: u64 = 0,
+    duration_ns: u64 = 0,
+};
+
 pub const EventPayload = extern union {
     frame: Frame,
     ax: AxUpsert,
@@ -330,6 +381,8 @@ pub const EventPayload = extern union {
     speech_onset: SpeechOnset,
     correction: Correction,
     provider_caps: ProviderCaps,
+    window_state: WindowState,
+    foreground_auth: ForegroundAuth,
 };
 
 pub const Event = extern struct {
@@ -354,6 +407,7 @@ pub const Cmd = struct {
     pub const gen_changed: u32 = 9;
     pub const ax_resync: u32 = 10;
     pub const action_done: u32 = 11;
+    pub const cursor_update: u32 = 12;
 };
 
 /// Observation content flags (bitmask in Observe.what).
@@ -376,6 +430,9 @@ pub const RejectReason = struct {
     pub const secure: u32 = 9; // target is a secure field
     pub const no_effect: u32 = 10; // sched_plan: an earlier action of the plan had no visible effect
     pub const focus_changed: u32 = 11; // focused app/window changed after planned_at
+    pub const foreground_required: u32 = 12; // foreground/global input requires explicit authorization
+    pub const conflict: u32 = 13; // human interacted with the active background target/window
+    pub const ax_contradiction: u32 = 14; // accessibility metadata contradicted live geometry/state
 };
 
 /// action_done detail (sched_plan).
@@ -390,6 +447,49 @@ pub const GenReason = struct {
     pub const cancel_event: u32 = 2;
     pub const cancel_async: u32 = 3;
     pub const correction: u32 = 4;
+    pub const conflict: u32 = 5;
+};
+
+pub const CursorInteraction = struct {
+    pub const idle: u32 = 0;
+    pub const moving: u32 = 1;
+    pub const hovering: u32 = 2;
+    pub const clicking: u32 = 3;
+    pub const typing: u32 = 4;
+    pub const dragging: u32 = 5;
+    pub const scrolling: u32 = 6;
+    pub const blocked: u32 = 7;
+};
+
+pub const ExecLane = struct {
+    pub const none: u32 = 0;
+    pub const background_semantic: u32 = 1;
+    pub const background_window: u32 = 2;
+    pub const foreground_shared: u32 = 3;
+};
+
+pub const CursorState = extern struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    from_x: i32 = 0,
+    from_y: i32 = 0,
+    to_x: i32 = 0,
+    to_y: i32 = 0,
+    win_x: i32 = 0,
+    win_y: i32 = 0,
+    target_rect: Rect = .{},
+    target_id: u64 = 0,
+    window_id: u64 = 0,
+    pid: i32 = 0,
+    gen: u32 = 0,
+    interaction: u32 = CursorInteraction.idle,
+    lane: u32 = ExecLane.none,
+    visible: u32 = 0,
+    progress_bps: u32 = 10000,
+    click_pulse: u32 = 0,
+    _pad: u32 = 0,
+    move_start_ns: u64 = 0,
+    move_duration_ns: u64 = 0,
 };
 
 pub const max_obs_rects = 8;
@@ -400,6 +500,7 @@ pub const Post = extern struct {
     x: i32 = 0,
     y: i32 = 0,
     text: Bytes = .{},
+    window_id: u64 = 0,
 };
 
 pub const Observe = extern struct {
@@ -435,6 +536,7 @@ pub const CommandPayload = extern union {
     reject: Reject,
     capture: Capture,
     gen: GenChanged,
+    cursor: CursorState,
 };
 
 pub const Command = extern struct {

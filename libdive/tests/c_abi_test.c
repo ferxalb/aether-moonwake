@@ -110,6 +110,9 @@ int main(void) {
   CHECK(dive_feed(e, t, &ev, 1, &acc) == DIVE_OK);
   ev.u.interest.mode = DIVE_INTEREST_CLEAR_ALL;
   CHECK(dive_feed(e, t, &ev, 1, &acc) == DIVE_OK);
+  dive_cursor_state_t cs;
+  memset(&cs, 0, sizeof cs);
+  CHECK(dive_cursor_state(e, &cs) == DIVE_OK && cs.gen == dive_current_gen(e));
   free(mem);
 
   /* revision-1 config caller (original layout, 128 bytes): only that prefix is read; it gets Phase 1A semantics */

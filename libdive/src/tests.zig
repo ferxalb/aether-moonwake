@@ -1134,3 +1134,198 @@ test "pure zig semantic element matcher ranks interactive exact match first" {
     try testing.expectEqual(@as(u64, 2), matches[0].id);
     try testing.expectEqual(@as(u32, 1), matches[0].exact);
 }
+
+test "background_first: unrelated human input does not interrupt background semantic action; same-window input does" {
+    var cfg = cfgDefault();
+    cfg.flags = abi.ConfigFlag.background_first;
+    var h = try H.init(cfg);
+    defer h.deinit();
+
+    // Window A (agent target) and Window B (human workspace)
+    _ = h.feed(.{ .kind = abi.Ev.window_state, .u = .{ .window_state = .{
+        .window_id = 100,
+        .pid = 10,
+        .flags = abi.WindowFlag.visible,
+        .bounds = .{ .x = 0, .y = 0, .w = 600, .h = 500 },
+    } } });
+    _ = h.feed(.{ .kind = abi.Ev.window_state, .u = .{ .window_state = .{
+        .window_id = 200,
+        .pid = 20,
+        .flags = abi.WindowFlag.visible,
+        .bounds = .{ .x = 700, .y = 0, .w = 600, .h = 500 },
+    } } });
+    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
+        .id = 55,
+        .role = 2, // button
+        .flags = abi.AxFlag.enabled | abi.AxFlag.authoritative,
+        .frame = .{ .x = 50, .y = 60, .w = 100, .h = 30 },
+        .label = .{ .ptr = "Increment".ptr, .len = 9 },
+    } } });
+    const o0 = try h.session();
+
+    // Propose background semantic action on Window A
+    _ = h.feed(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = .{
+        .action_id = 1,
+        .planned_at = o0.seq,
+        .target = 55,
+        .gen = o0.gen,
+        .kind = abi.ActionKind.ax_press,
+        .x = 100,
+        .y = 75,
+        .window_id = 100,
+    } } });
+    const c1 = h.poll();
+    try testing.expect(H.find(c1, abi.Cmd.post_input) != null);
+    const cu = H.find(c1, abi.Cmd.cursor_update) orelse return error.MissingCursorUpdate;
+    try testing.expectEqual(@as(u32, 1), cu.u.cursor.visible);
+    try testing.expectEqual(abi.ExecLane.background_semantic, cu.u.cursor.lane);
+    try testing.expectEqual(@as(i32, 100), cu.u.cursor.x);
+    try testing.expectEqual(@as(i32, 75), cu.u.cursor.y);
+    try testing.expectEqual(@as(u64, 100), cu.u.cursor.window_id);
+
+    // Human moves mouse, clicks, and types in Window B -> must NOT cause takeover or cancel
+    _ = h.feed(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
+        .flags = abi.UserInputFlag.pointer | abi.UserInputFlag.click,
+        .x = 900,
+        .y = 200,
+        .pid = 20,
+        .window_id = 200,
+    } } });
+    _ = h.feed(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
+        .flags = abi.UserInputFlag.keyboard,
+        .pid = 20,
+        .window_id = 200,
+    } } });
+    try testing.expectEqual(o0.gen, root.dive_current_gen(h.e));
+    var st: abi.Stats = .{};
+    _ = root.dive_stats(h.e, &st);
+    try testing.expectEqual(@as(u32, 0), st.takeover);
+
+    // Complete action 1
+    _ = h.feed(.{ .kind = abi.Ev.action_result, .u = .{ .result = .{ .action_id = 1, .ok = 1 } } });
+    const c2 = h.poll();
+    try testing.expect(H.find(c2, abi.Cmd.action_done) != null);
+
+    // Propose second background action on Window A, then human clicks INSIDE Window A -> CONFLICT!
+    _ = h.feed(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = .{
+        .action_id = 2,
+        .planned_at = o0.seq,
+        .target = 55,
+        .gen = o0.gen,
+        .kind = abi.ActionKind.ax_press,
+        .x = 100,
+        .y = 75,
+        .window_id = 100,
+    } } });
+    _ = h.poll();
+    _ = h.feed(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
+        .flags = abi.UserInputFlag.pointer | abi.UserInputFlag.click,
+        .x = 120,
+        .y = 80,
+        .pid = 10,
+        .window_id = 100,
+    } } });
+    const c3 = h.poll();
+    const gc = H.find(c3, abi.Cmd.gen_changed) orelse return error.MissingConflictGen;
+    try testing.expectEqual(abi.GenReason.conflict, gc.u.gen.reason);
+    var cs: abi.CursorState = .{};
+    try testing.expectEqual(abi.Status.ok, root.dive_cursor_state(h.e, &cs));
+    try testing.expectEqual(@as(u32, 0), cs.visible);
+}
+
+test "background_first: foreground input never executes silently; requires explicit auth or confirmation" {
+    var cfg = cfgDefault();
+    cfg.flags = abi.ConfigFlag.background_first;
+    var h = try H.init(cfg);
+    defer h.deinit();
+    const o0 = try h.session();
+
+    // Unauthorized foreground click -> confirm_request, not post_input
+    _ = propose(&h, 10, o0.gen, o0.seq, abi.ActionKind.click, 300, 300, 0, 0, "");
+    const c1 = h.poll();
+    try testing.expect(H.find(c1, abi.Cmd.confirm_request) != null);
+    try testing.expect(H.find(c1, abi.Cmd.post_input) == null);
+
+    // Decline -> rejected with foreground_required
+    _ = h.feed(.{ .kind = abi.Ev.confirm, .u = .{ .confirm = .{ .action_id = 10, .approved = 0 } } });
+    const c2 = h.poll();
+    const r = H.find(c2, abi.Cmd.reject) orelse return error.MissingReject;
+    try testing.expectEqual(abi.RejectReason.foreground_required, r.u.reject.reason);
+
+    // Explicit foreground authorization allows foreground click, and human input strictly preempts it
+    _ = h.feed(.{ .kind = abi.Ev.foreground_auth, .u = .{ .foreground_auth = .{
+        .authorized = 1,
+        .window_id = 0,
+        .duration_ns = 5000 * ms,
+    } } });
+    _ = propose(&h, 11, o0.gen, o0.seq, abi.ActionKind.click, 300, 300, 0, 0, "");
+    const c3 = h.poll();
+    try testing.expect(H.find(c3, abi.Cmd.post_input) != null);
+
+    // Any human input during shared foreground execution triggers immediate takeover
+    _ = h.feed(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
+        .flags = abi.UserInputFlag.pointer,
+        .x = 10,
+        .y = 10,
+        .pid = 20,
+        .window_id = 200,
+    } } });
+    const c4 = h.poll();
+    const gc = H.find(c4, abi.Cmd.gen_changed) orelse return error.MissingTakeover;
+    try testing.expectEqual(abi.GenReason.takeover, gc.u.gen.reason);
+}
+
+test "background_first: contradictory AX metadata is rejected conservatively" {
+    var cfg = cfgDefault();
+    cfg.flags = abi.ConfigFlag.background_first;
+    var h = try H.init(cfg);
+    defer h.deinit();
+    _ = h.feed(.{ .kind = abi.Ev.window_state, .u = .{ .window_state = .{
+        .window_id = 100,
+        .pid = 10,
+        .flags = abi.WindowFlag.visible,
+        .bounds = .{ .x = 0, .y = 0, .w = 400, .h = 300 },
+    } } });
+    // Element claims to be outside window bounds (contradictory AX)
+    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
+        .id = 77,
+        .role = 2,
+        .flags = abi.AxFlag.enabled,
+        .frame = .{ .x = 900, .y = 800, .w = 80, .h = 28 },
+        .label = .{ .ptr = "Ghost".ptr, .len = 5 },
+    } } });
+    // Disabled element
+    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
+        .id = 78,
+        .role = 2,
+        .flags = 0, // disabled
+        .frame = .{ .x = 50, .y = 50, .w = 80, .h = 28 },
+        .label = .{ .ptr = "Disabled".ptr, .len = 8 },
+    } } });
+    const o0 = try h.session();
+
+    _ = h.feed(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = .{
+        .action_id = 1,
+        .planned_at = o0.seq,
+        .target = 77,
+        .gen = o0.gen,
+        .kind = abi.ActionKind.ax_press,
+        .window_id = 100,
+    } } });
+    const c1 = h.poll();
+    const r1 = H.find(c1, abi.Cmd.reject) orelse return error.MissingReject;
+    try testing.expectEqual(abi.RejectReason.ax_contradiction, r1.u.reject.reason);
+
+    _ = h.feed(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = .{
+        .action_id = 2,
+        .planned_at = o0.seq,
+        .target = 78,
+        .gen = o0.gen,
+        .kind = abi.ActionKind.ax_press,
+        .window_id = 100,
+    } } });
+    const c2 = h.poll();
+    const r2 = H.find(c2, abi.Cmd.reject) orelse return error.MissingReject;
+    try testing.expectEqual(abi.RejectReason.ax_contradiction, r2.u.reject.reason);
+}
+

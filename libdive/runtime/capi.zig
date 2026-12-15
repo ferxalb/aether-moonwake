@@ -4,7 +4,7 @@
 const std = @import("std");
 const dive = @import("dive");
 const rtm = @import("runtime.zig");
-const mac = @import("mac.zig");
+const mac = @import("platform.zig");
 const sync = @import("sync.zig");
 const rpc = @import("rpc.zig");
 const Voice = @import("voice.zig").Voice;
@@ -164,6 +164,13 @@ export fn odr_status_json(h: ?*Handle, buf: ?[*]u8, cap: usize) usize {
     if (s.len > cap) return 0;
     @memcpy(b[0..s.len], s);
     return s.len;
+}
+
+export fn odr_cursor_state(h: ?*Handle, out: ?*dive.abi.CursorState) i32 {
+    const x = h orelse return -1;
+    const o = out orelse return -1;
+    o.* = x.rt.cursorState();
+    return 0;
 }
 
 /// external != 0: the embedder pushes PCM16 mono 24 kHz with odr_push_audio; otherwise the runtime captures the

@@ -61,14 +61,27 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
         const conn = c.accept(fd, null, null);
         if (conn < 0) continue;
         // Only the owning user may connect (the socket mode already restricts this; checked again here).
-        var uid: c.uid_t = 0;
-        var gid: c.gid_t = 0;
-        if (getpeereid(conn, &uid, &gid) != 0 or uid != c.getuid()) {
+        if (!peerMatchesUser(conn)) {
             _ = c.close(conn);
             continue;
         }
         mcp.serveFds(gpa, rt, conn, conn) catch {};
         _ = c.close(conn);
+    }
+}
+
+fn peerMatchesUser(conn: c.fd_t) bool {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux) {
+        const Ucred = extern struct { pid: c.pid_t, uid: c.uid_t, gid: c.gid_t };
+        var cred: Ucred = .{ .pid = 0, .uid = 0, .gid = 0 };
+        var len: c.socklen_t = @sizeOf(Ucred);
+        if (c.getsockopt(conn, c.SOL.SOCKET, c.SO.PEERCRED, std.mem.asBytes(&cred).ptr, &len) != 0) return false;
+        return cred.uid == c.getuid();
+    } else {
+        var uid: c.uid_t = 0;
+        var gid: c.gid_t = 0;
+        return getpeereid(conn, &uid, &gid) == 0 and uid == c.getuid();
     }
 }
 
@@ -84,6 +97,14 @@ fn connectTo(path: []const u8) ?c.fd_t {
 }
 
 extern "c" var environ: [*:null]?[*:0]u8;
+extern "c" fn posix_spawn(
+    pid: *c.pid_t,
+    path: [*:0]const u8,
+    file_actions: ?*const anyopaque,
+    attrp: ?*const anyopaque,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]u8,
+) c_int;
 
 /// Connects to the service, spawning `opendive serve` (this executable) if it is not running.
 fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
@@ -93,7 +114,7 @@ fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
     const self: [*:0]const u8 = args.vector[0];
     const argv = [_:null]?[*:0]const u8{ self, "serve", null };
     var pid: c.pid_t = 0;
-    if (c.posix_spawn(&pid, self, null, null, @ptrCast(&argv), @ptrCast(environ)) != 0) return null;
+    if (posix_spawn(&pid, self, null, null, &argv, environ) != 0) return null;
     const deadline = sync.now() + 5 * std.time.ns_per_s;
     while (sync.now() < deadline) {
         sync.sleepNs(20 * std.time.ns_per_ms);
