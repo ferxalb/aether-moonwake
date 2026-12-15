@@ -1,10 +1,10 @@
 /* OpenDive runtime C ABI (libopendive.a). Embeds the complete headless engine: the sans-I/O core (dive.h), the
- * provider session, the agent loop and the macOS platform layer, with its own bounded worker threads.
+ * provider session, the agent loop, the live desktop spatial map and the platform layer (Linux X11/AT-SPI2 or
+ * macOS), with its own bounded worker threads.
  *
  * Threading: every function may be called from any thread. odr_next_event blocks the caller up to the timeout;
  * call it from a dedicated thread. No callbacks re-enter the caller. Strings are borrowed for the call.
- * Version: ODR_ABI_VERSION. Link: CoreFoundation, CoreGraphics, ApplicationServices, ImageIO, Security,
- * AudioToolbox. */
+ * Version: ODR_ABI_VERSION. */
 #ifndef OPENDIVE_H
 #define OPENDIVE_H
 
@@ -90,6 +90,9 @@ int32_t odr_next_event(odr_runtime *ODR_NULLABLE rt, int32_t timeout_ms, odr_eve
 void odr_set_api_key(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE key, size_t len);
 uint32_t odr_has_api_key(odr_runtime *ODR_NULLABLE rt);
 size_t odr_status_json(odr_runtime *ODR_NULLABLE rt, char *ODR_NULLABLE buf, size_t cap);
+size_t odr_capabilities_json(char *ODR_NULLABLE buf, size_t cap);
+size_t odr_desk_exec(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE cmd, size_t cmd_len, uint32_t refresh,
+                     char *ODR_NULLABLE out_buf, size_t out_cap);
 int32_t odr_cursor_state(odr_runtime *ODR_NULLABLE rt, void *ODR_NULLABLE out_dive_cursor_state);
 int32_t odr_voice_start(odr_runtime *ODR_NULLABLE rt, uint32_t external_audio);
 void odr_voice_stop(odr_runtime *ODR_NULLABLE rt);

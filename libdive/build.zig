@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
         } else if (target.result.os.tag == .linux) {
             for ([_]*std.Build.Module{ rt_mod, capi_mod }) |m| {
                 m.addCSourceFile(.{ .file = b.path("runtime/linux_pal.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra" } });
-                for ([_][]const u8{ "x11", "xtst", "xdamage", "xfixes", "xext", "atspi-2", "dbus-1", "gobject-2.0", "glib-2.0" }) |syslib| {
+                for ([_][]const u8{ "x11", "xtst", "xdamage", "xfixes", "xext", "xcomposite", "atspi-2", "dbus-1", "gobject-2.0", "glib-2.0", "z" }) |syslib| {
                     m.linkSystemLibrary(syslib, .{});
                 }
             }

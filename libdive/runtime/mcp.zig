@@ -53,7 +53,7 @@ pub fn handle(rt: *rtm.Runtime, msg: []const u8, w: *json.Writer, img: []u8) voi
         w.str(if (want.len > 0) want else protocol_version);
         w.raw(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"opendive\",\"version\":\"");
         w.raw(rtm.version);
-        w.raw("\"},\"instructions\":\"OpenDive operates the user's macOS desktop. Use opendive_task for natural-language goals and opendive_local for exact commands. The human can take over at any time by moving the mouse or typing; consequential steps are confirmed by the human locally.\"}}");
+        w.raw("\"},\"instructions\":\"OpenDive operates the user's desktop (Linux and macOS). Use opendive_desk for live spatial map queries and verified local actions, opendive_local for deterministic commands, opendive_capabilities to inspect display/AT-SPI/portal support, and opendive_task for natural-language goals. The human can take over at any time by moving the mouse or typing; consequential steps are confirmed locally.\"}}");
         return;
     }
     if (std.mem.eql(u8, method, "ping")) {

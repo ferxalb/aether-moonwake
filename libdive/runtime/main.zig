@@ -20,19 +20,22 @@ const service = @import("service.zig");
 const Voice = @import("voice.zig").Voice;
 
 const usage =
-    \\opendive {s} — headless real-time computer-use engine for macOS
+    \\opendive {s} — headless real-time computer-use engine (Linux & macOS)
     \\
     \\usage:
-    \\  opendive run [options] "<task>"   perform a task headlessly
+    \\  opendive run [options] "<task>"   perform a task headlessly (local intents/procedures run without a model)
     \\  opendive chat [options]           interactive session (stdin; --voice for speech)
     \\  opendive do "<command>"           local command without a model (try: opendive do help)
+    \\  opendive observe                  inspect the live desktop spatial map (alias for: desk map)
+    \\  opendive find "<query>"           find controls in the live desktop map (alias for: desk find)
+    \\  opendive desk "<command>"         live desktop map, verified actions and procedures (try: opendive desk help)
+    \\  opendive capabilities             inspect display server (X11/XWayland/Wayland), AT-SPI 2, XDamage and portals
     \\  opendive mcp [options]            MCP server over stdio
     \\  opendive serve [--idle SECONDS]   local service (MCP over a Unix socket)
-    \\  opendive desk "<command>"         local desktop map query without a model (try: opendive desk help)
     \\  opendive call <tool> ['<json>']   call a service tool, starting the service on demand
-    \\  opendive key set|status|delete    API key in the Keychain (set reads the key from stdin)
-    \\  opendive doctor                   check permissions, key and timings
-    \\  opendive permissions              ask macOS for Accessibility and Screen Recording
+    \\  opendive key set|status|delete    manage API key (macOS Keychain or OPENAI_API_KEY)
+    \\  opendive doctor                   check permissions, capabilities, key and timings
+    \\  opendive permissions              check or request Accessibility and Screen Recording permissions
     \\  opendive bench [--runs N]         measure capture/encode/AX latency
     \\
     \\options:
@@ -127,16 +130,35 @@ pub fn main(init: std.process.Init) u8 {
     }
 
     if (eq(cmd, "key")) return keyCmd(&f);
+    if (eq(cmd, "capabilities")) {
+        var cb: [1024]u8 = undefined;
+        io.print(1, "{s}\n", .{mac.formatCapabilitiesJson(&cb)});
+        return 0;
+    }
     if (eq(cmd, "doctor")) return doctor(gpa, &f);
     if (eq(cmd, "permissions")) {
         // Registers this binary in System Settings (Accessibility, Screen Recording) with the system prompts.
         const ax = mac.Ax.requestTrust();
         const sc = mac.screenRecordingGranted() or mac.requestScreenRecording();
-        io.print(1, "accessibility: {s}\nscreen recording: {s}\n", .{ if (ax) "granted" else "requested (enable opendive in System Settings)", if (sc) "granted" else "requested (enable opendive in System Settings)" });
+        io.print(1, "accessibility: {s}\nscreen recording: {s}\n", .{ if (ax) "granted" else "unavailable", if (sc) "granted" else "unavailable" });
         return if (ax and sc) 0 else 1;
     }
     if (eq(cmd, "bench")) return bench(gpa, &f);
     if (eq(cmd, "desk")) return service.deskCmd(gpa, f.positional[0..f.n_pos], init.minimal.args);
+    if (eq(cmd, "observe")) {
+        const sub = [_][]const u8{"map"};
+        return service.deskCmd(gpa, &sub, init.minimal.args);
+    }
+    if (eq(cmd, "find")) {
+        if (f.n_pos == 0) {
+            io.print(2, "opendive find: missing query\n", .{});
+            return 3;
+        }
+        var sub: [9][]const u8 = undefined;
+        sub[0] = "find";
+        for (f.positional[0..f.n_pos], 0..) |p, idx| sub[1 + idx] = p;
+        return service.deskCmd(gpa, sub[0 .. 1 + f.n_pos], init.minimal.args);
+    }
     if (eq(cmd, "call")) return service.callCmd(gpa, f.positional[0..f.n_pos], init.minimal.args);
     if (eq(cmd, "-h") or eq(cmd, "--help") or eq(cmd, "help")) {
         io.print(1, usage, .{rtm.version});
@@ -287,7 +309,11 @@ fn printUntilFinished(rt: *rtm.Runtime, f: *const Flags, local: bool) u8 {
     var ev: rtm.Event = undefined;
     while (rt.nextEvent(std.math.maxInt(u64), &ev)) {
         printEvent(&ev, f, t0);
-        if (local and ev.kind == .local_result) return if (std.mem.startsWith(u8, ev.textSlice(), "Not ") or std.mem.startsWith(u8, ev.textSlice(), "No ")) 1 else 0;
+        if (local and ev.kind == .local_result) {
+            const s = ev.textSlice();
+            const bad = std.mem.startsWith(u8, s, "Not ") or std.mem.startsWith(u8, s, "No ") or std.mem.startsWith(u8, s, "Unverified") or std.mem.startsWith(u8, s, "Ambiguous") or std.mem.startsWith(u8, s, "Refused") or std.mem.startsWith(u8, s, "Failed") or std.mem.startsWith(u8, s, "Declined");
+            return if (bad) 1 else 0;
+        }
         if (ev.kind == .finished) {
             if (!f.json_out) printStats(rt);
             return switch (@as(dive.agent.Outcome, @enumFromInt(ev.id))) {
@@ -396,9 +422,11 @@ fn doctor(gpa: std.mem.Allocator, f: *const Flags) u8 {
     var kb: [256]u8 = undefined;
     const key = loadKey(&kb) != null;
     io.print(1, "opendive {s}\n", .{rtm.version});
-    io.print(1, "  accessibility:     {s}\n", .{if (ax) "granted" else "NOT granted (System Settings > Privacy & Security > Accessibility)"});
-    io.print(1, "  screen recording:  {s}\n", .{if (screen) "granted" else "NOT granted (System Settings > Privacy & Security > Screen Recording)"});
-    io.print(1, "  api key:           {s}\n", .{if (key) "configured" else "missing (opendive key set)"});
+    var cap_buf: [1024]u8 = undefined;
+    io.print(1, "  capabilities:      {s}\n", .{mac.formatCapabilitiesJson(&cap_buf)});
+    io.print(1, "  accessibility:     {s}\n", .{if (ax) "granted" else "NOT granted"});
+    io.print(1, "  screen capture:    {s}\n", .{if (screen) "available" else "NOT available"});
+    io.print(1, "  api key:           {s}\n", .{if (key) "configured" else "missing (OPENAI_API_KEY or opendive key set)"});
     const d = mac.Display.main(f.width);
     io.print(1, "  model space:       {d}x{d}\n", .{ d.model_w, d.model_h });
     var cap = mac.Capturer.init(gpa, d) catch {
@@ -415,7 +443,7 @@ fn doctor(gpa: std.mem.Allocator, f: *const Flags) u8 {
     const j = cap.encode(.jpeg, 0.8, jbuf);
     const t2 = sync.now();
     io.print(1, "  capture+scale:     {d:.1} ms (first frame, includes setup)\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e6});
-    io.print(1, "  jpeg:              {d:.1} ms, {d} KB\n", .{ @as(f64, @floatFromInt(t2 - t1)) / 1e6, if (j) |x| x.len / 1024 else 0 });
+    io.print(1, "  encode ({s}): {d:.1} ms, {d} KB\n", .{ mac.Capturer.default_mime, @as(f64, @floatFromInt(t2 - t1)) / 1e6, if (j) |x| x.len / 1024 else 0 });
     if (ax) {
         var a = mac.Ax.init(gpa, 1024) catch return 1;
         const t3 = sync.now();
@@ -469,9 +497,9 @@ fn bench(gpa: std.mem.Allocator, f: *const Flags) u8 {
     io.print(1, "opendive bench — {d} runs, model space {d}x{d}, {s}\n", .{ n, d.model_w, d.model_h, @tagName(@import("builtin").mode) });
     report("capture+scale", cap_ns);
     report("tile diff (SIMD)", diff_ns);
-    report("jpeg q0.8", enc_ns);
+    report(mac.Capturer.default_mime, enc_ns);
     if (ax_ok) report("ax snapshot", ax_ns);
-    io.print(1, "  mean jpeg size: {d} KB; ax elements: {d}\n", .{ bytes / n / 1024, ax_elems });
+    io.print(1, "  mean encoded size ({s}): {d} KB; ax elements: {d}\n", .{ mac.Capturer.default_mime, bytes / n / 1024, ax_elems });
     return 0;
 }
 

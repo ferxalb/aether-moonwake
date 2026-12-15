@@ -77,6 +77,7 @@ const Verify = struct {
     start: u64,
     effect: u64 = 0, // first matching change (0 = none yet)
     last: u64 = 0, // latest matching change
+    ax_confirmed: bool = false, // confirmed by fresh semantic AX / focus / window evidence
 };
 
 pub const Engine = struct {
@@ -562,6 +563,7 @@ pub const Engine = struct {
                     e.focus_pid = f.pid;
                     e.focus_window_id = f.window_id;
                     e.focus_ver = e.seq;
+                    if (e.verify != null) e.effectNote(.{}, 0, .trigger, true);
                     if (e.session) {
                         // In background-first mode, focus changes do not force a keyframe while background actions execute.
                         if (e.cfg.flags & abi.ConfigFlag.background_first == 0 or
@@ -611,6 +613,7 @@ pub const Engine = struct {
                 const res = e.windows.upsert(ws, e.seq + 1);
                 if (res.changed) {
                     e.seq += 1;
+                    if (e.verify != null) e.effectNote(ws.bounds, 0, .trigger, true);
                     // Update cursor window-relative coordinates if tracking this window.
                     if (e.cursor.state.window_id == ws.window_id) {
                         if (ws.flags & (abi.WindowFlag.closed | abi.WindowFlag.off_workspace) != 0) {
@@ -701,7 +704,7 @@ pub const Engine = struct {
             break :blk e.recurClass(key);
         };
         e.noteForeign(c, own);
-        e.effectNote(r, 0, c);
+        e.effectNote(r, 0, c, false);
         return c;
     }
 
@@ -715,7 +718,7 @@ pub const Engine = struct {
         else
             e.recurClass(elements.Store.hashIdPub(id) | 1 << 63);
         e.noteForeign(c, own);
-        e.effectNote(frame, id, c);
+        e.effectNote(frame, id, c, true);
         return c;
     }
 
@@ -829,7 +832,7 @@ pub const Engine = struct {
         e.verify = v;
     }
 
-    fn effectNote(e: *Engine, r: Rect, id: u64, c: Class) void {
+    fn effectNote(e: *Engine, r: Rect, id: u64, c: Class, semantic: bool) void {
         const v = &(e.verify orelse return);
         // An action's effect is often away from its target (a click updates a status line, a list, a counter):
         // any triggering change while it settles counts; a change at the target counts even if classed noise.
@@ -837,12 +840,14 @@ pub const Engine = struct {
         if (!hit) return;
         if (v.effect == 0) v.effect = @max(e.now, 1);
         v.last = e.now;
+        if (semantic) v.ax_confirmed = true;
     }
 
-    /// Settle of an action's effect before the next action of the plan is posted: two active capture frames.
+    /// Settle of an action's effect before the next action of the plan is posted: two active capture frames
+    /// for pixel-only damage, or one active frame when confirmed by fresh semantic AX / focus / window evidence.
     fn verifyStep(e: *Engine, deadline: *u64) void {
         const v = e.verify orelse return;
-        const settle = 2 * e.cfg.capture_active_ns;
+        const settle = if (v.ax_confirmed) e.cfg.capture_active_ns else 2 * e.cfg.capture_active_ns;
         if (v.effect != 0) {
             // settled, or still changing one effect_timeout after it started (a spinner at the target): seen
             const done = @min(v.last +| settle, v.effect +| e.cfg.effect_timeout_ns);
@@ -1304,7 +1309,7 @@ pub const Engine = struct {
             if (e.continuousNoiseActive(deadline)) return e.cfg.capture_idle_ns;
             return e.cfg.capture_active_ns;
         }
-        if (e.act_len > 0 or e.now < e.active_until or e.pending_first != 0) return e.cfg.capture_active_ns;
+        if (e.act_len > 0 or e.verify != null or e.now < e.active_until or e.pending_first != 0) return e.cfg.capture_active_ns;
         return e.cfg.capture_idle_ns;
     }
 

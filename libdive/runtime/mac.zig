@@ -906,3 +906,59 @@ pub const Mic = struct {
         m.tail.store(m.head.load(.acquire), .release);
     }
 };
+
+pub const OdlRect = extern struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
+pub const OdlWinInfo = extern struct {
+    window_id: u64 = 0,
+    pid: i32 = 0,
+    flags: u32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    z: u16 = 0,
+    title_len: u8 = 0,
+    app_len: u8 = 0,
+    title: [128]u8 = undefined,
+    app: [64]u8 = undefined,
+};
+pub const OdlAxWin = extern struct {
+    window_id: u64 = 0,
+    pid: i32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    node_start: u32 = 0,
+    node_count: u32 = 0,
+    active: u8 = 0,
+    app_len: u8 = 0,
+    title_len: u8 = 0,
+    app: [64]u8 = undefined,
+    title: [128]u8 = undefined,
+};
+
+pub const Monitor = struct {
+    pub fn open() Monitor {
+        return .{};
+    }
+    pub fn active(_: *const Monitor) bool {
+        return false;
+    }
+    pub fn wake(_: *Monitor) void {}
+    pub fn close(_: *Monitor) void {}
+    pub fn poll(_: *Monitor, _: i32, _: []OdlRect) struct { n_rects: usize, win_changed: bool } {
+        return .{ .n_rects = 0, .win_changed = false };
+    }
+    pub fn listWindows(_: *Monitor, _: []OdlWinInfo, active_id: *u64, complete: *bool) usize {
+        active_id.* = 0;
+        complete.* = false;
+        return 0;
+    }
+};
+
+pub fn formatCapabilitiesJson(buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf,
+        \\{{"os":"macos","session":"quartz","accessibility":{},"screen_recording":{},"window_capture":"coregraphics","compression":"jpeg"}}
+    , .{ Ax.trusted(), screenRecordingGranted() }) catch "{}";
+}
