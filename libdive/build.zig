@@ -47,9 +47,9 @@ pub fn build(b: *std.Build) void {
     c_step.dependOn(&b.addRunArtifact(c_exe).step);
     test_step.dependOn(&b.addRunArtifact(c_exe).step);
 
-    // runtime (I/O allowed; never part of libdive.a): the `opendive` executable and libopendive.a for the
-    // app. macOS only: it calls CoreGraphics, Accessibility, ImageIO, Security and AudioToolbox directly.
-    if (target.result.os.tag == .macos) {
+    // runtime (I/O allowed; never part of libdive.a): the `opendive` executable and libopendive.a for embedders.
+    // Built on macOS (CoreGraphics/Accessibility/ImageIO/Security/AudioToolbox) and Linux (X11/XTest/XDamage/XShape/AT-SPI2).
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
         const rt_mod = b.createModule(.{
             .root_source_file = b.path("runtime/main.zig"),
             .target = target,
@@ -57,19 +57,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "dive", .module = core }},
         });
-        // Explicit -Dtarget (release and universal builds) disables native SDK detection: add the SDK paths.
-        const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
-        for ([_][]const u8{ "CoreFoundation", "CoreGraphics", "ApplicationServices", "ImageIO", "Security", "AudioToolbox" }) |fw| rt_mod.linkFramework(fw, .{});
-        if (sdk) |root| {
-            rt_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
-            rt_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
-        }
-        const exe = b.addExecutable(.{ .name = "opendive", .root_module = rt_mod, .use_llvm = true });
-        b.installArtifact(exe);
-        const run = b.addRunArtifact(exe);
-        run.addPassthruArgs();
-        b.step("run", "Run the opendive CLI").dependOn(&run.step);
-        // libopendive.a: the whole runtime (and the core's dive_* ABI) for embedders such as the macOS app.
         const capi_mod = b.createModule(.{
             .root_source_file = b.path("runtime/capi.zig"),
             .target = target,
@@ -78,13 +65,56 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .imports = &.{.{ .name = "dive", .module = core }},
         });
+        if (target.result.os.tag == .macos) {
+            const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
+            for ([_][]const u8{ "CoreFoundation", "CoreGraphics", "ApplicationServices", "ImageIO", "Security", "AudioToolbox" }) |fw| {
+                rt_mod.linkFramework(fw, .{});
+                capi_mod.linkFramework(fw, .{});
+            }
+            if (sdk) |root| {
+                rt_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
+                rt_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+                capi_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
+                capi_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+            }
+        } else if (target.result.os.tag == .linux) {
+            for ([_]*std.Build.Module{ rt_mod, capi_mod }) |m| {
+                m.addCSourceFile(.{ .file = b.path("runtime/linux_pal.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra" } });
+                for ([_][]const u8{ "x11", "xtst", "xdamage", "xfixes", "xext", "atspi-2", "dbus-1", "gobject-2.0", "glib-2.0" }) |syslib| {
+                    m.linkSystemLibrary(syslib, .{});
+                }
+            }
+        }
+        const exe = b.addExecutable(.{ .name = "opendive", .root_module = rt_mod, .use_llvm = true });
+        b.installArtifact(exe);
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step("run", "Run the opendive CLI").dependOn(&run.step);
         const rt_lib = b.addLibrary(.{ .name = "opendive", .root_module = capi_mod, .linkage = .static, .use_llvm = true });
         rt_lib.bundle_compiler_rt = true;
         b.installArtifact(rt_lib);
         b.installFile("include/opendive.h", "include/opendive.h");
         const rt_test = b.addTest(.{ .root_module = rt_mod, .use_llvm = true });
-        const rt_step = b.step("test-runtime", "Run runtime tests (macOS)");
+        const rt_step = b.step("test-runtime", "Run runtime tests");
         rt_step.dependOn(&b.addRunArtifact(rt_test).step);
+
+        const net_mod = b.createModule(.{
+            .root_source_file = b.path("runtime/net.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "dive", .module = core }},
+        });
+        const ws_mod = b.createModule(.{
+            .root_source_file = b.path("tests/ws_recovery_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "dive", .module = core }, .{ .name = "net", .module = net_mod } },
+        });
+        const ws_test = b.addTest(.{ .root_module = ws_mod, .use_llvm = true });
+        const ws_step = b.step("test-ws", "Run deterministic mock WebSocket steering & recovery tests");
+        ws_step.dependOn(&b.addRunArtifact(ws_test).step);
     }
 
     addTool(b, "sim", "sim/sim.zig", target, optimize, core, use_llvm, "Run the deterministic simulator");

@@ -52,6 +52,8 @@ pub const Cmd = union(enum) {
     capture,
     /// Build the request with `writeRequest` and send it; tag its events with this id.
     send: u32,
+    /// Build a mid-turn `response.steer` payload with `writeSteer` and send it on the active WebSocket.
+    steer: u32,
     /// The request with this id is abandoned; the host may stop reading it.
     abandon: u32,
     /// Feed this proposal to the engine (text borrows agent storage until the next agent call).
@@ -86,6 +88,8 @@ const Exec = struct {
     id: u64 = 0,
     /// index into batch.actions (0xFF = function tool)
     action: u8 = 0,
+    /// true once the host actually posted the input (outcome uncertain if interrupted/disconnected)
+    posted: bool = false,
     resolved: bool = false,
     effect_none: bool = false,
 };
@@ -162,6 +166,14 @@ pub const Agent = struct {
     sent_acked: bool = false,
     note_ring: [8][512]u8 = undefined,
     note_slot: u8 = 0,
+    /// pending mid-turn steer payload (for WebSocket response.steer)
+    steer_text: [512]u8 = undefined,
+    steer_text_len: u16 = 0,
+    steer_target: [provider.max_id]u8 = undefined,
+    steer_target_len: u8 = 0,
+    steer_active: bool = false,
+    /// true if the WebSocket dropped while paused (reconnect cleanly on resume without failing)
+    ws_disconnected_while_paused: bool = false,
 
     // -------------------------------------------------------------------------------------------- inputs
 
@@ -197,8 +209,30 @@ pub const Agent = struct {
                 a.addNote("User correction: ", text);
                 a.ctx.push(now, gen, context.TurnRole.correction, text);
             },
+            .requesting => {
+                // If we already have a tentative response ID on a live WebSocket turn, attempt mid-turn steering.
+                if (a.tentative_len > 0 and !a.completed and !a.steer_active) {
+                    const n = @min(text.len, a.steer_text.len);
+                    @memcpy(a.steer_text[0..n], text[0..n]);
+                    a.steer_text_len = @intCast(n);
+                    provider.copyId(&a.steer_target, &a.steer_target_len, a.tentative[0..a.tentative_len]);
+                    a.steer_active = true;
+                    a.gen = gen;
+                    a.ctx.push(now, gen, context.TurnRole.correction, text);
+                    a.push(.{ .steer = a.req_id });
+                    return;
+                }
+                a.abandonRequest();
+                a.dropExecution();
+                a.gen = gen;
+                a.addNote("User correction (takes priority over earlier instructions): ", text);
+                a.ctx.push(now, gen, context.TurnRole.correction, text);
+                a.phase = .observing;
+                a.push(.capture);
+            },
             else => {
-                // Live correction: abandon whatever is in flight, re-observe, and tell the model.
+                // Live correction: reconcile uncertain outcomes, abandon in-flight work, re-observe, and tell the model.
+                a.reconcileUncertainOutcomes("interrupted by user correction");
                 a.abandonRequest();
                 a.dropExecution();
                 a.gen = gen;
@@ -222,6 +256,7 @@ pub const Agent = struct {
     pub fn takeover(a: *Agent, now: u64) void {
         a.now = now;
         if (a.phase == .idle or a.phase == .paused) return;
+        a.reconcileUncertainOutcomes("interrupted by human takeover");
         a.abandonRequest();
         a.dropExecution();
         a.phase = .paused;
@@ -233,9 +268,35 @@ pub const Agent = struct {
         a.now = now;
         if (a.phase != .paused) return;
         a.gen = gen;
-        a.addNote("", "The user took over control for a moment and may have changed the screen. Re-plan from this screenshot.");
+        if (a.ws_disconnected_while_paused) {
+            a.ws_disconnected_while_paused = false;
+            a.head_len = 0;
+            a.pending_call_len = 0;
+            a.n_fn = 0;
+            a.addNote("", "The connection closed while paused; reconnecting with a fresh screenshot. Verify whether any earlier action already completed before repeating it.");
+        } else {
+            a.addNote("", "The user took over control for a moment and may have changed the screen. Re-plan from this screenshot.");
+        }
         a.phase = .observing;
         a.push(.capture);
+    }
+
+    /// Notify the agent that a proposed action was actually posted to the host (so if interrupted before
+    /// completion, its outcome is recorded as uncertain rather than assumed unexecuted).
+    pub fn actionPosted(a: *Agent, action_id: u64) void {
+        for (a.exec[0..a.n_exec]) |*e| {
+            if (e.id == action_id) {
+                e.posted = true;
+                break;
+            }
+        }
+    }
+
+    /// Writes the `response.steer` JSON payload for a `steer` command.
+    pub fn writeSteer(a: *const Agent, w: *json.Writer) bool {
+        if (a.steer_target_len == 0 or a.steer_text_len == 0) return false;
+        openai.writeResponsesSteer(w, a.steer_target[0..a.steer_target_len], a.steer_text[0..a.steer_text_len]);
+        return w.ok();
     }
 
     /// The settled screenshot is ready in the host; `seq` is the engine world sequence it reflects.
@@ -259,6 +320,12 @@ pub const Agent = struct {
             .started => {
                 const id = s.responseId();
                 provider.copyId(&a.tentative, &a.tentative_len, id);
+                // If a successor response starts after an incomplete_steered, clear steer_active.
+                if (a.steer_active and a.steer_target_len > 0 and !std.mem.eql(u8, id, a.steer_target[0..a.steer_target_len])) {
+                    a.steer_active = false;
+                    a.steer_text_len = 0;
+                    a.steer_target_len = 0;
+                }
             },
             .text_delta => |t| a.pushNote(.assistant_delta, t),
             .message => |t| {
@@ -271,6 +338,35 @@ pub const Agent = struct {
             .computer_call => a.onComputerCall(&s.batch),
             .function_call => a.onFunctionCall(&s.call),
             .completed => |u| a.onCompleted(u, s),
+            .incomplete_steered => |u| {
+                // Server interrupted the original response to apply our steer; keep reading for the automatic successor.
+                a.usage_in += u.input_tokens;
+                a.usage_out += u.output_tokens;
+                a.usage_cached += u.cached_tokens;
+                a.got_event = true;
+                a.deadline = a.now +| a.cfg.request_timeout_ns;
+                a.pushNote(.status, "Steering applied; receiving updated response.");
+            },
+            .steer_accepted => a.pushNote(.status, "Correction queued on live connection."),
+            .steer_pending => {
+                // Server needs pending tool outputs before applying steer; do not resend the steer text.
+                a.steer_active = false;
+                a.steer_text_len = 0;
+                a.pushNote(.status, "Steering queued; completing current tool turn.");
+            },
+            .steer_failed => {
+                // Mid-turn steer was rejected (e.g. model/transport doesn't support it): fall back cleanly to
+                // abandon + fresh response.create carrying the user's correction.
+                const txt = a.steer_text[0..a.steer_text_len];
+                a.steer_active = false;
+                a.steer_target_len = 0;
+                a.abandonRequest();
+                a.dropExecution();
+                if (txt.len > 0) a.addNote("User correction (takes priority over earlier instructions): ", txt);
+                a.steer_text_len = 0;
+                a.phase = .observing;
+                a.push(.capture);
+            },
             .failed => a.onFailure(&s.failure),
         }
     }
@@ -278,7 +374,15 @@ pub const Agent = struct {
     /// The transport failed for request `req_id` (connect, TLS, socket closed, HTTP status).
     pub fn transportError(a: *Agent, now: u64, req_id: u32, retryable: bool, lost_state: bool, message: []const u8) void {
         a.now = now;
+        // Connection drop during a prolonged pause must never fail the paused task: mark for clean reconnect on resume.
+        if (a.phase == .paused) {
+            a.ws_disconnected_while_paused = true;
+            a.head_len = 0;
+            a.pushNote(.status, "Connection closed while paused; will reconnect on resume.");
+            return;
+        }
         if (req_id != a.req_id) return;
+        a.reconcileUncertainOutcomes("connection lost before completion");
         var f: provider.Failure = .{ .retryable = retryable, .lost_state = lost_state };
         f.set(message);
         a.onFailure(&f);
@@ -487,6 +591,10 @@ pub const Agent = struct {
         a.n_acked = 0;
         a.have_obs = false;
         a.wait_requested = false;
+        a.steer_active = false;
+        a.steer_text_len = 0;
+        a.steer_target_len = 0;
+        a.ws_disconnected_while_paused = false;
     }
 
     fn setGoal(a: *Agent, goal: []const u8) void {
@@ -730,6 +838,22 @@ pub const Agent = struct {
         a.push(.capture);
     }
 
+    fn reconcileUncertainOutcomes(a: *Agent, cause: []const u8) void {
+        if (!a.have_batch) return;
+        for (a.exec[0..a.n_exec]) |e| {
+            if (e.posted and !e.resolved) {
+                var tmp: [320]u8 = undefined;
+                const s = std.fmt.bufPrint(
+                    &tmp,
+                    "Action {d} ({s}) was sent to the host before {s}; its outcome is uncertain. Inspect the fresh screenshot to verify whether it already took effect before repeating it.",
+                    .{ e.action + 1, actionName(&a.batch, e.action), cause },
+                ) catch continue;
+                a.addNote("", s);
+                a.ctx.push(a.now, a.gen, context.TurnRole.local_fact, s);
+            }
+        }
+    }
+
     fn noteRejection(a: *Agent, index: u8, reason: u32) void {
         const why: []const u8 = switch (reason) {
             abi.RejectReason.stale => "the screen changed at the target after your screenshot (stale); re-plan from the new screenshot",
@@ -742,6 +866,9 @@ pub const Agent = struct {
             abi.RejectReason.failed => "the system refused the input",
             abi.RejectReason.secure => "the target is a secure field",
             abi.RejectReason.invalid => "it was invalid at the current screen state",
+            abi.RejectReason.foreground_required => "foreground/global input requires explicit user authorization; prefer background semantic/window actions or ask first",
+            abi.RejectReason.conflict => "the user interacted with the same target window; wait and re-plan from a fresh observation",
+            abi.RejectReason.ax_contradiction => "accessibility metadata contradicted live window/element state; re-observe before acting",
             else => "it was rejected",
         };
         var tmp: [320]u8 = undefined;
@@ -1044,3 +1171,79 @@ test "agent: function tools run locally and their outputs are returned" {
     try testing.expect(std.mem.find(u8, w.slice(), "function_call_output") != null);
     try testing.expect(std.mem.find(u8, w.slice(), "input_image") != null);
 }
+
+test "agent: mid-turn response.steer succeeds and handles incomplete_steered" {
+    var a: Agent = .{};
+    var s: provider.Scratch = .{};
+    a.start(0, 1, "Draft plan");
+    _ = try expectCmd(&a, .capture);
+    a.observed(1, 1);
+    const rid = (try expectCmd(&a, .send)).send;
+    a.requestSent(1);
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}", &s);
+    a.providerEvent(2, rid, .started, &s);
+
+    // User sends mid-turn correction while response is streaming -> emits .steer
+    a.instruct(3, 2, "Keep it under 1 page");
+    const st = (try expectCmd(&a, .steer)).steer;
+    try testing.expectEqual(rid, st);
+    var buf: [512]u8 = undefined;
+    var w = json.Writer.init(&buf);
+    try testing.expect(a.writeSteer(&w));
+    try testing.expect(json.eqlField(w.slice(), "type", "response.steer"));
+    try testing.expectEqualStrings("resp_1", json.rawStr(w.slice(), "previous_response_id").?);
+
+    // Server accepts steer, ends resp_1 with incomplete(reason=steered), starts resp_2, completes
+    try testing.expect(openai.decodeResponsesEvent("{\"type\":\"response.steer.accepted\",\"steer\":{\"id\":\"steer_1\",\"previous_response_id\":\"resp_1\"}}", &s) == .steer_accepted);
+    a.providerEvent(4, rid, .steer_accepted, &s);
+    const inc = openai.decodeResponsesEvent("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"incomplete_details\":{\"reason\":\"steered\"}}}", &s);
+    try testing.expect(inc == .incomplete_steered);
+    a.providerEvent(5, rid, inc, &s);
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\"}}", &s);
+    a.providerEvent(6, rid, .started, &s);
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Short plan.\"}]}}", &s);
+    a.providerEvent(7, rid, .{ .message = "Short plan." }, &s);
+    a.providerEvent(8, rid, .{ .completed = .{} }, &s);
+    var cmds: [8]Cmd = undefined;
+    const n = drain(&a, &cmds);
+    try testing.expect(n > 0 and cmds[n - 1] == .finished and cmds[n - 1].finished == .done);
+    try testing.expectEqualStrings("Short plan.", a.finalText());
+}
+
+test "agent: prolonged pause disconnect stays paused and reconciles uncertain posted action" {
+    var a: Agent = .{};
+    var s: provider.Scratch = .{};
+    a.start(0, 1, "Submit form");
+    _ = try expectCmd(&a, .capture);
+    a.observed(1, 1);
+    const rid = (try expectCmd(&a, .send)).send;
+    a.requestSent(1);
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}", &s);
+    a.providerEvent(2, rid, .started, &s);
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c1\",\"actions\":[{\"type\":\"click\",\"x\":100,\"y\":200}]}}", &s);
+    a.providerEvent(3, rid, .computer_call, &s);
+    const prop = (try expectCmd(&a, .propose)).propose;
+    // Host actually posted the click, then human took over before result arrived
+    a.actionPosted(prop.action_id);
+    a.takeover(4);
+    try testing.expectEqual(Phase.paused, a.phase);
+    _ = drain(&a, &.{});
+
+    // WebSocket disconnects during prolonged pause -> must stay paused, NOT fail
+    a.transportError(1000, rid, true, false, "connection lost (Closed)");
+    try testing.expectEqual(Phase.paused, a.phase);
+    try testing.expect(a.ws_disconnected_while_paused);
+    _ = drain(&a, &.{});
+
+    // Resume -> re-observes and includes uncertain-outcome reconciliation warning
+    a.resumeTask(2000, 2);
+    _ = try expectCmd(&a, .capture);
+    a.observed(2001, 5);
+    _ = try expectCmd(&a, .send);
+    var buf: [4096]u8 = undefined;
+    var w = json.Writer.init(&buf);
+    a.writeRequest(&w, .{ .transport = .websocket, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/png", .bytes = "P" } });
+    try testing.expect(std.mem.find(u8, w.slice(), "outcome is uncertain") != null);
+    try testing.expect(std.mem.find(u8, w.slice(), "reconnecting with a fresh screenshot") != null);
+}
+

@@ -182,6 +182,16 @@ pub fn writeResponsesCreate(w: *json.Writer, r: Request) void {
     w.raw("]}");
 }
 
+/// Mid-turn steering over a persistent Responses API WebSocket connection.
+/// Accepts only type, previous_response_id, and input.
+pub fn writeResponsesSteer(w: *json.Writer, previous_response_id: []const u8, input: []const u8) void {
+    w.raw("{\"type\":\"response.steer\",\"previous_response_id\":");
+    w.str(previous_response_id);
+    w.raw(",\"input\":");
+    w.str(input);
+    w.byte('}');
+}
+
 /// Realtime transcription session (`?intent=transcription`). The client does VAD and commits each turn.
 pub fn writeTranscriptionSession(w: *json.Writer, model: []const u8, language: ?[]const u8) void {
     w.raw("{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{");
@@ -230,10 +240,38 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
         return .{ .completed = decodeUsage(resp) };
     }
     if (std.mem.eql(u8, ty, "response.incomplete")) {
-        // e.g. max_output_tokens; output items already delivered remain valid
         const resp = json.get(data, "response") orelse return .{ .completed = .{} };
         if (json.rawStr(resp, "id")) |id| provider.copyId(&s.response_id, &s.response_id_len, id);
+        if (json.path(resp, &.{ "incomplete_details", "reason" })) |r| {
+            var rb: [32]u8 = undefined;
+            if (json.str(r, &rb)) |rs| {
+                if (std.mem.eql(u8, rs, "steered")) return .{ .incomplete_steered = decodeUsage(resp) };
+            }
+        }
         return .{ .completed = decodeUsage(resp) };
+    }
+    if (std.mem.eql(u8, ty, "response.steer.accepted")) {
+        if (json.path(data, &.{ "steer", "id" })) |v| {
+            var sb: [provider.max_id]u8 = undefined;
+            if (json.str(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
+        }
+        return .steer_accepted;
+    }
+    if (std.mem.eql(u8, ty, "response.steer.pending")) {
+        if (json.path(data, &.{ "steer", "id" })) |v| {
+            var sb: [provider.max_id]u8 = undefined;
+            if (json.str(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
+        }
+        return .steer_pending;
+    }
+    if (std.mem.eql(u8, ty, "response.steer.failed")) {
+        s.failure = .{};
+        if (json.path(data, &.{ "steer", "id" })) |v| {
+            var sb: [provider.max_id]u8 = undefined;
+            if (json.str(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
+        }
+        fillFailure(&s.failure, json.get(data, "error"));
+        return .steer_failed;
     }
     if (std.mem.eql(u8, ty, "response.failed")) {
         s.failure = .{};

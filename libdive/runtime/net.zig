@@ -107,7 +107,8 @@ pub const WebSocket = struct {
         if (!ok) return error.HandshakeFailed;
         w.conn = w.req.connection.?;
         w.fd = w.conn.stream_reader.stream.socket.handle;
-        setRecvTimeout(w.fd, 60);
+        // Keepalive pings maintain liveness across prolonged pauses; 120s recv timeout guards against silent dead sockets.
+        setRecvTimeout(w.fd, 120);
         w.open = true;
     }
 
@@ -131,6 +132,12 @@ pub const WebSocket = struct {
         return w.sendFrame(dive.ws.Opcode.text, data);
     }
 
+    /// Sends an RFC 6455 Ping keepalive frame so extended pauses do not drop idle connections.
+    pub fn sendPing(w: *WebSocket) Error!void {
+        var payload = [_]u8{};
+        return w.sendFrame(dive.ws.Opcode.ping, &payload);
+    }
+
     fn sendFrame(w: *WebSocket, op: u4, data: []u8) Error!void {
         if (!w.open) return error.Closed;
         var mk: [4]u8 = undefined;
@@ -145,9 +152,11 @@ pub const WebSocket = struct {
     }
 
     /// True if decrypted or raw bytes are already buffered (poll(2) on the fd would not see them).
+    /// Partial frames remaining in `dec.acc` after `next()` returned null need more socket bytes, so
+    /// `dec.acc_len` must not make `hasBuffered()` true or callers will spin without calling `pump()`.
     pub fn hasBuffered(w: *WebSocket) bool {
         if (!w.open) return false;
-        return w.conn.reader().bufferedLen() > 0 or w.conn.stream_reader.interface.bufferedLen() > 0 or w.dec.acc_len >= 2;
+        return w.conn.reader().bufferedLen() > 0 or w.conn.stream_reader.interface.bufferedLen() > 0;
     }
 
     /// Reads whatever is available (blocks until at least one TLS record arrives) into the decoder.

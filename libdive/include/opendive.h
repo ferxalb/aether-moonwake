@@ -90,6 +90,7 @@ int32_t odr_next_event(odr_runtime *ODR_NULLABLE rt, int32_t timeout_ms, odr_eve
 void odr_set_api_key(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE key, size_t len);
 uint32_t odr_has_api_key(odr_runtime *ODR_NULLABLE rt);
 size_t odr_status_json(odr_runtime *ODR_NULLABLE rt, char *ODR_NULLABLE buf, size_t cap);
+int32_t odr_cursor_state(odr_runtime *ODR_NULLABLE rt, void *ODR_NULLABLE out_dive_cursor_state);
 int32_t odr_voice_start(odr_runtime *ODR_NULLABLE rt, uint32_t external_audio);
 void odr_voice_stop(odr_runtime *ODR_NULLABLE rt);
 void odr_push_audio(odr_runtime *ODR_NULLABLE rt, const void *ODR_NULLABLE pcm16, size_t len);

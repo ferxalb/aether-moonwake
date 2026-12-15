@@ -164,6 +164,14 @@ pub const Event = union(enum) {
     function_call,
     message: []const u8,
     completed: Usage,
+    /// response ended incomplete because a mid-turn steer was applied; server will auto-emit successor response
+    incomplete_steered: Usage,
+    /// mid-turn steering was queued on the current connection
+    steer_accepted,
+    /// mid-turn steering is waiting for required tool/approval output via response.create
+    steer_pending,
+    /// mid-turn steering failed; failure holds the reason
+    steer_failed,
     failed,
     transcript_delta: []const u8,
     transcript_done: []const u8,
@@ -174,6 +182,8 @@ pub const Event = union(enum) {
 pub const Scratch = struct {
     response_id: [max_id]u8 = undefined,
     response_id_len: u8 = 0,
+    steer_id: [max_id]u8 = undefined,
+    steer_id_len: u8 = 0,
     batch: Batch = .{},
     call: FunctionCall = .{},
     failure: Failure = .{},
@@ -181,6 +191,9 @@ pub const Scratch = struct {
 
     pub fn responseId(s: *const Scratch) []const u8 {
         return s.response_id[0..s.response_id_len];
+    }
+    pub fn steerId(s: *const Scratch) []const u8 {
+        return s.steer_id[0..s.steer_id_len];
     }
 };
 

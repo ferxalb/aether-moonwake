@@ -5,6 +5,7 @@
 //! Threading: every function here may block for at most the documented bound and is called only from the runtime's
 //! worker threads, never from the decision loop.
 const std = @import("std");
+const dive = @import("dive");
 const cf = @import("cf.zig");
 const sync = @import("sync.zig");
 
@@ -127,7 +128,13 @@ pub const Capturer = struct {
         c.last_capture_ns = sync.now();
     }
 
+    pub fn updateOverlay(_: *Capturer, _: *const dive.abi.CursorState) void {
+        // Headless macOS runtime exposes logical cursor state through odr_cursor_state;
+        // graphical frontends render the overlay window and exclude it via ScreenCaptureKit.
+    }
+
     pub const Format = enum { jpeg, png };
+    pub const default_mime = "image/jpeg";
 
     /// Encodes the current frame; returns the bytes copied into `out` (null if `out` is too small).
     pub fn encode(c: *Capturer, fmt: Format, quality: f32, out: []u8) ?[]u8 {
@@ -292,6 +299,21 @@ pub const Input = struct {
             post(e, tag);
         }
     }
+
+    /// Raw background pointer/key injection without moving the physical cursor is not supported via HID tap
+    /// on macOS; refuse cleanly rather than silently escalating to foreground global input.
+    pub fn bgClick(_: *const Input, _: u64, _: cf.CGPoint, _: u32, _: u32) bool {
+        return false;
+    }
+    pub fn bgScroll(_: *const Input, _: u64, _: cf.CGPoint, _: i32, _: i32) bool {
+        return false;
+    }
+    pub fn bgKey(_: *const Input, _: u64, _: u16, _: u32) bool {
+        return false;
+    }
+    pub fn bgTypeText(_: *const Input, _: u64, _: []const u8) bool {
+        return false;
+    }
 };
 
 // ------------------------------------------------------------------------------------------------ accessibility
@@ -352,9 +374,18 @@ pub const Ax = struct {
     window_title: [128]u8 = undefined,
     window_title_len: u8 = 0,
     timed_out: bool = false,
+    target_pid: i32 = 0,
+    target_title: [128]u8 = @splat(0),
 
     pub fn init(gpa: std.mem.Allocator, cap: usize) !Ax {
         return .{ .nodes = try gpa.alloc(Node, cap) };
+    }
+
+    pub fn setTarget(a: *Ax, pid: i32, title: []const u8) void {
+        a.target_pid = pid;
+        @memset(&a.target_title, 0);
+        const n = @min(title.len, a.target_title.len - 1);
+        @memcpy(a.target_title[0..n], title[0..n]);
     }
 
     pub fn trusted() bool {
@@ -426,11 +457,11 @@ pub const Ax = struct {
         a.window_id = 0;
         a.window_title_len = 0;
         a.app_name_len = 0;
-        const app = focusedApp() orelse return error.NoFocusedApp;
+        const app = if (a.target_pid > 0) cf.AXUIElementCreateApplication(a.target_pid) else (focusedApp() orelse return error.NoFocusedApp);
         defer cf.CFRelease(app);
         _ = cf.AXUIElementSetMessagingTimeout(app, 0.25);
-        var pid: i32 = 0;
-        _ = cf.AXUIElementGetPid(app, &pid);
+        var pid: i32 = a.target_pid;
+        if (pid <= 0) _ = cf.AXUIElementGetPid(app, &pid);
         a.pid = pid;
         a.app_name_len = @intCast(strAttr(app, "AXTitle", &a.app_name).len);
         const win = copyAttr(app, "AXFocusedWindow") orelse copyAttr(app, "AXMainWindow") orelse return; // menu-bar apps
@@ -530,13 +561,12 @@ pub const Ax = struct {
         return cf.AXUIElementPerformAction(nd.ref, cf.Const.get("AXPress")) == cf.kAXErrorSuccess;
     }
 
-    /// Sets AXValue and reads it back; true only if the read-back matches (automatic verification).
+    /// Sets AXValue directly without stealing keyboard focus and reads it back for verification.
     pub fn setValue(a: *const Ax, id: u64, text: []const u8) bool {
         const nd = a.find(id) orelse return false;
         if (nd.role == Role.secure_field) return false;
         const s = cf.str(text) orelse return false;
         defer cf.CFRelease(s);
-        _ = cf.AXUIElementSetAttributeValue(nd.ref, cf.Const.get("AXFocused"), cf.kCFBooleanTrue);
         if (cf.AXUIElementSetAttributeValue(nd.ref, cf.Const.get("AXValue"), s) != cf.kAXErrorSuccess) return false;
         var back: [512]u8 = undefined;
         const got = strAttr(nd.ref, "AXValue", &back);
@@ -553,10 +583,18 @@ pub const Ax = struct {
 
 // ------------------------------------------------------------------------------------------------ takeover tap
 
-/// Listen-only event tap on its own thread. Untagged mouse/keyboard input from the human sets `fired` and calls
-/// `on_input`. Falls back to sampling HID idle time when the tap cannot be created (no Input Monitoring).
+pub const TapEvent = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    pid: i32 = 0,
+    window_id: u64 = 0,
+    flags: u32 = 0,
+};
+
+/// Listen-only event tap on its own thread. Untagged mouse/keyboard input from the human calls `on_input`
+/// with attribution metadata so the core can apply conflict-aware interruption rather than blindly pausing.
 pub const Tap = struct {
-    on_input: *const fn (ctx: ?*anyopaque, x: f64, y: f64) void,
+    on_input: *const fn (ctx: ?*anyopaque, ev: TapEvent) void,
     ctx: ?*anyopaque,
     /// only report while armed (a task is running); disarmed costs one branch per event
     armed: std.atomic.Value(bool) = .init(false),
@@ -619,8 +657,6 @@ pub const Tap = struct {
         const tag = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUserData);
         const pid = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUnixProcessID);
         if (tag & ~@as(i64, 0xFFFF_FFFF) == opendive_tag or (t.own_pid != 0 and pid == t.own_pid)) {
-            // Ours. The pointer is now where we put it: measure the human's next move from here, or the first
-            // hardware jitter after an agent click would look like a jump across the screen.
             if (ty != cf.EventType.key_down and ty != cf.EventType.flags_changed) {
                 t.last_x = p.x;
                 t.last_y = p.y;
@@ -628,15 +664,12 @@ pub const Tap = struct {
             return e;
         }
         if (ty == cf.EventType.scroll_wheel) {
-            // Magic Mouse / trackpad touches emit zero-delta scroll events (gesture phases), and a scroll the human
-            // started before the task keeps sending momentum events: neither is a takeover.
             if (cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventMomentumPhase) != 0) return e;
             if (cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventPointDeltaAxis1) == 0 and
                 cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventPointDeltaAxis2) == 0) return e;
         }
         var dist: f64 = 0;
         if (ty == cf.EventType.mouse_moved) {
-            // Ignore sub-threshold jitter: a takeover is a deliberate move (> 6 points).
             dist = @abs(p.x - t.last_x) + @abs(p.y - t.last_y);
             if (t.last_x >= 0 and dist < 6) return e;
             if (t.last_x < 0) {
@@ -645,13 +678,31 @@ pub const Tap = struct {
                 return e;
             }
         }
+        const keycode = cf.CGEventGetIntegerValueField(e, cf.kCGKeyboardEventKeycode);
+        var flags: u32 = 0;
+        switch (ty) {
+            cf.EventType.left_down, cf.EventType.right_down, cf.EventType.other_down => flags |= dive.abi.UserInputFlag.pointer | dive.abi.UserInputFlag.click,
+            cf.EventType.mouse_moved, cf.EventType.left_dragged, cf.EventType.scroll_wheel => flags |= dive.abi.UserInputFlag.pointer,
+            cf.EventType.key_down => {
+                flags |= dive.abi.UserInputFlag.keyboard;
+                if (keycode == 0x35) flags |= dive.abi.UserInputFlag.emergency; // Escape = immediate emergency cancel
+            },
+            cf.EventType.flags_changed => flags |= dive.abi.UserInputFlag.keyboard,
+            else => {},
+        }
         t.last_x = p.x;
         t.last_y = p.y;
         t.last_pid.store(pid, .release);
-        t.last_keycode.store(cf.CGEventGetIntegerValueField(e, cf.kCGKeyboardEventKeycode), .release);
+        t.last_keycode.store(keycode, .release);
         t.last_dist.store(@intFromFloat(@min(dist, 100000)), .release);
         t.last_type.store(ty, .release);
-        t.on_input(t.ctx, p.x, p.y);
+        t.on_input(t.ctx, .{
+            .x = @intFromFloat(@round(p.x)),
+            .y = @intFromFloat(@round(p.y)),
+            .pid = @intCast(@min(@max(pid, 0), std.math.maxInt(i32))),
+            .window_id = 0,
+            .flags = flags,
+        });
         return e;
     }
 

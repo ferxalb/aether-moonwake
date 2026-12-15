@@ -9,6 +9,7 @@ pub const elements = @import("elements.zig");
 pub const policy = @import("policy.zig");
 pub const intent = @import("intent.zig");
 pub const context = @import("context.zig");
+pub const cursor = @import("cursor.zig");
 pub const json = @import("json.zig");
 pub const sse = @import("sse.zig");
 pub const ws = @import("ws.zig");
@@ -37,6 +38,7 @@ comptime {
         @export(&dive_current_gen, .{ .name = "dive_current_gen" });
         @export(&dive_ax_delta, .{ .name = "dive_ax_delta" });
         @export(&dive_stats, .{ .name = "dive_stats" });
+        @export(&dive_cursor_state, .{ .name = "dive_cursor_state" });
         @export(&dive_parse_intent, .{ .name = "dive_parse_intent" });
         @export(&dive_classify_risk, .{ .name = "dive_classify_risk" });
         @export(&dive_match_elements, .{ .name = "dive_match_elements" });
@@ -131,6 +133,13 @@ pub fn dive_stats(e: ?*Engine, out: ?*abi.Stats) callconv(.c) abi.Status {
     return .ok;
 }
 
+pub fn dive_cursor_state(e: ?*const Engine, out: ?*abi.CursorState) callconv(.c) abi.Status {
+    const eng = e orelse return .invalid;
+    const o = out orelse return .invalid;
+    o.* = eng.cursor.state;
+    return .ok;
+}
+
 pub fn dive_parse_intent(ptr: ?[*]const u8, len: u32, out: ?*intent.Intent) callconv(.c) abi.Status {
     const o = out orelse return .invalid;
     if (len > 0 and ptr == null) return .invalid;
@@ -186,6 +195,7 @@ test {
     _ = @import("policy.zig");
     _ = @import("intent.zig");
     _ = @import("context.zig");
+    _ = @import("cursor.zig");
     _ = @import("json.zig");
     _ = @import("sse.zig");
     _ = @import("ws.zig");

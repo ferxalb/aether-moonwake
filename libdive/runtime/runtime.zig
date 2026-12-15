@@ -14,7 +14,7 @@
 const std = @import("std");
 const dive = @import("dive");
 const sync = @import("sync.zig");
-const mac = @import("mac.zig");
+const mac = @import("platform.zig");
 const net = @import("net.zig");
 
 const abi = dive.abi;
@@ -60,6 +60,11 @@ pub const Options = struct {
     /// instructions appended to the built-in system prompt
     extra_instructions: []const u8 = "",
     takeover: bool = true,
+    /// Prefer background semantic/window execution with conflict-aware interruption and explicit foreground auth.
+    background_first: bool = true,
+    /// Optional target process id or window title substring for background targeting.
+    target_pid: i32 = 0,
+    target_title: []const u8 = "",
     /// Test mode: synthetic screen, no input posted, no accessibility, apps "open" instantly. Exercises the provider
     /// link, agent and engine end to end without permissions (malformed-response and connection-failure tests).
     simulate: bool = false,
@@ -141,6 +146,7 @@ const Msg = struct {
     rects: [16]abi.Rect = undefined,
     ev: provider.Event = .ignored,
     scratch: ?*provider.Scratch = null,
+    tap_ev: mac.TapEvent = .{},
     text: [text_cap]u8 = undefined,
     len: u16 = 0,
 
@@ -327,7 +333,7 @@ pub const Runtime = struct {
     };
 
     const LinkJob = struct {
-        kind: enum { send, abandon, prewarm, quit },
+        kind: enum { send, steer, abandon, prewarm, quit },
         req_id: u32 = 0,
         buf: u8 = 0,
         len: usize = 0,
@@ -357,7 +363,8 @@ pub const Runtime = struct {
         cfg.max_actions = 64;
         cfg.token_budget_per_min = 0;
         cfg.type_chunk = 16;
-        cfg.flags = abi.ConfigFlag.sched_absolute | abi.ConfigFlag.sched_noise | abi.ConfigFlag.sched_plan;
+        cfg.flags = abi.ConfigFlag.sched_absolute | abi.ConfigFlag.sched_noise | abi.ConfigFlag.sched_plan |
+            (if (opts.background_first) abi.ConfigFlag.background_first else 0);
         cfg.capture_idle_ns = 0; // no capture while the model thinks: the pre-action pixel check covers freshness
         cfg.capture_active_ns = 33 * std.time.ns_per_ms;
         cfg.effect_timeout_ns = 1200 * std.time.ns_per_ms;
@@ -389,6 +396,7 @@ pub const Runtime = struct {
             .req_bufs = .{ try gpa.alloc(u8, 8 * 1024 * 1024), try gpa.alloc(u8, 8 * 1024 * 1024) },
         };
         rt.agent.cfg.max_steps = opts.max_steps;
+        if (opts.target_pid > 0 or opts.target_title.len > 0) rt.ax.setTarget(opts.target_pid, opts.target_title);
         try rt.ax_ids.ensureTotalCapacity(gpa, 1100);
         try rt.ax_seen.ensureTotalCapacity(gpa, 1100);
         if (opts.api_key) |k| rt.setApiKey(k);
@@ -708,7 +716,7 @@ pub const Runtime = struct {
             .transport_error => {
                 rt.agent.transportError(now, @intCast(m.a), m.flag, m.b == 1, m.textSlice());
             },
-            .user_input => rt.onUserInput(m.a, m.b),
+            .user_input => rt.onUserInput(m.tap_ev),
             .speech_onset => {
                 rt.feedOne(.{ .kind = abi.Ev.speech_onset, .u = .{ .speech_onset = .{} } });
                 rt.emit(.speech, 0, "listening");
@@ -941,7 +949,7 @@ pub const Runtime = struct {
         const cy = m.frame.y + @divTrunc(m.frame.h, 2);
         const el = rt.engine.store.get(m.id).?;
         const actionable = dive.elements.Store.isInteractive(el.role) and el.role != mac.Role.text_field and el.role != mac.Role.text_area;
-        var p: abi.Propose = .{ .target = m.id, .planned_at = rt.engine.seq, .x = cx, .y = cy };
+        var p: abi.Propose = .{ .target = m.id, .planned_at = rt.engine.seq, .x = cx, .y = cy, .window_id = rt.ax_copy[rt.lastAxIndex()].window_id };
         if (rt.local.kind == K.click and actionable) {
             p.kind = abi.ActionKind.ax_press; // background-safe, verifiable; no pointer movement
         } else {
@@ -960,6 +968,7 @@ pub const Runtime = struct {
                 rt.requestAx(); // speculative read-only refresh while the screen settles / the model thinks
             },
             .send => |req_id| rt.sendRequest(req_id),
+            .steer => |req_id| rt.sendSteer(req_id),
             .abandon => |req_id| {
                 rt.link_abandoned.store(req_id, .release);
                 _ = rt.link_q.push(.{ .kind = .abandon, .req_id = req_id });
@@ -1022,7 +1031,7 @@ pub const Runtime = struct {
             .model = rt.opts.model,
             .instructions = rt.instructions[0..rt.instructions_len],
             .reasoning_effort = rt.opts.reasoning_effort,
-            .screenshot = .{ .mime = "image/jpeg", .bytes = rt.obs_jpeg[0..rt.obs_jpeg_len] },
+            .screenshot = .{ .mime = mac.Capturer.default_mime, .bytes = rt.obs_jpeg[0..rt.obs_jpeg_len] },
         });
         if (!w.ok()) {
             rt.agent.transportError(sync.now(), req_id, false, false, "request too large");
@@ -1038,6 +1047,38 @@ pub const Runtime = struct {
         if (!rt.link_q.push(.{ .kind = .send, .req_id = req_id, .buf = bi, .len = w.len })) {
             rt.req_buf_busy[bi].store(false, .release);
             rt.agent.transportError(sync.now(), req_id, true, false, "link queue full");
+            return;
+        }
+        rt.link_wake.wake();
+    }
+
+    fn sendSteer(rt: *Runtime, req_id: u32) void {
+        if (rt.opts.force_http) {
+            // HTTP transport does not support mid-turn steering: immediately trigger clean fallback.
+            var s: provider.Scratch = .{};
+            s.failure.set("steering requires WebSocket transport");
+            rt.agent.providerEvent(sync.now(), req_id, .steer_failed, &s);
+            return;
+        }
+        const bi: u8 = if (!rt.req_buf_busy[0].load(.acquire)) 0 else if (!rt.req_buf_busy[1].load(.acquire)) 1 else {
+            var s: provider.Scratch = .{};
+            s.failure.set("request buffers busy");
+            rt.agent.providerEvent(sync.now(), req_id, .steer_failed, &s);
+            return;
+        };
+        var w = json.Writer.init(rt.req_bufs[bi]);
+        if (!rt.agent.writeSteer(&w)) {
+            var s: provider.Scratch = .{};
+            s.failure.set("invalid steer payload");
+            rt.agent.providerEvent(sync.now(), req_id, .steer_failed, &s);
+            return;
+        }
+        rt.req_buf_busy[bi].store(true, .release);
+        if (!rt.link_q.push(.{ .kind = .steer, .req_id = req_id, .buf = bi, .len = w.len })) {
+            rt.req_buf_busy[bi].store(false, .release);
+            var s: provider.Scratch = .{};
+            s.failure.set("link queue full");
+            rt.agent.providerEvent(sync.now(), req_id, .steer_failed, &s);
             return;
         }
         rt.link_wake.wake();
@@ -1072,7 +1113,7 @@ pub const Runtime = struct {
                 return;
             }
             const m = matches[0];
-            var p: abi.Propose = .{ .target = m.id, .planned_at = rt.engine.seq, .x = m.frame.x + @divTrunc(m.frame.w, 2), .y = m.frame.y + @divTrunc(m.frame.h, 2), .gen = rt.agent.gen };
+            var p: abi.Propose = .{ .target = m.id, .planned_at = rt.engine.seq, .x = m.frame.x + @divTrunc(m.frame.w, 2), .y = m.frame.y + @divTrunc(m.frame.h, 2), .gen = rt.agent.gen, .window_id = rt.ax_copy[rt.lastAxIndex()].window_id };
             var tb: [300]u8 = undefined;
             if (std.mem.eql(u8, name, "set_text")) {
                 const t = json.str(json.get(args, "text") orelse "\"\"", &tb) orelse "";
@@ -1158,6 +1199,7 @@ pub const Runtime = struct {
     fn engineCmd(rt: *Runtime, c: *const abi.Command) void {
         switch (c.kind) {
             abi.Cmd.post_input => {
+                rt.agent.actionPosted(c.id);
                 var j: PostJob = .{ .gen = c.gen, .id = c.id, .post = c.u.post, .text = undefined };
                 const tl = c.u.post.text.len;
                 if (tl > 0) @memcpy(j.text[0..tl], c.u.post.text.slice());
@@ -1175,6 +1217,7 @@ pub const Runtime = struct {
                 if (!rt.input_q.push(j)) rt.post(.{ .kind = .input_done, .a = c.id, .flag = false });
                 rt.bumpStats("actions_posted", 1);
             },
+            abi.Cmd.cursor_update => rt.cap.updateOverlay(&c.u.cursor),
             abi.Cmd.confirm_request => {
                 var buf: [480]u8 = undefined;
                 const label = rt.labelOf(c.id);
@@ -1193,11 +1236,28 @@ pub const Runtime = struct {
             abi.Cmd.set_capture => rt.setCapture(c.u.capture.interval_ns),
             abi.Cmd.observe => rt.feedOne(.{ .kind = abi.Ev.obs_ack, .u = .{ .ack = .{ .obs_id = c.id } } }),
             abi.Cmd.gen_changed => {
-                if (c.u.gen.reason == abi.GenReason.takeover) rt.emit(.takeover, 0, "You took over.");
+                if (c.u.gen.reason == abi.GenReason.takeover or c.u.gen.reason == abi.GenReason.conflict) {
+                    const now = sync.now();
+                    if (rt.agent.active() and rt.agent.phase != .paused) {
+                        rt.agent.takeover(now);
+                        rt.bumpStats("takeovers", 1);
+                        rt.takeover_active = true;
+                        rt.setCapture(0);
+                        rt.tap.arm(false);
+                    }
+                    if (rt.local.active) rt.finishLocal("Stopped: you took over.");
+                    rt.emit(.takeover, 0, if (c.u.gen.reason == abi.GenReason.conflict) "Paused: conflicting human input on target window." else "You took over.");
+                }
             },
             abi.Cmd.ax_resync => rt.requestAx(),
             else => {},
         }
+    }
+
+    pub fn cursorState(rt: *const Runtime) abi.CursorState {
+        var cs: abi.CursorState = .{};
+        _ = dive.dive_cursor_state(rt.engine, &cs);
+        return cs;
     }
 
     fn targetOf(rt: *Runtime, action_id: u64) u64 {
@@ -1266,53 +1326,42 @@ pub const Runtime = struct {
 
     // ---------------------------------------------------------------------------------------- takeover
 
-    fn onTapInput(ctx: ?*anyopaque, x: f64, y: f64) void {
+    fn onTapInput(ctx: ?*anyopaque, ev: mac.TapEvent) void {
         const rt: *Runtime = @ptrCast(@alignCast(ctx.?));
-        // Stop synthetic input first (atomic, before any queueing), then tell the decision thread.
-        rt.takeover_pending.store(true, .release);
-        _ = dive.dive_cancel(rt.engine);
-        rt.tap.arm(false);
-        var m: Msg = .{ .kind = .user_input, .a = @intFromFloat(@max(x, 0)), .b = @intFromFloat(@max(y, 0)) };
-        _ = rt.inbox.push(m);
-        m = undefined;
-    }
-
-    fn onUserInput(rt: *Runtime, x: u64, y: u64) void {
-        _ = x;
-        _ = y;
-        defer rt.takeover_pending.store(false, .release);
-        const now = sync.now();
-        rt.feedOne(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{} } });
-        rt.cancelPreflight();
-        if (rt.agent.active() and rt.agent.phase != .paused) {
-            rt.agent.takeover(now);
-            rt.bumpStats("takeovers", 1);
-            rt.takeover_active = true;
-            rt.setCapture(0);
-            var b: [160]u8 = undefined;
-            const ty = rt.tap.last_type.load(.acquire);
-            const msg = std.fmt.bufPrint(&b, "Takeover input: {s} (source pid {d}{s}, key code {d}, moved {d} pt).", .{
-                takeoverInputName(ty),
-                rt.tap.last_pid.load(.acquire),
-                if (rt.tap.last_pid.load(.acquire) == 0) " = hardware" else "",
-                rt.tap.last_keycode.load(.acquire),
-                rt.tap.last_dist.load(.acquire),
-            }) catch "Takeover input.";
-            rt.emit(.status, 0, msg);
+        const emergency = (ev.flags & abi.UserInputFlag.emergency) != 0;
+        // Immediate atomic cancel on emergency kill-switch or in legacy (non-background-first) mode.
+        // In background-first mode, non-emergency human input is evaluated by the engine's conflict detector
+        // so unrelated human activity in another window never causes a false-positive takeover.
+        if (emergency or !rt.opts.background_first) {
+            rt.takeover_pending.store(true, .release);
+            _ = dive.dive_cancel(rt.engine);
+            rt.tap.arm(false);
         }
-        if (rt.local.active) rt.finishLocal("Stopped: you took over.");
+        _ = rt.inbox.push(.{ .kind = .user_input, .tap_ev = ev });
     }
 
-    fn takeoverInputName(ty: u32) []const u8 {
-        const T = @import("cf.zig").EventType;
-        return switch (ty) {
-            T.mouse_moved, T.left_dragged => "mouse movement",
-            T.left_down, T.right_down, T.other_down => "mouse click",
-            T.scroll_wheel => "scroll",
-            T.key_down => "key press",
-            T.flags_changed => "modifier key",
-            else => "other",
-        };
+    fn onUserInput(rt: *Runtime, ev: mac.TapEvent) void {
+        defer rt.takeover_pending.store(false, .release);
+        const before_gen = dive.dive_current_gen(rt.engine);
+        rt.feedOne(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
+            .flags = ev.flags,
+            .x = ev.x,
+            .y = ev.y,
+            .pid = ev.pid,
+            .window_id = ev.window_id,
+        } } });
+        const after_gen = dive.dive_current_gen(rt.engine);
+        // Only cancel preflight / pause if the engine's conflict detector actually triggered a takeover/conflict.
+        if (!rt.opts.background_first or after_gen != before_gen) {
+            rt.cancelPreflight();
+            if (!rt.opts.background_first and rt.agent.active() and rt.agent.phase != .paused) {
+                rt.agent.takeover(sync.now());
+                rt.bumpStats("takeovers", 1);
+                rt.takeover_active = true;
+                rt.setCapture(0);
+            }
+            if (!rt.opts.background_first and rt.local.active) rt.finishLocal("Stopped: you took over.");
+        }
     }
 
     // ---------------------------------------------------------------------------------------- capture glue
@@ -1378,9 +1427,19 @@ pub const Runtime = struct {
         const c = &rt.ax_copy[idx];
         var evs: [64]abi.Event = undefined;
         var n: usize = 0;
-        // Focus binding: actions planned before a focus change are rejected by the engine.
+        // Focus binding: actions planned before a focus change are rejected by the engine (foreground lane).
         evs[n] = .{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = c.pid, .window_id = c.window_id } } };
         n += 1;
+        // Track window geometry in the core for window-relative cursor transforms & contradictory-AX validation.
+        if (c.window_id != 0 and c.n > 0) {
+            evs[n] = .{ .kind = abi.Ev.window_state, .u = .{ .window_state = .{
+                .window_id = c.window_id,
+                .pid = c.pid,
+                .flags = abi.WindowFlag.visible,
+                .bounds = c.nodes[0].rect,
+            } } };
+            n += 1;
+        }
         var seen = &rt.ax_seen;
         seen.clearRetainingCapacity();
         for (c.nodes[0..c.n]) |*nd| {
@@ -1607,6 +1666,15 @@ pub const Runtime = struct {
                 },
                 abi.ActionKind.key => rt.input.key(@intCast(p.arg & 0xFFFF), p.arg >> 16, tag),
                 abi.ActionKind.type_text => rt.input.typeText(job.text[0..p.text.len], tag),
+                abi.ActionKind.bg_click => ok = rt.input.bgClick(p.window_id, pt, p.arg & 0xFF, 1),
+                abi.ActionKind.bg_double_click => ok = rt.input.bgClick(p.window_id, pt, p.arg & 0xFF, 2),
+                abi.ActionKind.bg_scroll => {
+                    const sx: i16 = @bitCast(@as(u16, @truncate(p.arg >> 16)));
+                    const sy: i16 = @bitCast(@as(u16, @truncate(p.arg)));
+                    ok = rt.input.bgScroll(p.window_id, pt, sx, sy);
+                },
+                abi.ActionKind.bg_key => ok = rt.input.bgKey(p.window_id, @intCast(p.arg & 0xFFFF), p.arg >> 16),
+                abi.ActionKind.bg_type => ok = rt.input.bgTypeText(p.window_id, job.text[0..p.text.len]),
                 else => ok = false,
             }
             rt.post(.{ .kind = .input_done, .a = job.id, .flag = ok });
@@ -1730,16 +1798,23 @@ pub const Runtime = struct {
                     .abandon => {},
                     .prewarm => if (l.mode == .ws and !l.ws.open) rt.linkConnect(&l),
                     .send => rt.linkSend(&l, job),
+                    .steer => rt.linkSteer(&l, job),
                 }
             }
-            // 2. socket
+            // 2. socket (20s poll timeout -> RFC 6455 Ping keepalive so prolonged pauses do not drop the connection)
             if (l.mode == .ws and l.ws.open) {
                 if (!l.ws.hasBuffered()) {
                     var fds = [_]std.c.pollfd{
                         .{ .fd = l.ws.fd, .events = std.c.POLL.IN, .revents = 0 },
                         .{ .fd = rt.link_wake.r, .events = std.c.POLL.IN, .revents = 0 },
                     };
-                    _ = std.c.poll(&fds, 2, -1);
+                    const rc = std.c.poll(&fds, 2, 20_000);
+                    if (rc == 0) {
+                        l.ws.sendPing() catch |e| {
+                            rt.linkFailed(&l, e);
+                        };
+                        continue;
+                    }
                     if (fds[1].revents != 0) rt.link_wake.drain();
                     if (fds[0].revents == 0) continue;
                 }
@@ -1823,6 +1898,25 @@ pub const Runtime = struct {
         };
     }
 
+    fn linkSteer(rt: *Runtime, l: *Link, job: LinkJob) void {
+        defer rt.req_buf_busy[job.buf].store(false, .release);
+        const body = rt.req_bufs[job.buf][0..job.len];
+        if (l.mode == .ws and l.ws.open) {
+            l.ws.sendText(body) catch {
+                const s = rt.acquireScratch() orelse return;
+                s.failure = .{};
+                s.failure.set("steer send failed");
+                rt.post(.{ .kind = .provider_event, .a = job.req_id, .ev = .steer_failed, .scratch = s });
+                return;
+            };
+            return;
+        }
+        const s = rt.acquireScratch() orelse return;
+        s.failure = .{};
+        s.failure.set("WebSocket not open for steering");
+        rt.post(.{ .kind = .provider_event, .a = job.req_id, .ev = .steer_failed, .scratch = s });
+    }
+
     fn linkFailed(rt: *Runtime, l: *Link, e: anyerror) void {
         l.ws.close();
         // The current request (if any) is reported failed; the agent retries (and restarts the chain if the
@@ -1865,6 +1959,9 @@ pub fn rejectName(reason: u32) []const u8 {
         abi.RejectReason.secure => "secure field",
         abi.RejectReason.no_effect => "previous action had no effect",
         abi.RejectReason.focus_changed => "focus changed",
+        abi.RejectReason.foreground_required => "foreground authorization required",
+        abi.RejectReason.conflict => "conflicting human input on target window",
+        abi.RejectReason.ax_contradiction => "accessibility contradiction",
         else => "rejected",
     };
 }

@@ -7,7 +7,7 @@
 const std = @import("std");
 const dive = @import("dive");
 const sync = @import("sync.zig");
-const mac = @import("mac.zig");
+const mac = @import("platform.zig");
 const net = @import("net.zig");
 const Runtime = @import("runtime.zig").Runtime;
 

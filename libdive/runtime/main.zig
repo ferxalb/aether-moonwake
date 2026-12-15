@@ -12,7 +12,7 @@
 const std = @import("std");
 const dive = @import("dive");
 const rtm = @import("runtime.zig");
-const mac = @import("mac.zig");
+const mac = @import("platform.zig");
 const sync = @import("sync.zig");
 const io = @import("stdio.zig");
 const mcp = @import("mcp.zig");
@@ -61,6 +61,9 @@ const Flags = struct {
     voice: bool = false,
     json_out: bool = false,
     takeover: bool = true,
+    background_first: bool = true,
+    target_pid: i32 = 0,
+    target_title: []const u8 = "",
     simulate: bool = false,
     idle_s: u64 = 300,
     runs: u32 = 20,
@@ -105,6 +108,14 @@ pub fn main(init: std.process.Init) u8 {
         } else if (eq(a, "--confirm")) {
             f.confirm = if (eq(next, "deny")) .deny else .dialog;
             i += 1;
+        } else if (eq(a, "--target-title")) {
+            f.target_title = next;
+            i += 1;
+        } else if (eq(a, "--target-pid")) {
+            f.target_pid = std.fmt.parseInt(i32, next, 10) catch 0;
+            i += 1;
+        } else if (eq(a, "--legacy-takeover")) {
+            f.background_first = false;
         } else if (eq(a, "--http")) f.http = true else if (eq(a, "--voice")) f.voice = true else if (eq(a, "--json")) f.json_out = true else if (eq(a, "--no-takeover")) f.takeover = false else if (eq(a, "--simulate")) f.simulate = true else if (eq(a, "-h") or eq(a, "--help")) {
             io.print(1, usage, .{rtm.version});
             return 0;
@@ -146,6 +157,9 @@ pub fn main(init: std.process.Init) u8 {
         .confirm = f.confirm,
         .max_steps = f.max_steps,
         .takeover = f.takeover,
+        .background_first = f.background_first,
+        .target_pid = f.target_pid,
+        .target_title = f.target_title,
         .simulate = f.simulate,
         .responses_ws_url = getenv("OPENDIVE_RESPONSES_WS_URL") orelse "wss://api.openai.com/v1/responses",
         .responses_http_url = getenv("OPENDIVE_RESPONSES_URL") orelse "https://api.openai.com/v1/responses",
@@ -408,7 +422,7 @@ fn doctor(gpa: std.mem.Allocator, f: *const Flags) u8 {
         io.print(1, "  ax snapshot:       {d:.1} ms, {d} elements ({s}){s}\n", .{ @as(f64, @floatFromInt(t4 - t3)) / 1e6, a.n, a.appName(), if (a.timed_out) " [budget hit]" else "" });
     }
     var tap: mac.Tap = .{ .on_input = struct {
-        fn cb(_: ?*anyopaque, _: f64, _: f64) void {}
+        fn cb(_: ?*anyopaque, _: mac.TapEvent) void {}
     }.cb, .ctx = null };
     tap.start();
     io.print(1, "  takeover tap:      {s}\n", .{if (tap.usingTap()) "active" else "unavailable (Input Monitoring / Accessibility)"});
