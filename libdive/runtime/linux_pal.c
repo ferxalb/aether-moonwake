@@ -66,14 +66,30 @@ enum {
     ODL_ROLE_SCROLL_AREA = 11,
     ODL_ROLE_GROUP = 12,
     ODL_ROLE_TAB = 13,
-    ODL_ROLE_SECURE_FIELD = 14
+    ODL_ROLE_SECURE_FIELD = 14,
+    ODL_ROLE_LIST_ITEM = 15,
+    ODL_ROLE_CELL = 16,
+    ODL_ROLE_SLIDER = 17,
+    ODL_ROLE_SPIN_BUTTON = 18,
+    ODL_ROLE_MENU = 19,
+    ODL_ROLE_TOOLBAR = 20,
+    ODL_ROLE_IMAGE = 21,
+    ODL_ROLE_TREE_ITEM = 22,
+    ODL_ROLE_DIALOG = 23
 };
 
 enum {
     ODL_AX_AUTHORITATIVE = 1u << 0,
     ODL_AX_SECURE = 1u << 1,
     ODL_AX_FOCUSED = 1u << 2,
-    ODL_AX_ENABLED = 1u << 3
+    ODL_AX_ENABLED = 1u << 3,
+    ODL_AX_SHOWING = 1u << 4,
+    ODL_AX_CHECKED = 1u << 5,
+    ODL_AX_SELECTED = 1u << 6,
+    ODL_AX_EXPANDED = 1u << 7,
+    ODL_AX_EDITABLE = 1u << 8,
+    ODL_AX_FOCUSABLE = 1u << 10,
+    ODL_AX_MODAL = 1u << 11
 };
 
 static int x11_err_handler(Display *d, XErrorEvent *e) {
@@ -435,13 +451,16 @@ void odl_fg_key(odl_x11 *c, uint32_t keysym, uint32_t mods) {
 
 /* ---- AT-SPI 2 background semantic accessibility (works on unfocused background windows!) ---- */
 
-#define ODL_MAX_AX_REFS 1024
+#define ODL_MAX_AX_REFS 2048
 
 typedef struct {
     uint64_t ids[ODL_MAX_AX_REFS];
     AtspiAccessible *refs[ODL_MAX_AX_REFS];
     size_t count;
     int initialized;
+    Display *xd;       /* private connection: window origin lookup only */
+    int have_origin;   /* 1 when the toplevel's screen origin is known */
+    int ox, oy;        /* toplevel client origin in screen pixels */
 } odl_ax;
 
 static uint32_t map_atspi_role(AtspiRole r) {
@@ -465,8 +484,25 @@ static uint32_t map_atspi_role(AtspiRole r) {
         case ATSPI_ROLE_FILLER:
         case ATSPI_ROLE_TOOL_BAR: return ODL_ROLE_GROUP;
         case ATSPI_ROLE_PAGE_TAB: return ODL_ROLE_TAB;
+        case ATSPI_ROLE_LIST_ITEM: return ODL_ROLE_LIST_ITEM;
+        case ATSPI_ROLE_TABLE_CELL: return ODL_ROLE_CELL;
+        case ATSPI_ROLE_SLIDER: return ODL_ROLE_SLIDER;
+        case ATSPI_ROLE_SPIN_BUTTON: return ODL_ROLE_SPIN_BUTTON;
+        case ATSPI_ROLE_MENU: return ODL_ROLE_MENU;
+        case ATSPI_ROLE_IMAGE:
+        case ATSPI_ROLE_ICON: return ODL_ROLE_IMAGE;
+        case ATSPI_ROLE_TREE_ITEM: return ODL_ROLE_TREE_ITEM;
         default: return ODL_ROLE_OTHER;
     }
+}
+
+/* splitmix64 finalizer: ids built by XOR-ing small integers into the seed collide for sibling controls
+ * (index 3 + "7" == index 12 + "8"), so every component is mixed before the name is hashed. */
+static uint64_t mix64(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
 }
 
 static uint64_t hash_str64(const char *s, uint64_t seed) {
@@ -531,7 +567,7 @@ static void walk_atspi(
     /* Stable element id from (pid, parent_id, role, name, index-in-parent) */
     gint idx_in_parent = atspi_accessible_get_index_in_parent(node, &err);
     if (err) { g_error_free(err); err = NULL; idx_in_parent = 0; }
-    uint64_t id = hash_str64(name ? name : "", ((uint64_t)(uint32_t)pid << 32) ^ (parent_id * 31ULL) ^ ((uint64_t)role << 8) ^ (uint64_t)(uint32_t)idx_in_parent);
+    uint64_t id = hash_str64(name ? name : "", mix64(mix64(((uint64_t)(uint32_t)pid << 32) ^ (uint64_t)(uint32_t)idx_in_parent) ^ mix64(parent_id) ^ ((uint64_t)role << 40)));
 
     odl_ax_node *nd = &out[*out_n];
     memset(nd, 0, sizeof(*nd));
@@ -544,9 +580,16 @@ static void walk_atspi(
     /* States: enabled, focused, password/secure */
     AtspiStateSet *ss = atspi_accessible_get_state_set(node);
     if (ss) {
-        if (atspi_state_set_contains(ss, ATSPI_STATE_ENABLED) && atspi_state_set_contains(ss, ATSPI_STATE_SENSITIVE)) {
-            nd->flags |= ODL_AX_ENABLED;
-        }
+        /* SENSITIVE is the discriminator: some toolkits never set ENABLED, and a widget lacking SENSITIVE does not
+         * accept input whatever ENABLED says. */
+        if (atspi_state_set_contains(ss, ATSPI_STATE_SENSITIVE)) nd->flags |= ODL_AX_ENABLED;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_SHOWING)) nd->flags |= ODL_AX_SHOWING;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_CHECKED)) nd->flags |= ODL_AX_CHECKED;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_SELECTED)) nd->flags |= ODL_AX_SELECTED;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_EXPANDED)) nd->flags |= ODL_AX_EXPANDED;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_EDITABLE)) nd->flags |= ODL_AX_EDITABLE;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_FOCUSABLE)) nd->flags |= ODL_AX_FOCUSABLE;
+        if (atspi_state_set_contains(ss, ATSPI_STATE_MODAL)) nd->flags |= ODL_AX_MODAL;
         if (atspi_state_set_contains(ss, ATSPI_STATE_FOCUSED)) {
             nd->flags |= ODL_AX_FOCUSED;
         }
@@ -558,11 +601,13 @@ static void walk_atspi(
     /* Screen geometry via AtspiComponent */
     AtspiComponent *comp = atspi_accessible_get_component_iface(node);
     if (comp) {
-        AtspiRect *r = atspi_component_get_extents(comp, ATSPI_COORD_TYPE_SCREEN, &err);
+        /* Window-relative extents plus the toplevel's X11 origin: toolkits that cannot know their screen position
+         * (GTK 4 on X11 reports 0,0) still describe positions inside their own window correctly. */
+        AtspiRect *r = atspi_component_get_extents(comp, a->have_origin ? ATSPI_COORD_TYPE_WINDOW : ATSPI_COORD_TYPE_SCREEN, &err);
         if (err) { g_error_free(err); err = NULL; }
         if (r) {
-            nd->x = r->x;
-            nd->y = r->y;
+            nd->x = r->x + (a->have_origin ? a->ox : 0);
+            nd->y = r->y + (a->have_origin ? a->oy : 0);
             nd->w = r->width;
             nd->h = r->height;
             g_free(r);
@@ -608,6 +653,50 @@ static void walk_atspi(
             g_object_unref(kid);
         }
     }
+}
+
+/* Screen origin of the client window owned by `pid` (preferring a matching title) via EWMH _NET_CLIENT_LIST. */
+static int odl_find_origin(odl_ax *a, int32_t pid, const char *title, int *ox, int *oy) {
+    if (!a->xd) {
+        a->xd = XOpenDisplay(NULL);
+        if (!a->xd) return 0;
+    }
+    Display *d = a->xd;
+    Window root = DefaultRootWindow(d);
+    Atom list = XInternAtom(d, "_NET_CLIENT_LIST", True);
+    Atom apid = XInternAtom(d, "_NET_WM_PID", True);
+    Atom aname = XInternAtom(d, "_NET_WM_NAME", True);
+    Atom utf8 = XInternAtom(d, "UTF8_STRING", True);
+    if (list == None) return 0;
+    Atom type; int fmt; unsigned long n = 0, left = 0; unsigned char *data = NULL;
+    if (XGetWindowProperty(d, root, list, 0, 1024, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success || !data) return 0;
+    Window *ws = (Window *)data;
+    int found = 0, best = -1;
+    for (unsigned long i = 0; i < n; i++) {
+        unsigned char *pd = NULL; unsigned long pn = 0, pl = 0; Atom pt; int pf;
+        int wpid = 0;
+        if (apid != None && XGetWindowProperty(d, ws[i], apid, 0, 1, False, XA_CARDINAL, &pt, &pf, &pn, &pl, &pd) == Success && pd) {
+            if (pn == 1) wpid = (int)*(unsigned long *)pd;
+            XFree(pd);
+        }
+        if (wpid != pid) continue;
+        int score = 1;
+        if (title && title[0] && aname != None && utf8 != None) {
+            unsigned char *td = NULL; unsigned long tn = 0, tl = 0; Atom tt; int tf;
+            if (XGetWindowProperty(d, ws[i], aname, 0, 64, False, utf8, &tt, &tf, &tn, &tl, &td) == Success && td) {
+                if (strstr((const char *)td, title) != NULL) score = 2;
+                XFree(td);
+            }
+        }
+        if (score > best) {
+            Window child; int x = 0, y = 0;
+            if (XTranslateCoordinates(d, ws[i], root, 0, 0, &x, &y, &child)) {
+                *ox = x; *oy = y; best = score; found = 1;
+            }
+        }
+    }
+    XFree(data);
+    return found;
 }
 
 /* Snapshot a specific target app/window (by target_pid if > 0, or target_title substring, or active window).
@@ -693,6 +782,7 @@ size_t odl_ax_snapshot(
     *out_win_id = hash_str64(chosen_title, ((uint64_t)(uint32_t)chosen_pid << 32) ^ 0xA75B1ULL);
     copy_trunc(app_buf, app_len, 64, chosen_app);
     copy_trunc(title_buf, title_len, 128, chosen_title);
+    a->have_origin = odl_find_origin(a, chosen_pid, chosen_title, &a->ox, &a->oy);
     size_t n_nodes = 0;
     walk_atspi(a, chosen_win, 0, chosen_pid, out, cap, &n_nodes, 0);
     g_object_unref(chosen_win);

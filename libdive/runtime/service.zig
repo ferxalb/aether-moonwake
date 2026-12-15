@@ -106,6 +106,10 @@ extern "c" fn posix_spawn(
     envp: [*:null]const ?[*:0]u8,
 ) c_int;
 
+extern "c" fn posix_spawn_file_actions_init(fa: *anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_destroy(fa: *anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_addopen(fa: *anyopaque, fd: c_int, path: [*:0]const u8, oflag: c_int, mode: c_uint) c_int;
+
 /// Connects to the service, spawning `opendive serve` (this executable) if it is not running.
 fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
     var pb: [256]u8 = undefined;
@@ -114,7 +118,19 @@ fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
     const self: [*:0]const u8 = args.vector[0];
     const argv = [_:null]?[*:0]const u8{ self, "serve", null };
     var pid: c.pid_t = 0;
-    if (posix_spawn(&pid, self, null, null, &argv, environ) != 0) return null;
+    // The service must not inherit the caller's stdio: a caller that captures our output (`$(opendive call ...)`) would
+    // otherwise wait for the service to exit.
+    var fa: [256]u8 align(16) = undefined;
+    const have_fa = posix_spawn_file_actions_init(&fa) == 0;
+    defer if (have_fa) {
+        _ = posix_spawn_file_actions_destroy(&fa);
+    };
+    if (have_fa) {
+        _ = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0);
+        _ = posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0);
+        _ = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0);
+    }
+    if (posix_spawn(&pid, self, if (have_fa) &fa else null, null, &argv, environ) != 0) return null;
     const deadline = sync.now() + 5 * std.time.ns_per_s;
     while (sync.now() < deadline) {
         sync.sleepNs(20 * std.time.ns_per_ms);
@@ -163,4 +179,27 @@ pub fn callCmd(gpa: std.mem.Allocator, pos: []const []const u8, args: std.proces
     }
     const is_err = dive.json.boolean(dive.json.get(result, "isError") orelse "false") orelse false;
     return if (is_err) 1 else 0;
+}
+
+/// `opendive desk "<command>"`: a deterministic desktop-map query through the service (state persists between calls).
+pub fn deskCmd(gpa: std.mem.Allocator, pos: []const []const u8, args: std.process.Args) u8 {
+    var cb: [1024]u8 = undefined;
+    var n: usize = 0;
+    for (pos, 0..) |p, i| {
+        if (i > 0 and n < cb.len) {
+            cb[n] = ' ';
+            n += 1;
+        }
+        const m = @min(p.len, cb.len - n);
+        @memcpy(cb[n..][0..m], p[0..m]);
+        n += m;
+    }
+    var jb: [2300]u8 = undefined;
+    var w = dive.json.Writer.init(&jb);
+    w.raw("{\"command\":");
+    w.str(cb[0..n]);
+    w.raw("}");
+    if (!w.ok()) return 3;
+    const call_pos = [_][]const u8{ "opendive_desk", w.slice() };
+    return callCmd(gpa, &call_pos, args);
 }

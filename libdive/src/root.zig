@@ -18,6 +18,12 @@ pub const framediff = @import("framediff.zig");
 pub const provider = @import("provider.zig");
 pub const openai = @import("openai.zig");
 pub const agent = @import("agent.zig");
+pub const vision = @import("vision.zig");
+pub const desk = @import("desk.zig");
+pub const resolve = @import("resolve.zig");
+pub const procedure = @import("procedure.zig");
+pub const observe = @import("observe.zig");
+pub const deskapi = @import("deskapi.zig");
 const Engine = engine.Engine;
 
 /// The core never prints or touches the OS, even when a safety check fails: it traps, without formatting a message
@@ -45,6 +51,15 @@ comptime {
         @export(&dive_context_set_goal, .{ .name = "dive_context_set_goal" });
         @export(&dive_context_push, .{ .name = "dive_context_push" });
         @export(&dive_context_summary, .{ .name = "dive_context_summary" });
+        @export(&dive_desk_memory_size, .{ .name = "dive_desk_memory_size" });
+        @export(&dive_desk_create, .{ .name = "dive_desk_create" });
+        @export(&dive_desk_window, .{ .name = "dive_desk_window" });
+        @export(&dive_desk_snapshot_begin, .{ .name = "dive_desk_snapshot_begin" });
+        @export(&dive_desk_upsert, .{ .name = "dive_desk_upsert" });
+        @export(&dive_desk_snapshot_end, .{ .name = "dive_desk_snapshot_end" });
+        @export(&dive_desk_damage, .{ .name = "dive_desk_damage" });
+        @export(&dive_desk_pixels, .{ .name = "dive_desk_pixels" });
+        @export(&dive_desk_exec, .{ .name = "dive_desk_exec" });
     }
 }
 
@@ -203,5 +218,91 @@ test {
     _ = @import("framediff.zig");
     _ = @import("openai.zig");
     _ = @import("agent.zig");
+    _ = @import("vision.zig");
+    _ = @import("desk.zig");
+    _ = @import("resolve.zig");
+    _ = @import("procedure.zig");
+    _ = @import("observe.zig");
+    _ = @import("deskapi.zig");
     _ = @import("tests.zig");
+}
+
+// ---------------------------------------------------------------------------------------------- desktop map (additive)
+// A separate caller-owned block, independent of the engine: feed it window geometry, accessibility snapshots, damage
+// and (optionally) pixels; query it with the deterministic text grammar. It never executes anything by itself.
+
+const DeskSession = deskapi.Session;
+
+pub fn dive_desk_memory_size(display_w: u32, display_h: u32, tile_px: u32) callconv(.c) usize {
+    var c: deskapi.Config = .{};
+    c.desk.display_w = display_w;
+    c.desk.display_h = display_h;
+    c.desk.tile_px = tile_px;
+    const l = DeskSession.layout(c) orelse return 0;
+    return l.total + 64; // slack for alignment of an unaligned caller block
+}
+
+pub fn dive_desk_create(display_w: u32, display_h: u32, tile_px: u32, mem: ?[*]u8, len: usize, out: ?*?*DeskSession) callconv(.c) abi.Status {
+    const o = out orelse return .invalid;
+    o.* = null;
+    const m = mem orelse return .invalid;
+    var c: deskapi.Config = .{};
+    c.desk.display_w = display_w;
+    c.desk.display_h = display_h;
+    c.desk.tile_px = tile_px;
+    const start = std.mem.alignForward(usize, @intFromPtr(m), 64) - @intFromPtr(m);
+    if (start >= len) return .nomem;
+    o.* = DeskSession.create(c, m[start..len], null) catch |e| return if (e == error.NoMem) .nomem else .invalid;
+    return .ok;
+}
+
+/// Returns the window slot, or -1.
+pub fn dive_desk_window(s: ?*DeskSession, now_ns: u64, wstate: ?*const abi.WindowState, title: ?[*]const u8, title_len: u32, app: ?[*]const u8, app_len: u32) callconv(.c) i32 {
+    const d = (s orelse return -1).desk;
+    const w = wstate orelse return -1;
+    const t: []const u8 = if (title) |p| p[0..@min(title_len, 256)] else "";
+    const a: []const u8 = if (app) |p| p[0..@min(app_len, 64)] else "";
+    const slot = d.updateWindow(now_ns, w.*, t, a) orelse return -1;
+    return slot;
+}
+
+pub fn dive_desk_snapshot_begin(s: ?*DeskSession, slot: u32) callconv(.c) void {
+    const d = (s orelse return).desk;
+    if (slot < d.wins.len and d.wins[slot].live) d.beginSnapshot(@intCast(slot));
+}
+
+/// Parents before children. Returns 1 when stored.
+pub fn dive_desk_upsert(s: ?*DeskSession, now_ns: u64, slot: u32, ax: ?*const abi.AxUpsert) callconv(.c) u32 {
+    const d = (s orelse return 0).desk;
+    const u = ax orelse return 0;
+    if (slot >= d.wins.len) return 0;
+    return @intFromBool(d.upsert(now_ns, @intCast(slot), u.*));
+}
+
+pub fn dive_desk_snapshot_end(s: ?*DeskSession, now_ns: u64, slot: u32) callconv(.c) void {
+    const d = (s orelse return).desk;
+    if (slot < d.wins.len and d.wins[slot].live) d.endSnapshot(now_ns, @intCast(slot));
+}
+
+pub fn dive_desk_damage(s: ?*DeskSession, now_ns: u64, rects: ?[*]const abi.Rect, n: u32) callconv(.c) void {
+    const d = (s orelse return).desk;
+    const r = rects orelse return;
+    d.damageRects(now_ns, r[0..@min(n, 1024)]);
+}
+
+/// Refresh bounded fingerprints from a BGRA frame (borrowed for the call). Returns how many were computed.
+pub fn dive_desk_pixels(s: ?*DeskSession, px: ?[*]const u8, w: u32, h: u32, stride: u32) callconv(.c) u32 {
+    const d = (s orelse return 0).desk;
+    const p = px orelse return 0;
+    if (w == 0 or h == 0 or stride < w *| 4) return 0;
+    const f: vision.Frame = .{ .px = p[0 .. @as(usize, stride) * (h - 1) + @as(usize, w) * 4], .w = w, .h = h, .stride = stride };
+    return d.pixels(f);
+}
+
+/// Run one deterministic query/command (see "help"). Writes at most `cap` bytes; returns the bytes written.
+pub fn dive_desk_exec(s: ?*DeskSession, now_ns: u64, cmd: ?[*]const u8, cmd_len: u32, out: ?[*]u8, cap: usize) callconv(.c) usize {
+    const sess = s orelse return 0;
+    const o = out orelse return 0;
+    const c: []const u8 = if (cmd) |p| p[0..@min(cmd_len, 1024)] else "";
+    return sess.exec(now_ns, c, o[0..cap]);
 }

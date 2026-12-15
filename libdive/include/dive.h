@@ -308,6 +308,26 @@ dive_status dive_context_set_goal(dive_engine *DIVE_NULLABLE e, const uint8_t *D
 dive_status dive_context_push(dive_engine *DIVE_NULLABLE e, uint64_t now_ns, uint32_t role, const uint8_t *DIVE_NULLABLE ptr, uint32_t len);
 size_t dive_context_summary(const dive_engine *DIVE_NULLABLE e, uint8_t *DIVE_NULLABLE buf, size_t cap);
 
+/* ---------------------------------------------------------------- desktop map (additive; independent of the engine)
+ * A caller-owned block that mirrors windows, accessibility trees, damage and optional pixels, and answers a
+ * deterministic text grammar (send "help"). It resolves and describes; it never executes anything. Calls must be
+ * serialized per map. Pointers are borrowed for the duration of the call. */
+typedef struct dive_desk dive_desk;
+typedef dive_ev_ax dive_desk_ax;
+size_t dive_desk_memory_size(uint32_t display_w, uint32_t display_h, uint32_t tile_px);
+dive_status dive_desk_create(uint32_t display_w, uint32_t display_h, uint32_t tile_px, uint8_t *DIVE_NULLABLE mem, size_t len,
+                             dive_desk *DIVE_NULLABLE *DIVE_NULLABLE out);
+/* Returns the window slot, or -1. */
+int32_t dive_desk_window(dive_desk *DIVE_NULLABLE d, uint64_t now_ns, const dive_ev_window_state *DIVE_NULLABLE ws,
+                         const uint8_t *DIVE_NULLABLE title, uint32_t title_len, const uint8_t *DIVE_NULLABLE app, uint32_t app_len);
+void dive_desk_snapshot_begin(dive_desk *DIVE_NULLABLE d, uint32_t slot);
+uint32_t dive_desk_upsert(dive_desk *DIVE_NULLABLE d, uint64_t now_ns, uint32_t slot, const dive_desk_ax *DIVE_NULLABLE ax);
+void dive_desk_snapshot_end(dive_desk *DIVE_NULLABLE d, uint64_t now_ns, uint32_t slot);
+void dive_desk_damage(dive_desk *DIVE_NULLABLE d, uint64_t now_ns, const dive_rect *DIVE_NULLABLE rects, uint32_t n);
+uint32_t dive_desk_pixels(dive_desk *DIVE_NULLABLE d, const uint8_t *DIVE_NULLABLE bgra, uint32_t w, uint32_t h, uint32_t stride);
+size_t dive_desk_exec(dive_desk *DIVE_NULLABLE d, uint64_t now_ns, const uint8_t *DIVE_NULLABLE cmd, uint32_t cmd_len,
+                      uint8_t *DIVE_NULLABLE out, size_t cap);
+
 /* Layout checks: these values are asserted identically on the Zig side (src/tests.zig). */
 _Static_assert(sizeof(dive_config) == 160, "dive_config layout");
 _Static_assert(sizeof(dive_event) == 88, "dive_event layout");

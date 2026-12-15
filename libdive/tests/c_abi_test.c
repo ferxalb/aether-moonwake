@@ -129,6 +129,31 @@ int main(void) {
   memcpy(cbuf, &c1, sizeof cbuf);
   CHECK(dive_memory_size((const dive_config *)(const void *)cbuf) == 0);
   free(mem1);
+  /* desktop map: window + accessibility snapshot, then deterministic queries */
+  size_t dsize = dive_desk_memory_size(1440, 900, 32);
+  CHECK(dsize > 0 && dive_desk_memory_size(0, 900, 32) == 0);
+  void *dmem = aligned_alloc(64, (dsize + 63) & ~(size_t)63);
+  dive_desk *dk = NULL;
+  CHECK(dmem && dive_desk_create(1440, 900, 32, dmem, dsize, &dk) == DIVE_OK && dk);
+  dive_ev_window_state wsx = { .window_id = 7, .pid = 11, .flags = 1, .bounds = { 100, 100, 400, 300 } };
+  int32_t slot = dive_desk_window(dk, 1, &wsx, (const uint8_t *)"Editor", 6, (const uint8_t *)"notes", 5);
+  CHECK(slot >= 0);
+  dive_desk_snapshot_begin(dk, (uint32_t)slot);
+  dive_desk_ax root = { .id = 1, .parent = 0, .role = 1, .flags = 8, .frame = { 100, 100, 400, 300 } };
+  dive_desk_ax btn = { .id = 2, .parent = 1, .role = 2, .flags = 8, .frame = { 120, 120, 80, 24 }, .label = { (const uint8_t *)"Save", 4, 0 } };
+  CHECK(dive_desk_upsert(dk, 1, (uint32_t)slot, &root) == 1 && dive_desk_upsert(dk, 1, (uint32_t)slot, &btn) == 1);
+  dive_desk_snapshot_end(dk, 1, (uint32_t)slot);
+  char dout[512];
+  const char *dq = "resolve button Save";
+  size_t dn = dive_desk_exec(dk, 2, (const uint8_t *)dq, (uint32_t)strlen(dq), (uint8_t *)dout, sizeof dout - 1);
+  dout[dn] = 0;
+  CHECK(dn > 0 && strstr(dout, "status=exact") != NULL && strstr(dout, "rect=120,120,80,24") != NULL);
+  dq = "act press button Save"; /* the map never executes */
+  dn = dive_desk_exec(dk, 2, (const uint8_t *)dq, (uint32_t)strlen(dq), (uint8_t *)dout, sizeof dout - 1);
+  dout[dn] = 0;
+  CHECK(strstr(dout, "err unrecognized") != NULL);
+  CHECK(dive_desk_exec(NULL, 0, NULL, 0, NULL, 0) == 0);
+  free(dmem);
   printf("c_abi_test: OK (engine memory %zu bytes)\n", size);
   return 0;
 }
