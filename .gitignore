@@ -4,8 +4,8 @@ zig-pkg/
 *.o
 build
 .build/
-.swiftpm/
-*.env.env.*
+*.env
+.env.*
 .DS_Store
 *.log
 *.jsonl
