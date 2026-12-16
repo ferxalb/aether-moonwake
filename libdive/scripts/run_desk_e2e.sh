@@ -164,22 +164,40 @@ stop_app
 CHROMIUM=${CHROMIUM:-/opt/pw-browsers/chromium}
 if [ -x "$CHROMIUM" ]; then
     dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1
-    spawn "$CHROMIUM" --no-sandbox --force-renderer-accessibility --user-data-dir="$WORK/profile" --no-first-run --disable-gpu --window-position=40,40 --window-size=900,500 "file://$ROOT_DIR/tests/web/page.html"
+    "$CHROMIUM" --no-sandbox --disable-dev-shm-usage --ozone-platform=x11 \
+        --force-renderer-accessibility --user-data-dir="$WORK/profile" \
+        --no-first-run --no-default-browser-check --disable-search-engine-choice-screen \
+        --disable-gpu --disable-background-networking \
+        --window-position=40,40 --window-size=900,500 \
+        "file://$ROOT_DIR/tests/web/page.html" >"$WORK/chrome.log" 2>&1 &
     BR_PID=$!
-    sleep 8
+    PIDS="$PIDS $BR_PID"
+    W=""
+    i=0
+    while [ "$i" -lt 40 ]; do
+        W=$(xdotool search --name "Page One" 2>/dev/null | head -1 || true)
+        [ -n "$W" ] && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if [ -z "$W" ]; then
+        echo "warn: browser window 'Page One' did not appear within 20s; chrome.log:" >&2
+        tail -n 20 "$WORK/chrome.log" >&2 || true
+    else
+        sleep 2
+    fi
     dk "target Google Chrome" >/dev/null
-    W=$(xdotool search --name "Page One" | head -1)
     out=$(dk 'act press link Go to second')
     sleep 1.5
     check "browser: link navigation executed" $(has "$out" "Done"; echo $?)
-    check "browser: page changed (title read from the window manager)" $(xdotool getwindowname "$W" | grep -q "Page Two"; echo $?)
+    check "browser: page changed (title read from the window manager)" $([ -n "$W" ] && xdotool getwindowname "$W" | grep -q "Page Two"; echo $?)
     dk 'act press link Back' >/dev/null
     sleep 1.5
-    check "browser: back navigation" $(xdotool getwindowname "$W" | grep -q "Page One"; echo $?)
+    check "browser: back navigation" $([ -n "$W" ] && xdotool getwindowname "$W" | grep -q "Page One"; echo $?)
     dk 'act press button Increase' >/dev/null
     sleep 0.8
-    check "browser: button handler ran" $(xdotool getwindowname "$W" | grep -q "Clicked 1"; echo $?)
-    kill "$BR_PID" 2>/dev/null
+    check "browser: button handler ran" $([ -n "$W" ] && xdotool getwindowname "$W" | grep -q "Clicked 1"; echo $?)
+    kill "$BR_PID" 2>/dev/null || true
 else
     echo "SKIP  browser workflow (no Chromium at $CHROMIUM)"
 fi
