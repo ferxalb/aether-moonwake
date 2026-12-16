@@ -2,7 +2,7 @@
 # Clean-prefix macOS installation, self-update, rollback and uninstall verification test.
 #
 #   sh packaging/macos/clean_install_test.sh <path/to/opendive-VERSION-macos-ARCH.tar.gz> [SHA256SUMS]
-set -eu
+set -u
 
 ARCHIVE="$1"
 SUMS="${2:-}"
@@ -29,17 +29,20 @@ sh "$REPO/install.sh" "$@"
 check "install.sh --from-archive succeeds" $?
 
 out=$("$PREFIX/bin/opendive" version 2>&1 || true)
-check "opendive version reports $VERSION" $([ "$out" = "opendive $VERSION" ]; echo $?) "$out"
+[ "$out" = "opendive $VERSION" ]; check "opendive version reports $VERSION" $? "$out"
 
 out=$("$PREFIX/bin/opendive" --help 2>&1); rc=$?
-check "opendive --help exits 0" $([ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'doctor'; echo $?)
+[ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'doctor'
+check "opendive --help exits 0" $?
 
 out=$("$PREFIX/bin/opendive" capabilities 2>&1 || true)
-check "opendive capabilities returns JSON" $(printf '%s' "$out" | grep -q '"platform"'; echo $?) "$out"
+printf '%s' "$out" | grep -q '"os":"macos"'
+check "opendive capabilities returns macOS JSON" $? "$out"
 
-check "opendive-update wrapper is installed and executable" $([ -x "$PREFIX/bin/opendive-update" ]; echo $?)
-check "install-meta.env records VERSION=$VERSION" $(grep -qx "VERSION=$VERSION" "$PREFIX/share/opendive/install-meta.env"; echo $?)
-check "pkg-config file installed" $([ -f "$PREFIX/lib/pkgconfig/opendive.pc" ]; echo $?)
+[ -x "$PREFIX/bin/opendive-update" ]; check "opendive-update wrapper is installed and executable" $?
+grep -qx "VERSION=$VERSION" "$PREFIX/share/opendive/install-meta.env"
+check "install-meta.env records VERSION=$VERSION" $?
+[ -f "$PREFIX/lib/pkgconfig/opendive.pc" ]; check "pkg-config file installed" $?
 
 # Reinstall once to populate rollback snapshot, then test --rollback.
 sh "$REPO/install.sh" --from-archive "$ARCHIVE" --prefix "$PREFIX" --quiet
@@ -50,7 +53,7 @@ sh "$PREFIX/share/opendive/uninstall.sh" >/dev/null
 check "uninstall.sh succeeds" $?
 
 left=$(find "$PREFIX" -type f 2>/dev/null || true)
-check "uninstall leaves zero files in prefix" $([ -z "$left" ]; echo $?) "$left"
+[ -z "$left" ]; check "uninstall leaves zero files in prefix" $? "$left"
 
 echo "=== macOS clean install test: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
