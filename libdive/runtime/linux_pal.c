@@ -24,32 +24,7 @@
 #include <unistd.h>
 #include <time.h>
 
-typedef struct {
-    Display *dpy;
-    int screen;
-    Window root;
-    int width;
-    int height;
-    Atom atom_active_window;
-    Atom atom_wm_pid;
-    Atom atom_client_list;
-    Atom atom_client_list_stacking;
-    Atom atom_wm_name;
-    Atom atom_utf8_string;
-    int has_composite;
-    int has_damage;
-    int has_xtest;
-    int has_shape;
-    /* Optional visual cursor overlay window (excluded from capture, input passthrough). */
-    Window overlay_win;
-    GC overlay_gc;
-    int overlay_mapped;
-    int overlay_enabled;
-    int overlay_x;
-    int overlay_y;
-    int overlay_w;
-    int overlay_h;
-} odl_x11;
+#include "linux_pal_x11.h"
 
 typedef struct {
     int32_t x, y, w, h;
@@ -193,34 +168,13 @@ odl_x11 *odl_x11_open(int enable_overlay) {
     c->has_shape = XShapeQueryExtension(dpy, &ev_base, &err_base) ? 1 : 0;
 
     c->overlay_enabled = enable_overlay;
-    if (enable_overlay) {
-        XSetWindowAttributes swa;
-        memset(&swa, 0, sizeof(swa));
-        swa.override_redirect = True;
-        swa.save_under = True;
-        swa.background_pixel = BlackPixel(dpy, c->screen);
-        swa.border_pixel = WhitePixel(dpy, c->screen);
-        c->overlay_w = 24;
-        c->overlay_h = 24;
-        c->overlay_win = XCreateWindow(
-            dpy, c->root, -100, -100, c->overlay_w, c->overlay_h, 0,
-            CopyFromParent, InputOutput, CopyFromParent,
-            CWOverrideRedirect | CWSaveUnder | CWBackPixel | CWBorderPixel, &swa
-        );
-        if (c->has_shape) {
-            XShapeCombineRectangles(dpy, c->overlay_win, ShapeInput, 0, 0, NULL, 0, ShapeSet, 0);
-        }
-        c->overlay_gc = XCreateGC(dpy, c->overlay_win, 0, NULL);
-        XFlush(dpy);
-    }
     return c;
 }
 
 void odl_x11_close(odl_x11 *c) {
     if (!c) return;
     if (c->dpy) {
-        if (c->overlay_win) XDestroyWindow(c->dpy, c->overlay_win);
-        if (c->overlay_gc) XFreeGC(c->dpy, c->overlay_gc);
+        odl_overlay_destroy(c);
         XCloseDisplay(c->dpy);
     }
     free(c);
@@ -230,44 +184,6 @@ void odl_x11_display_size(const odl_x11 *c, uint32_t *w, uint32_t *h) {
     if (!c) { *w = 1280; *h = 720; return; }
     *w = (uint32_t)c->width;
     *h = (uint32_t)c->height;
-}
-
-/* Draw distinctive dark pointer with white outline and click feedback into overlay window. */
-void odl_overlay_update(odl_x11 *c, int visible, int x, int y, int click_pulse) {
-    if (!c || !c->dpy || !c->overlay_enabled || !c->overlay_win) return;
-    if (!visible) {
-        if (c->overlay_mapped) {
-            XUnmapWindow(c->dpy, c->overlay_win);
-            c->overlay_mapped = 0;
-            XFlush(c->dpy);
-        }
-        return;
-    }
-    XMoveWindow(c->dpy, c->overlay_win, x, y);
-    if (!c->overlay_mapped) {
-        XMapRaised(c->dpy, c->overlay_win);
-        c->overlay_mapped = 1;
-    } else {
-        XRaiseWindow(c->dpy, c->overlay_win);
-    }
-    XPoint arrow_outer[7] = {
-        {0, 0}, {0, 19}, {5, 14}, {9, 22}, {12, 20}, {8, 12}, {15, 12}
-    };
-    XPoint arrow_inner[7] = {
-        {2, 3}, {2, 15}, {5, 12}, {9, 19}, {10, 18}, {6, 10}, {12, 10}
-    };
-    XSetForeground(c->dpy, c->overlay_gc, WhitePixel(c->dpy, c->screen));
-    XFillPolygon(c->dpy, c->overlay_win, c->overlay_gc, arrow_outer, 7, Nonconvex, CoordModeOrigin);
-    XSetForeground(c->dpy, c->overlay_gc, BlackPixel(c->dpy, c->screen));
-    XFillPolygon(c->dpy, c->overlay_win, c->overlay_gc, arrow_inner, 7, Nonconvex, CoordModeOrigin);
-    if (click_pulse > 0) {
-        int r = 4 + (int)((10000 - click_pulse) / 1400);
-        XSetForeground(c->dpy, c->overlay_gc, WhitePixel(c->dpy, c->screen));
-        XDrawArc(c->dpy, c->overlay_win, c->overlay_gc, 0, 0, (unsigned int)(r * 2), (unsigned int)(r * 2), 0, 360 * 64);
-    }
-    c->overlay_x = x;
-    c->overlay_y = y;
-    XFlush(c->dpy);
 }
 
 /* Fast BGRA extraction helper for standard 24/32-bit TrueColor XImages, with XGetPixel fallback. */

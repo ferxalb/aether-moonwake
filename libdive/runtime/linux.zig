@@ -4,6 +4,7 @@
 const std = @import("std");
 const dive = @import("dive");
 const sync = @import("sync.zig");
+const overlay_x11 = @import("linux_overlay.zig");
 
 const OdlX11 = opaque {};
 const OdlAx = opaque {};
@@ -93,7 +94,6 @@ pub const Capabilities = extern struct {
 extern fn odl_x11_open(enable_overlay: c_int) ?*OdlX11;
 extern fn odl_x11_close(c: ?*OdlX11) void;
 extern fn odl_x11_display_size(c: ?*const OdlX11, w: *u32, h: *u32) void;
-extern fn odl_overlay_update(c: ?*OdlX11, visible: c_int, x: c_int, y: c_int, click_pulse: c_int) void;
 extern fn odl_capture_bgra(c: ?*OdlX11, dst: [*]u8, model_w: u32, model_h: u32) c_int;
 extern fn odl_capture_region_bgra(c: ?*OdlX11, rx: i32, ry: i32, rw: i32, rh: i32, dst: [*]u8, dst_w: u32, dst_h: u32) c_int;
 extern fn odl_capture_window_bgra(c: ?*OdlX11, win_id: u64, dst: [*]u8, max_w: u32, max_h: u32, out_w: *u32, out_h: *u32) c_int;
@@ -189,6 +189,7 @@ pub const Display = struct {
 pub const Capturer = struct {
     display: Display,
     x11: ?*OdlX11 = null,
+    overlay: overlay_x11.Overlay = .{},
     bufs: [2][]align(64) u8,
     png_scratch: []u8,
     cur: u1 = 0,
@@ -210,9 +211,11 @@ pub const Capturer = struct {
         const b1 = try gpa.alignedAlloc(u8, .@"64", frame_len);
         @memset(b0, 0);
         @memset(b1, 0);
+        const x11 = odl_x11_open(enable_overlay);
         return .{
             .display = display,
-            .x11 = odl_x11_open(enable_overlay),
+            .x11 = x11,
+            .overlay = if (enable_overlay != 0 and x11 != null) overlay_x11.Overlay.init(gpa, x11.?) else .{},
             .bufs = .{ b0, b1 },
             .png_scratch = png_scratch,
             .stride = stride,
@@ -292,7 +295,7 @@ pub const Capturer = struct {
     pub fn updateOverlay(c: *Capturer, cs: *const dive.abi.CursorState) void {
         const x11 = c.x11 orelse return;
         const pt = c.display.toPoint(cs.x, cs.y);
-        odl_overlay_update(x11, @intCast(cs.visible), @intFromFloat(pt.x), @intFromFloat(pt.y), @intCast(cs.click_pulse));
+        c.overlay.show(x11, cs, pt.x, pt.y);
     }
 
     pub const Format = enum { jpeg, png };
@@ -1019,4 +1022,8 @@ test "zlib PNG encoder compresses UI frame far smaller than raw pixels" {
     try testing.expect(n > 64);
     try testing.expect(n < 4096); // >50x compression vs 230 KB uncompressed RGB!
     try testing.expectEqualSlices(u8, "\x89PNG\r\n\x1a\n", out[0..8]);
+}
+
+test {
+    _ = overlay_x11;
 }

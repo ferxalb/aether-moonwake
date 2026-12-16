@@ -18,6 +18,7 @@ All notable changes to OpenDive are documented here. The format follows [Keep a 
 
 ### Fixed
 
+- Linux: the optional agent cursor overlay (`OPENDIVE_CURSOR_OVERLAY=1`) showed as a black square because its window had no bounding shape. It is now an anti-aliased pointer with a gradient body, a light outline and a dark rim that stay visible on light and dark backgrounds, a click ripple and a red blocked state. With a compositing manager it uses a 32-bit visual with a soft shadow and translucent ripple; without one it falls back to a shaped window. Frames are rendered once at start-up (about 2 ms at 1x, 9 ms at 2x; measured, Linux x86_64 container, Zig 0.17.1 ReleaseSafe, 20 runs) and kept as server-side pixmaps, so each animation step is one move-and-restack request with no pixel upload. The sprite scales by 2x or 3x on high-density displays. If the X server has no Shape extension the overlay stays off.
 - macOS accessibility windows had hash-derived ids that matched no other window source. They are now CGWindowIDs when the frame matches a window-server window.
 - macOS reported the snapshot target as the focused window, so a background target could appear focused. Focus now comes from the system-wide focused application.
 - macOS checkbox and radio button state was never read (their values are numbers, not strings).
