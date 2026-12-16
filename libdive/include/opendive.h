@@ -61,7 +61,7 @@ enum {
     ODR_EV_CONFIRM_REQUEST = 7, /* id = action id (0 = provider safety check: answer with odr_safety_answer) */
     ODR_EV_FINISHED = 8,        /* id = 1 done, 2 failed, 3 stopped */
     ODR_EV_TRANSCRIPT = 9,
-    ODR_EV_LOCAL_RESULT = 10,
+    ODR_EV_LOCAL_RESULT = 10,   /* id = 0 succeeded (verified), 1 failed, refused, ambiguous or unverified */
     ODR_EV_TAKEOVER = 11,
     ODR_EV_ERROR = 12,
     ODR_EV_TRANSCRIPT_PARTIAL = 13,

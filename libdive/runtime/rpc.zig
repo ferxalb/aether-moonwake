@@ -172,6 +172,7 @@ fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, l
             final_len = @min(t.len, final.len);
             @memcpy(final[0..final_len], t[0..final_len]);
             if (ev.kind == .finished and ev.id != @intFromEnum(dive.agent.Outcome.done)) ok = false;
+            if (ev.kind == .local_result and ev.id != 0) ok = false; // local command failed, refused or unverified
             finished = true;
             break;
         }

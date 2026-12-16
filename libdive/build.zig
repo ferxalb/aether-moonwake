@@ -14,10 +14,13 @@ pub fn build(b: *std.Build) void {
 
     // Stack protection needs libc for the guard symbols. Freestanding hosts can opt out.
     const ssp = b.option(bool, "stack-protector", "Build libdive with stack protection (default: true)") orelse true;
+    // Release archives strip debug information: it embeds absolute build paths and is not needed at run time.
+    const strip: ?bool = b.option(bool, "strip", "Strip debug information from installed artifacts (default: false)");
     const core = b.addModule("dive", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         // Position-independent: hosts link it into PIE executables (the default of most Linux toolchains) and dylibs.
         .pic = true,
         .stack_protector = ssp,
@@ -54,6 +57,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("runtime/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .imports = &.{.{ .name = "dive", .module = core }},
         });
@@ -61,6 +65,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("runtime/capi.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .pic = true,
             .imports = &.{.{ .name = "dive", .module = core }},
@@ -130,14 +135,19 @@ pub fn build(b: *std.Build) void {
 }
 
 fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, core: *std.Build.Module, use_llvm: ?bool, desc: []const u8) void {
-    const trace = b.createModule(.{ .root_source_file = b.path("tools/trace.zig"), .target = target, .optimize = optimize });
+    const trace = b.createModule(.{ .root_source_file = b.path("tools/trace.zig"), .target = target, .optimize = optimize, .strip = core.strip });
     trace.addImport("dive", core);
-    const exe = b.addExecutable(.{ .name = name, .use_llvm = use_llvm, .root_module = b.createModule(.{
-        .root_source_file = b.path(src),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{ .{ .name = "dive", .module = core }, .{ .name = "trace", .module = trace } },
-    }) });
+    const exe = b.addExecutable(.{
+        .name = name,
+        .use_llvm = use_llvm,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(src),
+            .target = target,
+            .optimize = optimize,
+            .strip = core.strip, // mixed strip settings across one executable crash the 0.17.1 compiler
+            .imports = &.{ .{ .name = "dive", .module = core }, .{ .name = "trace", .module = trace } },
+        }),
+    });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();

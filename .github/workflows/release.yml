@@ -1,0 +1,94 @@
+# Release build for Linux x86_64. Runs on a version tag (vMAJOR.MINOR.PATCH) or manually with an explicit version.
+# The tag must equal the version compiled into the runtime. The job validates the release candidate with the full
+# Linux suite, builds the archive reproducibly (twice, compared), tests installation from the archive in a clean
+# container, and attaches the artifacts to a DRAFT GitHub release. A maintainer reviews and publishes it.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. 0.4.0); must match libdive/runtime/runtime.zig"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
+          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
+          if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libx11-dev libxdamage-dev libxcomposite-dev libxtst-dev libxfixes-dev libatspi2.0-dev zlib1g-dev \
+            libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
+
+      - name: Full Linux validation suite
+        working-directory: libdive
+        run: sh scripts/validate_linux.sh
+
+      - name: Build release archive
+        run: sh packaging/linux/dist.sh "${{ steps.version.outputs.version }}" dist
+
+      - name: Check reproducibility (two independent builds)
+        run: sh packaging/linux/check_repro.sh
+
+      - name: Install from the archive in a clean container and run the keyless demo
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_test.sh:/t.sh:ro" \
+            ubuntu:24.04 sh /t.sh "/dist/opendive-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendive-${{ steps.version.outputs.version }}-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  draft-release:
+    needs: linux-x86_64
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create draft release (a maintainer publishes it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" --draft --prerelease --verify-tag \
+            --title "OpenDive $v (Research Preview)" --notes-file "docs/releases/v$v.md" \
+            dist/*.tar.gz dist/SHA256SUMS dist/DEPENDENCIES.txt

@@ -201,18 +201,22 @@ pub const Capturer = struct {
         const stride = display.model_w * 4;
         const enable_overlay: c_int = if (std.c.getenv("OPENDIVE_CURSOR_OVERLAY") != null) 1 else 0;
         const scratch_len = (1 + @as(usize, display.model_w) * 3) * @as(usize, display.model_h);
-        var c: Capturer = .{
+        // Allocate first, open the display last, so a failed allocation releases everything already acquired.
+        const png_scratch = try gpa.alloc(u8, scratch_len);
+        errdefer gpa.free(png_scratch);
+        const frame_len = @as(usize, stride) * display.model_h;
+        const b0 = try gpa.alignedAlloc(u8, .@"64", frame_len);
+        errdefer gpa.free(b0);
+        const b1 = try gpa.alignedAlloc(u8, .@"64", frame_len);
+        @memset(b0, 0);
+        @memset(b1, 0);
+        return .{
             .display = display,
             .x11 = odl_x11_open(enable_overlay),
-            .bufs = undefined,
-            .png_scratch = try gpa.alloc(u8, scratch_len),
+            .bufs = .{ b0, b1 },
+            .png_scratch = png_scratch,
             .stride = stride,
         };
-        for (0..2) |i| {
-            c.bufs[i] = try gpa.alignedAlloc(u8, .@"64", @as(usize, stride) * display.model_h);
-            @memset(c.bufs[i], 0);
-        }
-        return c;
     }
 
     pub fn current(c: *const Capturer) []const u8 {
@@ -388,14 +392,11 @@ pub const Input = struct {
     }
 
     pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8) bool {
+        // Refuse the whole text before posting anything: a partially typed string is worse than none.
+        if (!textTypeable(text)) return false;
         var ok = true;
         for (text) |ch| {
-            const ks = asciiToKeysym(ch);
-            if (ks == 0) {
-                ok = false;
-                continue;
-            }
-            if (odl_bg_key(in.x11, window_id, ks, 0) == 0) ok = false;
+            if (odl_bg_key(in.x11, window_id, asciiToKeysym(ch), 0) == 0) ok = false;
         }
         return ok;
     }
@@ -417,12 +418,23 @@ pub const Input = struct {
     }
 
     pub fn typeText(in: *const Input, text: []const u8, _: i64) void {
-        for (text) |ch| {
-            const ks = asciiToKeysym(ch);
-            if (ks != 0) odl_fg_key(in.x11, ks, 0);
-        }
+        // Nothing is typed when any character has no keysym; verification then reports the step as unverified.
+        if (!textTypeable(text)) return;
+        for (text) |ch| odl_fg_key(in.x11, asciiToKeysym(ch), 0);
     }
 };
+
+/// True when every byte of `text` maps to an X11 keysym (printable ASCII, Return, Tab, BackSpace, Escape).
+pub fn textTypeable(text: []const u8) bool {
+    for (text) |ch| if (asciiToKeysym(ch) == 0) return false;
+    return true;
+}
+
+test "text with unmappable bytes is refused as a whole" {
+    try std.testing.expect(textTypeable("Hello, world!\n"));
+    try std.testing.expect(!textTypeable("caf\xc3\xa9"));
+    try std.testing.expect(!textTypeable("a\x00b"));
+}
 
 pub fn asciiToKeysym(ch: u8) u32 {
     return switch (ch) {
@@ -605,6 +617,12 @@ pub const Ax = struct {
     }
     pub fn requestTrust() bool {
         return true;
+    }
+
+    /// Release the AT-SPI 2 listener, display connection and cached references. Call after the AX worker stopped.
+    pub fn deinit(a: *Ax) void {
+        odl_ax_destroy(a.raw);
+        a.raw = null;
     }
 
     pub fn setTarget(a: *Ax, pid: i32, title: []const u8) void {
@@ -889,12 +907,53 @@ pub fn resolveAllowedDesktopApp(name: []const u8) ?[*:0]const u8 {
     return null;
 }
 
+/// Applications launched by openApp, reaped with WNOHANG so exited ones never linger as zombies in a long-lived
+/// service. Only these PIDs are waited on (an embedder's own children are never touched). Bounded: when every slot
+/// holds a live application, further launches are refused rather than leaking untracked children.
+const max_launched = 64;
+var launched: [max_launched]std.c.pid_t = @splat(0);
+var launched_mu: sync.Mutex = .{};
+
+fn reapLaunchedLocked() ?usize {
+    var free: ?usize = null;
+    for (&launched, 0..) |*p, i| {
+        if (p.* > 0) {
+            var status: c_int = 0;
+            const r = std.c.waitpid(p.*, &status, 1); // WNOHANG
+            if (r == p.* or r < 0) p.* = 0;
+        }
+        if (p.* == 0 and free == null) free = i;
+    }
+    return free;
+}
+
+/// Reap exited applications started by openApp (called on every launch; cheap and non-blocking).
+pub fn reapLaunched() void {
+    launched_mu.lock();
+    defer launched_mu.unlock();
+    _ = reapLaunchedLocked();
+}
+
 /// Launch a registered Linux desktop GUI application from the explicit allowlist (never arbitrary PATH commands).
 pub fn openApp(name: []const u8, _: u64) bool {
     const prog = resolveAllowedDesktopApp(name) orelse return false;
+    launched_mu.lock();
+    defer launched_mu.unlock();
+    const slot = reapLaunchedLocked() orelse return false;
     const argv = [_:null]?[*:0]const u8{ prog, null };
     var pid: std.c.pid_t = 0;
-    return posix_spawnp(&pid, prog, null, null, &argv, environ) == 0;
+    if (posix_spawnp(&pid, prog, null, null, &argv, environ) != 0) return false;
+    launched[slot] = pid;
+    return true;
+}
+
+test "launch allowlist resolves aliases and refuses arbitrary commands" {
+    try std.testing.expectEqualStrings("galculator", std.mem.span(resolveAllowedDesktopApp(" Calculator ").?));
+    try std.testing.expectEqualStrings("mousepad", std.mem.span(resolveAllowedDesktopApp("editor").?));
+    try std.testing.expect(resolveAllowedDesktopApp("sh") == null);
+    try std.testing.expect(resolveAllowedDesktopApp("/usr/bin/galculator") == null);
+    try std.testing.expect(resolveAllowedDesktopApp("galculator --help") == null);
+    try std.testing.expect(resolveAllowedDesktopApp("") == null);
 }
 
 pub const Mic = struct {

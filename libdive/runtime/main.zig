@@ -10,6 +10,7 @@
 //!   opendive doctor              permissions, key, display and capture/accessibility timings
 //!   opendive bench [--runs N]    capture, differencing, encoding and AX snapshot latency
 const std = @import("std");
+const builtin = @import("builtin");
 const dive = @import("dive");
 const rtm = @import("runtime.zig");
 const mac = @import("platform.zig");
@@ -20,38 +21,48 @@ const service = @import("service.zig");
 const Voice = @import("voice.zig").Voice;
 
 const usage =
-    \\opendive {s} — headless real-time computer-use engine (Linux & macOS)
+    \\opendive {s} — headless desktop automation engine (Research Preview; Linux X11/XWayland, experimental macOS)
     \\
-    \\usage:
-    \\  opendive run [options] "<task>"   perform a task headlessly (local intents/procedures run without a model)
-    \\  opendive chat [options]           interactive session (stdin; --voice for speech)
-    \\  opendive do "<command>"           local command without a model (try: opendive do help)
-    \\  opendive observe                  inspect the live desktop spatial map (alias for: desk map)
-    \\  opendive find "<query>"           find controls in the live desktop map (alias for: desk find)
-    \\  opendive desk "<command>"         live desktop map, verified actions and procedures (try: opendive desk help)
-    \\  opendive capabilities             inspect display server (X11/XWayland/Wayland), AT-SPI 2, XDamage and portals
-    \\  opendive mcp [options]            MCP server over stdio
-    \\  opendive serve [--idle SECONDS]   local service (MCP over a Unix socket)
-    \\  opendive call <tool> ['<json>']   call a service tool, starting the service on demand
-    \\  opendive key set|status|delete    manage API key (macOS Keychain or OPENAI_API_KEY)
-    \\  opendive doctor                   check permissions, capabilities, key and timings
-    \\  opendive permissions              check or request Accessibility and Screen Recording permissions
-    \\  opendive bench [--runs N]         measure capture/encode/AX latency
+    \\usage: opendive <command> [options] [arguments]
+    \\
+    \\local commands (no model, no API key):
+    \\  doctor                          check display, accessibility, capture and key; exit 0 when ready
+    \\  capabilities                    print platform capabilities as JSON (session type, AT-SPI 2, XDamage, portals)
+    \\  observe                         print the live desktop map with snapshot-bound refs (alias: desk map)
+    \\  find "<query>"                  find controls, e.g. find 'button Open right of "Golf"' (alias: desk find)
+    \\  desk "<command>"                desktop map, verified actions and procedures (try: opendive desk help)
+    \\  do "<command>"                  one deterministic command: open, click, set, type, press, scroll (try: do help)
+    \\  mcp [options]                   MCP server over stdio (tools: opendive_desk, opendive_local, opendive_task, ...)
+    \\  serve [--idle SECONDS]          local service: MCP over a per-user Unix socket (mode 0600)
+    \\  call <tool> ['<json>']          call a service tool, starting the service on demand
+    \\  permissions                     report (Linux) or request (macOS) the access desktop control needs
+    \\  bench [--runs N]                measure capture, differencing, encoding and accessibility latency
+    \\  version | help
+    \\
+    \\model-assisted commands (simple intents and trusted procedures still run locally first):
+    \\  run [options] "<task>"          perform a task headlessly (exit 0 done, 1 failed, 2 stopped, 3 setup error)
+    \\  chat [options]                  interactive session on stdin (--voice: speech, macOS)
+    \\  key status|set|delete           API key status (Linux: OPENAI_API_KEY only; macOS: also the Keychain)
     \\
     \\options:
-    \\  --model NAME        model (default gpt-6.2-sol; env OPENDIVE_MODEL)
-    \\  --effort LEVEL      reasoning effort: none|low|medium|high (default low)
-    \\  --width PX          screenshot width in model space (default 1280)
-    \\  --http              use HTTP streaming instead of the WebSocket session
-    \\  --confirm MODE      dialog (default) | deny   (how consequential steps are confirmed)
-    \\  --max-steps N       model turns per task (default 60)
-    \\  --voice             (chat) speak instead of typing; local VAD + streaming transcription
-    \\  --json              print events as JSON lines
-    \\  --no-takeover       do not stop on user input (not recommended)
-    \\  --simulate          test mode: synthetic screen, nothing is clicked or typed
+    \\  --target-title TEXT  restrict accessibility tracking to windows whose title contains TEXT
+    \\  --target-pid PID     restrict accessibility tracking to one process
+    \\  --confirm MODE       dialog (default) | deny   (how consequential steps are confirmed)
+    \\  --model NAME         model for escalation (default gpt-6.2-sol; env OPENDIVE_MODEL)
+    \\  --effort LEVEL       reasoning effort: none|low|medium|high (default low)
+    \\  --width PX           screenshot width in model space (default 1280)
+    \\  --max-steps N        model turns per task (default 60)
+    \\  --http               use HTTP streaming instead of the WebSocket session
+    \\  --json               print events as JSON lines
+    \\  --voice              (chat) speak instead of typing
+    \\  --legacy-takeover    foreground input; any human input stops the agent
+    \\  --no-takeover        do not stop on human input (not recommended)
+    \\  --simulate           test mode: synthetic screen, nothing is clicked or typed
     \\
-    \\environment: OPENAI_API_KEY (overrides the Keychain), OPENDIVE_MODEL, OPENDIVE_RESPONSES_WS_URL,
-    \\  OPENDIVE_RESPONSES_URL, OPENDIVE_REALTIME_URL (endpoint overrides, e.g. a local mock or proxy)
+    \\environment: OPENAI_API_KEY (model escalation only), OPENDIVE_MODEL, OPENDIVE_CURSOR_OVERLAY (draw cursor),
+    \\  OPENDIVE_RESPONSES_WS_URL, OPENDIVE_RESPONSES_URL, OPENDIVE_REALTIME_URL (endpoint overrides)
+    \\
+    \\Only escalated model requests leave the machine; see PRIVACY.md. Give MCP access only to trusted clients.
     \\
 ;
 
@@ -137,6 +148,12 @@ pub fn main(init: std.process.Init) u8 {
     }
     if (eq(cmd, "doctor")) return doctor(gpa, &f);
     if (eq(cmd, "permissions")) {
+        if (builtin.os.tag == .linux) {
+            // Linux has no permission prompts: access follows the X11 display and the AT-SPI 2 session bus.
+            const r = readiness();
+            io.print(1, "accessibility (AT-SPI 2): {s}\nscreen capture and input (X11): {s}\n", .{ if (r.ax) "available" else r.ax_hint, if (r.screen) "available" else r.screen_hint });
+            return if (r.ax and r.screen) 0 else 1;
+        }
         // Registers this binary in System Settings (Accessibility, Screen Recording) with the system prompts.
         const ax = mac.Ax.requestTrust();
         const sc = mac.screenRecordingGranted() or mac.requestScreenRecording();
@@ -310,9 +327,7 @@ fn printUntilFinished(rt: *rtm.Runtime, f: *const Flags, local: bool) u8 {
     while (rt.nextEvent(std.math.maxInt(u64), &ev)) {
         printEvent(&ev, f, t0);
         if (local and ev.kind == .local_result) {
-            const s = ev.textSlice();
-            const bad = std.mem.startsWith(u8, s, "Not ") or std.mem.startsWith(u8, s, "No ") or std.mem.startsWith(u8, s, "Unverified") or std.mem.startsWith(u8, s, "Ambiguous") or std.mem.startsWith(u8, s, "Refused") or std.mem.startsWith(u8, s, "Failed") or std.mem.startsWith(u8, s, "Declined");
-            return if (bad) 1 else 0;
+            return if (ev.id != 0) 1 else 0; // the runtime reports the operation status in the event id
         }
         if (ev.kind == .finished) {
             if (!f.json_out) printStats(rt);
@@ -380,6 +395,11 @@ fn chat(gpa: std.mem.Allocator, rt: *rtm.Runtime, f: *const Flags) u8 {
 
 fn keyCmd(f: *const Flags) u8 {
     const sub = if (f.n_pos > 0) f.positional[0] else "status";
+    if (builtin.os.tag == .linux and (eq(sub, "set") or eq(sub, "delete"))) {
+        // No key store is used on Linux: the key is never written to disk by OpenDive.
+        io.print(2, "On Linux the key is read only from the OPENAI_API_KEY environment variable; nothing is stored.\n", .{});
+        return if (eq(sub, "delete")) 0 else 3;
+    }
     if (eq(sub, "set")) {
         io.print(2, "Paste the OpenAI API key and press Enter (input is read from stdin, not stored in shell history):\n", .{});
         var buf: [512]u8 = undefined;
@@ -408,7 +428,7 @@ fn keyCmd(f: *const Flags) u8 {
     } else if (mac.keychainLoad("openai_api_key", &buf) != null) {
         io.print(1, "key: in Keychain\n", .{});
     } else {
-        io.print(1, "key: not configured (opendive key set, or OPENAI_API_KEY)\n", .{});
+        io.print(1, "key: not configured ({s}; optional, local commands need no key)\n", .{if (builtin.os.tag == .linux) "set OPENAI_API_KEY" else "opendive key set, or OPENAI_API_KEY"});
         return 1;
     }
     return 0;
@@ -416,26 +436,52 @@ fn keyCmd(f: *const Flags) u8 {
 
 // ------------------------------------------------------------------------------------------------ doctor / bench
 
+/// Platform readiness for local (model-free) desktop work. On Linux the answers come from the capability probe
+/// (an X11/XWayland display for capture and input, the AT-SPI 2 bus for accessibility); on macOS from the
+/// Accessibility and Screen Recording permissions.
+const Readiness = struct { ax: bool, screen: bool, ax_hint: []const u8, screen_hint: []const u8 };
+
+fn readiness() Readiness {
+    if (builtin.os.tag == .linux) {
+        const c = mac.impl.probeCapabilities();
+        return .{
+            .ax = c.atspi_bus != 0,
+            .screen = c.x11_available != 0,
+            .ax_hint = "AT-SPI 2 bus not reachable: install at-spi2-core and run inside a D-Bus desktop session",
+            .screen_hint = if (c.session_type == 3) "native Wayland without XWayland is not supported for capture or input" else "no X11 display: set DISPLAY (X11 or XWayland session)",
+        };
+    }
+    return .{
+        .ax = mac.Ax.trusted(),
+        .screen = mac.screenRecordingGranted(),
+        .ax_hint = "grant Accessibility (opendive permissions)",
+        .screen_hint = "grant Screen Recording (opendive permissions)",
+    };
+}
+
 fn doctor(gpa: std.mem.Allocator, f: *const Flags) u8 {
-    const ax = mac.Ax.trusted();
-    const screen = mac.screenRecordingGranted();
+    const r = readiness();
     var kb: [256]u8 = undefined;
     const key = loadKey(&kb) != null;
-    io.print(1, "opendive {s}\n", .{rtm.version});
+    io.print(1, "opendive {s} ({s}-{s}, {s})\n", .{ rtm.version, @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.mode) });
     var cap_buf: [1024]u8 = undefined;
     io.print(1, "  capabilities:      {s}\n", .{mac.formatCapabilitiesJson(&cap_buf)});
-    io.print(1, "  accessibility:     {s}\n", .{if (ax) "granted" else "NOT granted"});
-    io.print(1, "  screen capture:    {s}\n", .{if (screen) "available" else "NOT available"});
-    io.print(1, "  api key:           {s}\n", .{if (key) "configured" else "missing (OPENAI_API_KEY or opendive key set)"});
+    if (r.ax) io.print(1, "  accessibility:     ok\n", .{}) else io.print(1, "  accessibility:     NOT available ({s})\n", .{r.ax_hint});
+    if (r.screen) io.print(1, "  screen capture:    ok\n", .{}) else io.print(1, "  screen capture:    NOT available ({s})\n", .{r.screen_hint});
+    io.print(1, "  api key:           {s}\n", .{if (key) "configured (model escalation enabled)" else "not configured (optional: local commands, desk, observe, find and MCP local tools work without it)"});
+    if (!r.screen) {
+        io.print(1, "result: NOT READY for desktop control\n", .{});
+        return 1;
+    }
     const d = mac.Display.main(f.width);
     io.print(1, "  model space:       {d}x{d}\n", .{ d.model_w, d.model_h });
     var cap = mac.Capturer.init(gpa, d) catch {
-        io.print(1, "  capture:           FAILED to initialise\n", .{});
+        io.print(1, "  capture:           FAILED to initialise\nresult: NOT READY\n", .{});
         return 1;
     };
     const t0 = sync.now();
     cap.capture() catch {
-        io.print(1, "  capture:           FAILED\n", .{});
+        io.print(1, "  capture:           FAILED\nresult: NOT READY\n", .{});
         return 1;
     };
     const t1 = sync.now();
@@ -444,7 +490,7 @@ fn doctor(gpa: std.mem.Allocator, f: *const Flags) u8 {
     const t2 = sync.now();
     io.print(1, "  capture+scale:     {d:.1} ms (first frame, includes setup)\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e6});
     io.print(1, "  encode ({s}): {d:.1} ms, {d} KB\n", .{ mac.Capturer.default_mime, @as(f64, @floatFromInt(t2 - t1)) / 1e6, if (j) |x| x.len / 1024 else 0 });
-    if (ax) {
+    if (r.ax) {
         var a = mac.Ax.init(gpa, 1024) catch return 1;
         const t3 = sync.now();
         a.snapshot(400 * std.time.ns_per_ms) catch {};
@@ -455,8 +501,10 @@ fn doctor(gpa: std.mem.Allocator, f: *const Flags) u8 {
         fn cb(_: ?*anyopaque, _: mac.TapEvent) void {}
     }.cb, .ctx = null };
     tap.start();
-    io.print(1, "  takeover tap:      {s}\n", .{if (tap.usingTap()) "active" else "unavailable (Input Monitoring / Accessibility)"});
-    return if (ax and screen and key) 0 else 1;
+    io.print(1, "  takeover tap:      {s}\n", .{if (tap.usingTap()) "active" else "unavailable (human takeover detection degraded)"});
+    const ready = r.ax and r.screen;
+    io.print(1, "result: {s}\n", .{if (ready) "ready for local desktop control" else "NOT READY (see above)"});
+    return if (ready) 0 else 1;
 }
 
 fn bench(gpa: std.mem.Allocator, f: *const Flags) u8 {
@@ -512,4 +560,10 @@ fn report(name: []const u8, xs: []u64) void {
         }
     };
     io.print(1, "  {s:<18} p50 {d:7.2} ms  p95 {d:7.2} ms  max {d:7.2} ms\n", .{ name, p.at(xs, 0.5), p.at(xs, 0.95), @as(f64, @floatFromInt(xs[xs.len - 1])) / 1e6 });
+}
+
+test {
+    // Platform adapter tests (pure helpers such as the launch allowlist and text mapping) run with the runtime tests.
+    if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
+    _ = rtm;
 }
