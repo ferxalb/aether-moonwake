@@ -328,9 +328,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     # Remove stale files from the previous manifest that are no longer part of this release.
     while IFS= read -r old_f; do
         case "$old_f" in /*) ;; *) continue ;; esac
-        if ! grep -qxF "$old_f" "$tmp_manifest" && [ "$old_f" != "$MANIFEST" ] && [ "$old_f" != "$META_FILE" ]; then
-            rm -f -- "$old_f"
-        fi
+        if ! grep -qxF "$old_f" "$tmp_manifest" && [ "$old_f" != "$MANIFEST" ] && [ "$old_f" != "$META_FILE" ]; then rm -f -- "$old_f"; fi
     done < "$prev_manifest"
 
     inst_sha="" ; [ -f "$INSTALLED_SELF" ] && inst_sha=$(sha256_file "$INSTALLED_SELF")
@@ -367,7 +365,6 @@ post_install_notes() {
         log "Next: opendive permissions    (guides you through Accessibility & Screen Recording for \"OpenDive\")"
         log "      opendive doctor         (verify display, capture and accessibility)"
         log "      opendive-update         (self-update on the $CHANNEL channel)"
-        log "      opendive permissions status   (check without prompting)"
     else
         log "Next: opendive doctor"
         log "      opendive-update         (self-update on the $CHANNEL channel)"
