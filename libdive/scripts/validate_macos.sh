@@ -58,9 +58,11 @@ case "$caps" in
     *'"accessibility":true'*)
         elems=$("$BIN" desk windows | sed -n 's/.* elements=\([0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
         echo "accessibility elements in the map: $elems"
-        if [ "$elems" -eq 0 ]; then
-            echo "FAIL: accessibility is granted but no elements reached the map"
+        if [ "${mapw:-0}" -gt 0 ] && [ "$elems" -eq 0 ]; then
+            echo "FAIL: accessibility is granted and $mapw windows are open, but no elements reached the map"
             exit 1
+        elif [ "${mapw:-0}" -eq 0 ]; then
+            echo "no application windows open: element snapshot not exercised"
         fi
         ;;
     *) echo "accessibility not granted: element snapshot not exercised" ;;
