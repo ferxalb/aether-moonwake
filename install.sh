@@ -1,0 +1,450 @@
+#!/bin/sh
+# OpenDive Installer & Self-Updater (POSIX sh; zero dependencies beyond curl/wget + tar)
+#
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/ferxalb/opendive/main/install.sh | sh
+#   sh install.sh [OPTIONS]
+#
+# Options:
+#   --channel <preview|stable>  Release channel (default: preview)
+#   --version <ver>             Install exact version (e.g. v0.0.1.rc-01 or 0.0.1)
+#   --prefix <dir>              Install prefix (default: ~/.local or $OPENDIVE_PREFIX)
+#   --arch <arm64|x86_64>       Override detected CPU architecture
+#   --repo <owner/name>         GitHub repository (default: ferxalb/opendive)
+#   --from-archive <file>       Install offline from a local .tar.gz archive
+#   --sha256sums <file>         Optional local SHA256SUMS file for --from-archive
+#   --update                    Update existing installation (self-updates installer first)
+#   --check                     Check if an update is available (exit 0=current, 10=available)
+#   --rollback                  Restore the previous version saved before the last upgrade
+#   --force                     Reinstall even if already on the target version
+#   --quiet, -q                 Reduce output
+#   --yes, -y                   Non-interactive mode
+#   -h, --help                  Show this help message
+set -eu
+umask 022
+
+REPO="${OPENDIVE_REPO:-ferxalb/opendive}"
+PREFIX="${OPENDIVE_PREFIX:-${HOME:-}/.local}"
+CHANNEL="${OPENDIVE_CHANNEL:-preview}"
+VERSION="${OPENDIVE_VERSION:-}"
+ARCH_OVERRIDE="${OPENDIVE_ARCH:-}"
+FROM_ARCHIVE="" ; LOCAL_SUMS="" ; MODE="install"
+FORCE=0 ; QUIET=0 ; YES=0 ; REEXEC=0 ; CHANNEL_SET=0 ; REPO_SET=0
+
+log()  { [ "$QUIET" -eq 1 ] && return 0; printf '%s\n' "$*"; }
+info() { [ "$QUIET" -eq 1 ] && return 0; printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --channel)        [ $# -ge 2 ] || die "--channel requires a value"; CHANNEL="$2"; CHANNEL_SET=1; shift 2 ;;
+        --channel=*)      CHANNEL="${1#--channel=}"; CHANNEL_SET=1; shift ;;
+        --version)        [ $# -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
+        --version=*)      VERSION="${1#--version=}"; shift ;;
+        --prefix)         [ $# -ge 2 ] || die "--prefix requires a directory"; PREFIX="$2"; shift 2 ;;
+        --prefix=*)       PREFIX="${1#--prefix=}"; shift ;;
+        --arch)           [ $# -ge 2 ] || die "--arch requires a value"; ARCH_OVERRIDE="$2"; shift 2 ;;
+        --arch=*)         ARCH_OVERRIDE="${1#--arch=}"; shift ;;
+        --repo)           [ $# -ge 2 ] || die "--repo requires owner/name"; REPO="$2"; REPO_SET=1; shift 2 ;;
+        --repo=*)         REPO="${1#--repo=}"; REPO_SET=1; shift ;;
+        --from-archive)   [ $# -ge 2 ] || die "--from-archive requires a path"; FROM_ARCHIVE="$2"; shift 2 ;;
+        --from-archive=*) FROM_ARCHIVE="${1#--from-archive=}"; shift ;;
+        --sha256sums)     [ $# -ge 2 ] || die "--sha256sums requires a path"; LOCAL_SUMS="$2"; shift 2 ;;
+        --sha256sums=*)   LOCAL_SUMS="${1#--sha256sums=}"; shift ;;
+        --update)         MODE="update"; shift ;;
+        --check)          MODE="check"; shift ;;
+        --rollback)       MODE="rollback"; shift ;;
+        --force)          FORCE=1; shift ;;
+        --quiet|-q)       QUIET=1; shift ;;
+        --yes|-y)         YES=1; shift ;;
+        --_reexec)        REEXEC=1; shift ;;
+        -h|--help)        sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)                die "unknown argument: $1 (try --help)" ;;
+    esac
+done
+
+case "$PREFIX" in /*) ;; *) die "--prefix must be an absolute path (got '$PREFIX')" ;; esac
+case "$CHANNEL" in preview|stable) ;; *) die "--channel must be 'preview' or 'stable'" ;; esac
+
+MANIFEST_DIR="$PREFIX/share/opendive"
+MANIFEST="$MANIFEST_DIR/install-manifest.txt"
+META_FILE="$MANIFEST_DIR/install-meta.env"
+ROLLBACK_DIR="$MANIFEST_DIR/.rollback"
+INSTALLED_SELF="$MANIFEST_DIR/install.sh"
+
+META_VERSION="" ; META_CHANNEL="" ; META_REPO=""
+load_meta() {
+    [ -f "$META_FILE" ] || return 0
+    while IFS='=' read -r k v; do
+        case "$k" in
+            VERSION) META_VERSION="$v" ;;
+            CHANNEL) META_CHANNEL="$v" ;;
+            REPO)    META_REPO="$v" ;;
+        esac
+    done < "$META_FILE"
+    [ "$CHANNEL_SET" -eq 0 ] && [ -n "$META_CHANNEL" ] && CHANNEL="$META_CHANNEL"
+    [ "$REPO_SET" -eq 0 ] && [ -n "$META_REPO" ] && REPO="$META_REPO"
+    return 0
+}
+
+detect_target() {
+    case "$(uname -s)" in
+        Darwin) OS="macos" ;;
+        Linux)  OS="linux" ;;
+        *)      die "unsupported OS: $(uname -s) (supported: macOS, Linux)" ;;
+    esac
+    [ -n "$ARCH_OVERRIDE" ] && ARCH="$ARCH_OVERRIDE" || {
+        case "$(uname -m)" in
+            arm64|aarch64) ARCH="arm64" ;;
+            x86_64|amd64)  ARCH="x86_64" ;;
+            *)             die "unsupported architecture: $(uname -m)" ;;
+        esac
+        # On Apple Silicon under Rosetta 2, prefer native arm64 unless --arch was given.
+        if [ "$OS" = "macos" ] && [ "$ARCH" = "x86_64" ] && command -v sysctl >/dev/null 2>&1; then
+            [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ] && ARCH="arm64"
+        fi
+    }
+    case "$OS-$ARCH" in
+        macos-arm64|macos-x86_64|linux-x86_64) TARGET="$OS-$ARCH" ;;
+        *) die "no prebuilt release for $OS-$ARCH (supported: macos-arm64, macos-x86_64, linux-x86_64)" ;;
+    esac
+}
+
+sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else die "need shasum, sha256sum, or openssl for SHA-256 verification"
+    fi
+}
+
+http_get() { # http_get <url> <out_file> [accept]
+    url="$1"; out="$2"; accept="${3:-application/octet-stream}"
+    tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    if command -v curl >/dev/null 2>&1; then
+        set -- --proto '=https' --tlsv1.2 -sSfL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 \
+            -H "Accept: $accept" -H "User-Agent: opendive-installer" -o "$out"
+        [ -n "$tok" ] && set -- "$@" -H "Authorization: Bearer $tok"
+        curl "$@" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        set -- -q --https-only --timeout=30 --tries=3 \
+            --header="Accept: $accept" --header="User-Agent: opendive-installer" -O "$out"
+        [ -n "$tok" ] && set -- "$@" --header="Authorization: Bearer $tok"
+        wget "$@" "$url"
+    else
+        die "neither curl nor wget is installed"
+    fi
+}
+
+# Pure POSIX awk parser for GitHub Releases JSON (no jq/python required).
+parse_release_tag() { # parse_release_tag <json_file> <channel>
+    awk -v ch="$2" '
+    BEGIN { RS = ","; tag = ""; draft = ""; pre = ""; found = 0 }
+    {
+        if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+            if (tag != "" && draft != "true" && (ch == "preview" || pre != "true")) {
+                print tag; found = 1; exit 0
+            }
+            tag = s; draft = ""; pre = ""
+        }
+        if (match($0, /"draft"[[:space:]]*:[[:space:]]*(true|false)/)) {
+            s = substr($0, RSTART, RLENGTH); sub(/^"draft"[[:space:]]*:[[:space:]]*/, "", s); draft = s
+        }
+        if (match($0, /"prerelease"[[:space:]]*:[[:space:]]*(true|false)/)) {
+            s = substr($0, RSTART, RLENGTH); sub(/^"prerelease"[[:space:]]*:[[:space:]]*/, "", s); pre = s
+        }
+    }
+    END { if (!found && tag != "" && draft != "true" && (ch == "preview" || pre != "true")) print tag }' "$1"
+}
+
+resolve_version() {
+    [ -n "$VERSION" ] && { TAG="v${VERSION#v}"; VER="${VERSION#v}"; return 0; }
+    api_json="$WORK/releases.json"
+    [ "$CHANNEL" = "stable" ] && api_url="https://api.github.com/repos/$REPO/releases/latest" \
+        || api_url="https://api.github.com/repos/$REPO/releases?per_page=20"
+    http_get "$api_url" "$api_json" "application/vnd.github+json" \
+        || die "failed to query GitHub releases for $REPO ($CHANNEL channel)"
+    TAG=$(parse_release_tag "$api_json" "$CHANNEL")
+    [ -n "$TAG" ] || die "no published release found on '$CHANNEL' channel for $REPO"
+    VER="${TAG#v}"
+}
+
+lookup_checksum() { awk -v f="$2" '($2 == f || $2 == ("*" f) || $2 == ("./" f)) { print $1; exit }' "$1"; }
+
+verify_sha256() { # verify_sha256 <file> <sums_file> <expected_name>
+    expected=$(lookup_checksum "$2" "$3")
+    [ -n "$expected" ] || die "checksum entry for '$3' not found in SHA256SUMS"
+    actual=$(sha256_file "$1")
+    [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $3 (expected $expected, got $actual)"
+}
+
+check_tar_safety() {
+    tar -tzf "$1" | awk '
+        /^\// { print "unsafe absolute path: " $0 > "/dev/stderr"; exit 1 }
+        /(^|\/)\.\.(\/|$)/ { print "unsafe traversal path: " $0 > "/dev/stderr"; exit 1 }
+    ' || die "archive failed safety check: $1"
+}
+
+installed_version() {
+    if [ -x "$PREFIX/bin/opendive" ]; then "$PREFIX/bin/opendive" version 2>/dev/null | awk '{print $2}' || true
+    elif [ -n "$META_VERSION" ]; then printf '%s\n' "$META_VERSION"
+    fi
+}
+
+restore_rollback_files() {
+    cp "$ROLLBACK_DIR/bin/opendive" "$PREFIX/bin/opendive.tmp.$$"
+    chmod 755 "$PREFIX/bin/opendive.tmp.$$"
+    mv -f "$PREFIX/bin/opendive.tmp.$$" "$PREFIX/bin/opendive"
+    [ -f "$ROLLBACK_DIR/install-manifest.txt" ] && cp "$ROLLBACK_DIR/install-manifest.txt" "$MANIFEST"
+    [ -f "$ROLLBACK_DIR/install-meta.env" ] && cp "$ROLLBACK_DIR/install-meta.env" "$META_FILE"
+    return 0
+}
+
+do_rollback() {
+    [ -f "$ROLLBACK_DIR/bin/opendive" ] || die "no rollback snapshot found in $ROLLBACK_DIR"
+    info "Rolling back OpenDive in $PREFIX"
+    restore_rollback_files
+    info "Rolled back to OpenDive $(installed_version)"
+    exit 0
+}
+
+save_rollback() {
+    [ -x "$PREFIX/bin/opendive" ] || return 0
+    rm -rf "$ROLLBACK_DIR" && mkdir -p "$ROLLBACK_DIR/bin"
+    cp "$PREFIX/bin/opendive" "$ROLLBACK_DIR/bin/opendive" && chmod 755 "$ROLLBACK_DIR/bin/opendive"
+    [ -f "$MANIFEST" ] && cp "$MANIFEST" "$ROLLBACK_DIR/install-manifest.txt"
+    [ -f "$META_FILE" ] && cp "$META_FILE" "$ROLLBACK_DIR/install-meta.env"
+    return 0
+}
+
+self_update_installer() { # self_update_installer <base_url> <sums_file>
+    [ "$REEXEC" -eq 0 ] && [ "${OPENDIVE_INSTALLER_REEXEC:-0}" = "0" ] || return 0
+    remote_sum=$(lookup_checksum "$2" "install.sh" || true)
+    [ -n "$remote_sum" ] || return 0
+    cur_sum="" ; [ -f "$INSTALLED_SELF" ] && cur_sum=$(sha256_file "$INSTALLED_SELF")
+    [ "$cur_sum" != "$remote_sum" ] || return 0
+
+    new_inst="$WORK/install.sh.new"
+    if http_get "$1/install.sh" "$new_inst"; then
+        [ "$(sha256_file "$new_inst")" = "$remote_sum" ] || die "SHA-256 mismatch for remote install.sh"
+        mkdir -p "$MANIFEST_DIR"
+        cp "$new_inst" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
+        mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
+        info "Updated installer script; continuing upgrade..."
+        export OPENDIVE_INSTALLER_REEXEC=1
+        set -- --prefix "$PREFIX" --channel "$CHANNEL" --repo "$REPO" --update --_reexec
+        [ -n "$VERSION" ] && set -- "$@" --version "$VERSION"
+        [ -n "$ARCH_OVERRIDE" ] && set -- "$@" --arch "$ARCH_OVERRIDE"
+        [ "$FORCE" -eq 1 ] && set -- "$@" --force
+        [ "$QUIET" -eq 1 ] && set -- "$@" --quiet
+        [ "$YES" -eq 1 ] && set -- "$@" --yes
+        exec "$INSTALLED_SELF" "$@"
+    fi
+}
+
+install_from_staged() { # install_from_staged <stage_root> <archive_sha>
+    src="$1"; arch_sha="$2"
+    [ -x "$src/bin/opendive" ] || die "archive missing bin/opendive"
+
+    mkdir -p "$PREFIX/bin" "$PREFIX/lib/pkgconfig" "$PREFIX/include" \
+        "$PREFIX/share/doc/opendive" "$MANIFEST_DIR"
+
+    prev_manifest="$WORK/prev-manifest.txt"
+    if [ -f "$MANIFEST" ]; then cp "$MANIFEST" "$prev_manifest"; else : > "$prev_manifest"; fi
+    save_rollback
+
+    tmp_manifest="$MANIFEST.tmp.$$"
+    : > "$tmp_manifest"
+
+    put() {
+        mkdir -p "$(dirname -- "$3")"
+        cp "$src/$2" "$3.tmp.$$" && chmod "$1" "$3.tmp.$$" && mv -f "$3.tmp.$$" "$3"
+        printf '%s\n' "$3" >> "$tmp_manifest"
+    }
+
+    put 755 bin/opendive "$PREFIX/bin/opendive"
+    [ -f "$src/lib/libopendive.a" ] && put 644 lib/libopendive.a "$PREFIX/lib/libopendive.a"
+    [ -f "$src/lib/libdive.a" ] && put 644 lib/libdive.a "$PREFIX/lib/libdive.a"
+    [ -f "$src/include/opendive.h" ] && put 644 include/opendive.h "$PREFIX/include/opendive.h"
+    [ -f "$src/include/dive.h" ] && put 644 include/dive.h "$PREFIX/include/dive.h"
+    if [ -f "$src/lib/pkgconfig/opendive.pc.in" ]; then
+        sed "s|@PREFIX@|$PREFIX|g" "$src/lib/pkgconfig/opendive.pc.in" > "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$"
+        chmod 644 "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$"
+        mv -f "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$" "$PREFIX/lib/pkgconfig/opendive.pc"
+        printf '%s\n' "$PREFIX/lib/pkgconfig/opendive.pc" >> "$tmp_manifest"
+    fi
+
+    if [ -d "$src/share" ]; then
+        (cd "$src" && find share -type f | LC_ALL=C sort) | while IFS= read -r f; do
+            case "$f" in *.sh) put 755 "$f" "$PREFIX/$f" ;; *) put 644 "$f" "$PREFIX/$f" ;; esac
+        done
+    fi
+
+    [ -f "$src/uninstall.sh" ] && put 755 uninstall.sh "$MANIFEST_DIR/uninstall.sh"
+
+    if [ -f "$src/install.sh" ]; then
+        put 755 install.sh "$INSTALLED_SELF"
+    elif [ -f "$0" ] && [ "$(cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")" != "$INSTALLED_SELF" ]; then
+        cp "$0" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
+        mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
+        printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
+    elif [ -f "$INSTALLED_SELF" ]; then
+        printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
+    fi
+
+    printf '#!/bin/sh\nset -eu\nexec "%s" --prefix "%s" --update "$@"\n' "$INSTALLED_SELF" "$PREFIX" \
+        > "$PREFIX/bin/opendive-update.tmp.$$"
+    chmod 755 "$PREFIX/bin/opendive-update.tmp.$$" && mv -f "$PREFIX/bin/opendive-update.tmp.$$" "$PREFIX/bin/opendive-update"
+    printf '%s\n' "$PREFIX/bin/opendive-update" >> "$tmp_manifest"
+
+    if [ "$OS" = "macos" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -d com.apple.quarantine "$PREFIX/bin/opendive" 2>/dev/null || true
+    fi
+
+    # Post-install smoke test; automatically roll back on upgrade if the new binary fails.
+    got_ver=$("$PREFIX/bin/opendive" version 2>/dev/null | awk '{print $2}' || true)
+    if [ -z "$got_ver" ]; then
+        missing_libs=""
+        if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
+            missing_libs=$(ldd "$PREFIX/bin/opendive" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+        fi
+        if [ -n "$missing_libs" ] && [ -f "$src/BUILDINFO" ]; then
+            got_ver=$(sed -n 's/^version=//p' "$src/BUILDINFO" | head -n 1)
+        else
+            rm -f "$tmp_manifest"
+            warn "installed binary failed smoke test ('opendive version')"
+            if [ -f "$ROLLBACK_DIR/bin/opendive" ]; then
+                warn "restoring previous OpenDive binary..."
+                restore_rollback_files 2>/dev/null || true
+            fi
+            exit 1
+        fi
+    fi
+
+    # Remove stale files from the previous manifest that are no longer part of this release.
+    while IFS= read -r old_f; do
+        case "$old_f" in /*) ;; *) continue ;; esac
+        if ! grep -qxF "$old_f" "$tmp_manifest" && [ "$old_f" != "$MANIFEST" ] && [ "$old_f" != "$META_FILE" ]; then
+            rm -f -- "$old_f"
+        fi
+    done < "$prev_manifest"
+
+    inst_sha="" ; [ -f "$INSTALLED_SELF" ] && inst_sha=$(sha256_file "$INSTALLED_SELF")
+    printf 'VERSION=%s\nCHANNEL=%s\nREPO=%s\nTARGET=%s\nPREFIX=%s\nARCHIVE_SHA256=%s\nINSTALLER_SHA256=%s\nINSTALLED_AT=%s\n' \
+        "$got_ver" "$CHANNEL" "$REPO" "$TARGET" "$PREFIX" "$arch_sha" "$inst_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        > "$META_FILE.tmp.$$"
+    chmod 644 "$META_FILE.tmp.$$" && mv -f "$META_FILE.tmp.$$" "$META_FILE"
+    printf '%s\n%s\n' "$META_FILE" "$MANIFEST" >> "$tmp_manifest"
+    mv -f "$tmp_manifest" "$MANIFEST" && chmod 644 "$MANIFEST"
+
+    info "Installed OpenDive $got_ver ($TARGET) into $PREFIX"
+    post_install_notes
+}
+
+post_install_notes() {
+    if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
+        missing=$(ldd "$PREFIX/bin/opendive" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+        if [ -n "$missing" ]; then
+            warn "Missing shared libraries: $missing"
+            log "  Ubuntu/Debian: sudo apt-get install libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
+        fi
+    fi
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *)
+            log ""
+            log "Add $PREFIX/bin to your PATH:"
+            if [ "$OS" = "macos" ]; then log "  echo 'export PATH=\"$PREFIX/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+            else log "  export PATH=\"$PREFIX/bin:\$PATH\""
+            fi ;;
+    esac
+    log ""
+    if [ "$OS" = "macos" ]; then
+        log "Next: opendive permissions    (grant Accessibility & Screen Recording)"
+        log "      opendive doctor         (verify display, capture and accessibility)"
+        log "      opendive-update         (self-update on the $CHANNEL channel)"
+        [ "$MODE" = "update" ] && log "      (if macOS TCC prompts after an update, re-toggle Accessibility/Screen Recording)"
+    else
+        log "Next: opendive doctor"
+        log "      opendive-update         (self-update on the $CHANNEL channel)"
+    fi
+    log "Uninstall: $MANIFEST_DIR/uninstall.sh"
+}
+
+# ---- Main ----
+load_meta
+[ "$MODE" = "rollback" ] && do_rollback
+
+detect_target
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT INT TERM HUP
+
+# Support running directly from an extracted release archive directory (./install.sh).
+if [ "$MODE" = "install" ] && [ -z "$FROM_ARCHIVE" ] && [ -z "$VERSION" ] && [ -f "$0" ]; then
+    self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    if [ -x "$self_dir/bin/opendive" ] && [ "$self_dir" != "$MANIFEST_DIR" ]; then
+        install_from_staged "$self_dir" "local-dir"
+        exit 0
+    fi
+fi
+
+if [ -n "$FROM_ARCHIVE" ]; then
+    [ -f "$FROM_ARCHIVE" ] || die "archive not found: $FROM_ARCHIVE"
+    archive_name=$(basename -- "$FROM_ARCHIVE")
+    archive_sha=$(sha256_file "$FROM_ARCHIVE")
+    if [ -n "$LOCAL_SUMS" ]; then
+        [ -f "$LOCAL_SUMS" ] || die "checksum file not found: $LOCAL_SUMS"
+        verify_sha256 "$FROM_ARCHIVE" "$LOCAL_SUMS" "$archive_name"
+        info "Verified SHA-256 ($archive_name)"
+    fi
+    check_tar_safety "$FROM_ARCHIVE"
+    mkdir -p "$WORK/extract"
+    tar -xzf "$FROM_ARCHIVE" -C "$WORK/extract"
+    stage_dir=$(find "$WORK/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$stage_dir" ] || die "unexpected archive layout (no top-level directory)"
+    install_from_staged "$stage_dir" "$archive_sha"
+    exit 0
+fi
+
+resolve_version
+cur_ver=$(installed_version)
+
+if [ "$MODE" = "check" ]; then
+    if [ -z "$cur_ver" ]; then log "Not installed. Latest on '$CHANNEL' channel: $VER ($TAG)"; exit 10
+    elif [ "$cur_ver" = "$VER" ]; then log "Up to date: OpenDive $cur_ver ($CHANNEL channel)"; exit 0
+    else log "Update available: $cur_ver -> $VER ($CHANNEL channel)"; exit 10
+    fi
+fi
+
+if [ "$MODE" = "update" ] && [ "$FORCE" -eq 0 ] && [ "$cur_ver" = "$VER" ]; then
+    info "Already up to date: OpenDive $cur_ver ($CHANNEL channel)"
+    exit 0
+fi
+
+BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+ARCHIVE_NAME="opendive-$VER-$TARGET.tar.gz"
+SUMS_FILE="$WORK/SHA256SUMS"
+ARCHIVE_FILE="$WORK/$ARCHIVE_NAME"
+
+info "Fetching OpenDive $VER ($TARGET, $CHANNEL channel) from $REPO"
+http_get "$BASE_URL/SHA256SUMS" "$SUMS_FILE" \
+    || die "failed to download SHA256SUMS for $TAG (is release $TAG published?)"
+
+[ "$MODE" = "update" ] && self_update_installer "$BASE_URL" "$SUMS_FILE"
+
+http_get "$BASE_URL/$ARCHIVE_NAME" "$ARCHIVE_FILE" \
+    || die "failed to download $ARCHIVE_NAME from $TAG"
+verify_sha256 "$ARCHIVE_FILE" "$SUMS_FILE" "$ARCHIVE_NAME"
+info "Verified SHA-256 ($ARCHIVE_NAME)"
+
+check_tar_safety "$ARCHIVE_FILE"
+mkdir -p "$WORK/extract"
+tar -xzf "$ARCHIVE_FILE" -C "$WORK/extract"
+stage_dir="$WORK/extract/opendive-$VER-$TARGET"
+[ -d "$stage_dir" ] || stage_dir=$(find "$WORK/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+[ -d "$stage_dir" ] || die "unexpected archive layout"
+
+install_from_staged "$stage_dir" "$(sha256_file "$ARCHIVE_FILE")"

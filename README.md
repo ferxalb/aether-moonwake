@@ -4,15 +4,38 @@ OpenDive is a headless-first desktop automation engine written in Zig. It keeps 
 
 You can use it from the **CLI**, from any **MCP** client, or embed it through a **C ABI**. Local work needs no model and no API key. A model is contacted only for tasks that cannot be resolved locally, and only when you configure a key.
 
-> **Research Preview (0.4.0).** Validated on Linux x86_64 under X11 and XWayland. macOS support is experimental. Native Wayland without XWayland is not supported for control. This release is not production-ready. See [Limitations](#limitations).
+> **Preview (`0.0.1.rc-01`).** Prebuilt binaries are published via GitHub Releases for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, X11/XWayland). Native Wayland without XWayland is not supported for control. This release candidate is not production-ready. See [Limitations](#limitations).
+
+## Quick install (macOS & Linux, self-updating)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ferxalb/opendive/main/install.sh | sh
+```
+
+The POSIX `sh` installer detects your OS/architecture (preferring native `arm64` on Apple Silicon even under Rosetta 2), verifies the archive SHA-256 against `SHA256SUMS`, installs atomically into `~/.local` with rollback protection, and installs `opendive-update`:
+
+```sh
+opendive-update                         # self-update on the preview channel
+opendive-update --channel stable        # switch to stable releases when 0.0.1 ships
+opendive-update --check                 # exit 0 if current, 10 if update available
+~/.local/share/opendive/install.sh --rollback
+~/.local/share/opendive/uninstall.sh
+```
+
+On macOS, grant Accessibility and Screen Recording permissions first:
+
+```sh
+opendive permissions
+opendive doctor
+```
 
 ## Quickstart (Linux, about 2 minutes, no API key)
 
 ```sh
-# 1. Download opendive-0.4.0-linux-x86_64.tar.gz and SHA256SUMS from the release page, then:
+# 1. Or install manually from the release archive:
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf opendive-0.4.0-linux-x86_64.tar.gz
-./opendive-0.4.0-linux-x86_64/install.sh            # installs into ~/.local; prints missing packages, if any
+tar -xzf opendive-0.0.1.rc-01-linux-x86_64.tar.gz
+./opendive-0.0.1.rc-01-linux-x86_64/install.sh            # installs into ~/.local; prints missing packages, if any
 export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Run the self-contained demo on a private virtual display (your own desktop is not touched)
@@ -151,13 +174,14 @@ The core engine alone (`libdive.a`, [`dive.h`](libdive/include/dive.h)) is sans-
            +--> libdive core (sans-I/O, caller-owned memory, 0 steady-state heap allocations)
                 engine (policy, verification, cancellation generations, virtual cursor)
                 desk (map + 32-band spatial index), resolver, procedures, agent loop
-           +--> platform layer: Linux X11/XTest/XDamage/XComposite/AT-SPI 2/zlib | macOS CG/AX/ImageIO
+           +--> platform layer: Linux X11/XTest/XDamage/XComposite/AT-SPI 2/zlib | macOS CG window list/CG events/AX/ImageIO| macOS CG/AX/ImageIO
 ```
 
 - **Independent logical cursor and background-first execution.** The core keeps its own logical agent cursor (coordinates, trajectory, target identity, cancellation generation), separate from any on-screen overlay (`OPENDIVE_CURSOR_OVERLAY=1`). Background semantic actions (`DIVE_ACT_AX_PRESS`, `DIVE_ACT_SET_VALUE`) and window-targeted operations (`DIVE_ACT_BG_*`) are preferred. Foreground input requires `DIVE_EV_FOREGROUND_AUTH` or confirmation and is never escalated silently.
 - **Conflict-aware human control.** Conflicting human input on the target window, uncertain attribution, emergency cancellation, or any human input during shared foreground control bumps the generation (`DIVE_GEN_TAKEOVER` / `DIVE_GEN_CONFLICT`).
 - **Event-driven observation and honest verification.** On Linux, a monitor thread subscribes to XDamage, SubstructureNotify and PropertyChange events, tracking X11 window IDs, stacking, geometry and damage. The AX worker keeps AT-SPI 2 event subscriptions across up to 8 tracked windows, including modal dialogs. Verification settles as soon as fresh independent evidence arrives, with bounded fallback deadlines.
 - **Linux display backends.** `opendive capabilities` (MCP `opendive_capabilities`, C `odr_capabilities_json`) distinguishes `x11`, `xwayland`, `wayland` and `headless`, and reports XDamage, XComposite, XTest, AT-SPI 2, XDG portals and PipeWire. Control is implemented for X11 and XWayland only.
+- **macOS adapter.** A monitor thread lists on-screen application windows from the window server (ids, owners, geometry and stacking need no permission; titles need Screen Recording). It polls with backoff, 250 ms after a change and up to 2 s while the desktop is stable, and lists at once on a map query or an action. Between listings it sleeps on a condition variable. The AX worker snapshots up to 8 windows of the target application (sheets and dialogs included) with one batched attribute read per element, and binds each window to its CGWindowID, so the map, the engine and the monitor share window identity. Keyboard focus comes from accessibility (the system-wide focused application), never from z-order or from the snapshot target. Background keys and text are posted to the owning process only when the target is that process's front window. Background pointer input is refused, and labelled controls use `AXPress` and `AXValue` instead. The takeover tap attributes pointer input to the window under the pointer. Keyboard input stays unattributed, and the engine treats it conservatively.
 - **Perception.** Region capture, XComposite window capture with root-clip fallback, and zlib-compressed PNG encoding, all into caller-owned scratch buffers.
 - **Deterministic core.** A single writer feeds events and monotonic time into caller-owned memory. The core returns commands and deadlines, and all platform calls and transport live in the runtime.
 - **Desktop map.** One caller-sized block (`dive_desk_*`, additive to ABI 1) holds the map. Refs are bound to the snapshot that issued them. Resolution deduplicates Chromium parent and child wrapper labels, and refuses elements whose pixels contradict their accessibility data.
@@ -170,16 +194,16 @@ On Linux, GTK 4 reports window-relative positions, which the runtime converts us
 - **Nothing leaves the machine** unless an API key is configured and a model-assisted task cannot be resolved locally. In that case, the task text, a compact desktop map and **unredacted screenshots** of the main display are sent to the model provider.
 - **MCP clients** receive tool results, including screenshots and the desktop map. Your client may forward them to its own provider.
 - **Nothing is persisted by default.** Procedures are saved only to a path you choose. No logs or telemetry are written.
-- **Permissions.** On Linux, access follows your X11 display and D-Bus session, and there are no prompts. On macOS, Accessibility and Screen Recording permissions are required.
+- **Permissions.** On Linux, access follows your X11 display and D-Bus session, and there are no prompts. On macOS, the window list (application names, window geometry and stacking) is read without a prompt. Element snapshots, actions and the takeover tap need Accessibility, and screenshots and window titles need Screen Recording.
 - **Safety.** Consequential actions (send, delete, purchase, credentials, system settings) require confirmation. Use `--confirm deny` when no person is present. `open <app>` launches only allowlisted applications.
 
 Full details are in [PRIVACY.md](PRIVACY.md). To report vulnerabilities, see [SECURITY.md](SECURITY.md).
 
 ## Benchmarks
 
-All numbers are *measured* on the 0.4.0 release candidate in a Linux x86_64 container: Zig 0.17.1, ReleaseSafe build (microbenchmarks ReleaseFast), Xvfb at 1280x720, Openbox, AT-SPI 2, GTK3. Each comparison uses the frozen baseline commit `4a00bc5`, built the same way in the same container. No model or network was involved, so model-side savings are not measured. These numbers describe this environment only. They are not general performance claims.
+All numbers are *measured* on the Linux x86_64 release build in a Linux x86_64 container: Zig 0.17.1, ReleaseSafe build (microbenchmarks ReleaseFast), Xvfb at 1280x720, Openbox, AT-SPI 2, GTK3. Each comparison uses the frozen baseline commit `4a00bc5`, built the same way in the same container. No model or network was involved, so model-side savings are not measured. These numbers describe this environment only. They are not general performance claims.
 
-| Workload (24 trials; ground truth from the application's own state file) | Baseline `4a00bc5` | 0.4.0 |
+| Workload (24 trials; ground truth from the application's own state file) | Baseline `4a00bc5` | Current (`0.0.1.rc-01`) |
 | --- | --- | --- |
 | Unique control: success, latency p50 / p95 / max | 24/24, 191 / 201 / 207 ms | `desk`: 24/24, 118 / 132 / 147 ms |
 | Repeated control by row name: success, wrong target | 3/24 (coincidental), 0 | `desk`: 24/24, 0 |
@@ -193,7 +217,7 @@ All numbers are *measured* on the 0.4.0 release candidate in a Linux x86_64 cont
 | Binary size, ReleaseSafe unstripped / release archive binary (stripped) | 10,349,376 B / n/a | 10,557,952 B / 1,725,896 B |
 | Desk map memory (4096 elements, 0 heap allocations) | 2,209,656 B | 2,255,512 B |
 
-Core microbenchmarks on 601 elements (5000 runs, ReleaseFast), p50 / p99, 0.4.0 compared with the baseline:
+Core microbenchmarks on 601 elements (5000 runs, ReleaseFast), p50 / p99, compared with the baseline:
 
 - unchanged snapshot: 34 / 67 µs (baseline 29 / 47 µs)
 - four damage rectangles: 4.7 / 9.4 µs (baseline 4.7 / 9.2 µs)
@@ -223,7 +247,7 @@ The release candidate passed the full Linux suite (`sh libdive/scripts/validate_
 - **Verification is evidence-based, not semantic.** `Done.` means an independent pixel or accessibility change was observed after the action. It does not prove that the change was the one you intended.
 - **Model escalation** uses the OpenAI Responses API only. Screenshots are not redacted. Voice input is macOS-only.
 - **The binary archive** is built for x86_64 with glibc 2.36 or newer. Other architectures must build from source.
-- **macOS** builds from the same sources but was not validated for this release. Expect rough edges.
+- **macOS** builds from the same sources but was not validated for this release. Expect rough edges. Background input covers keys and text only (no background clicks or scrolling), and whether an inactive application accepts them varies, so such steps may end as `Unverified`. Window changes are noticed by polling (up to 2 s late while the desktop is stable). Without Screen Recording, windows have no titles, so `target <text>` matches application names only.
 
 ## Contributing and license
 

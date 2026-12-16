@@ -22,6 +22,9 @@ $(dirname -- "$f")"
     fi
 done < "$MANIFEST"
 
+# Remove rollback snapshot created by install.sh upgrades, if any.
+rm -rf -- "$HERE/.rollback"
+
 # Remove now-empty directories below the prefix, deepest first (rmdir refuses non-empty ones).
 printf '%s\n' "$dirs" | awk 'NF' | sort -u -r | while IFS= read -r d; do
     while [ -n "$d" ] && [ "$d" != / ] && [ "$d" != "$PREFIX" ] && rmdir -- "$d" 2>/dev/null; do d=$(dirname -- "$d"); done

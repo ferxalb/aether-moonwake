@@ -10,17 +10,28 @@ const OdlRect = types.OdlRect;
 const OdlWinInfo = types.OdlWinInfo;
 
 /// Window monitor over the window-server list (no permission needed; titles need Screen Recording). macOS has no
-/// public window lifecycle event stream without an accessibility observer per application, so this polls at most
-/// every `min_interval_ms`, and wakes the decision thread only when the list's signature changes (identity,
-/// owner, whole-point geometry, order or title). No damage rectangles: pixel change detection stays in capture.
+/// public window lifecycle event stream without an accessibility observer per application, so this polls, and
+/// wakes the decision thread only when the list's signature changes (identity, owner, whole-point geometry, order
+/// or title). No damage rectangles: pixel change detection stays in capture.
+///
+/// Polling backs off while the desktop is stable (`min_interval_ms` doubling up to `max_interval_ms`) and is
+/// reset by any change or by `kick` (a map query or a dispatched action), which also lists immediately. Between
+/// listings the thread sleeps on a condition variable, with no periodic wake-ups.
 ///
 /// Focus is not taken from the window list: z-order cannot tell which application owns the keyboard (an active
 /// application may have no windows), and a wrong guess could authorize input into the wrong application. Focus
 /// comes from accessibility instead (`ownsFocus` is false; `listWindows` reports no active window).
 pub const Monitor = struct {
     pub const min_interval_ms: u32 = 250;
+    pub const max_interval_ms: u32 = 2000;
     on: bool = false,
-    woken: std.atomic.Value(bool) = .init(false),
+    mu: sync.Mutex = .{},
+    cv: sync.Cond = .{},
+    /// guarded by `mu`
+    woken: bool = false,
+    kicked: bool = false,
+    /// monitor thread only
+    interval_ms: u32 = min_interval_ms,
     list: mac_win.List = .{},
     sig: u64 = 0,
     listed_ns: u64 = 0,
@@ -34,8 +45,19 @@ pub const Monitor = struct {
     pub fn ownsFocus(_: *const Monitor) bool {
         return false;
     }
+    /// Ends a pending poll (shutdown). Thread-safe.
     pub fn wake(m: *Monitor) void {
-        m.woken.store(true, .release);
+        m.mu.lock();
+        m.woken = true;
+        m.cv.signal();
+        m.mu.unlock();
+    }
+    /// Lists now and polls at the fastest interval again (someone is about to use the map). Thread-safe, O(1).
+    pub fn kick(m: *Monitor) void {
+        m.mu.lock();
+        m.kicked = true;
+        m.cv.signal();
+        m.mu.unlock();
     }
     pub fn close(m: *Monitor) void {
         m.on = false;
@@ -49,17 +71,22 @@ pub const Monitor = struct {
         return s != m.sig;
     }
 
-    /// Sleeps until the next listing is due (in 10 ms slices, so `wake` ends it promptly), then lists windows.
+    /// Sleeps until the next listing is due, a kick or a wake, then lists windows. `timeout_ms` is a lower bound
+    /// on the interval (the runtime's event-wait budget on other platforms).
     pub fn poll(m: *Monitor, timeout_ms: i32, _: []OdlRect) struct { n_rects: usize, win_changed: bool } {
-        const interval: u64 = @as(u64, @max(min_interval_ms, @as(u32, @intCast(@max(timeout_ms, 0))))) * std.time.ns_per_ms;
-        const due = m.listed_ns + interval;
-        while (!m.woken.load(.acquire)) {
-            const now = sync.now();
-            if (now >= due) break;
-            sync.sleepNs(@min(due - now, 10 * std.time.ns_per_ms));
-        }
-        if (m.woken.swap(false, .acq_rel)) return .{ .n_rects = 0, .win_changed = false };
-        return .{ .n_rects = 0, .win_changed = m.refresh() };
+        const floor: u32 = @intCast(std.math.clamp(timeout_ms, 0, @as(i32, min_interval_ms)));
+        const due = m.listed_ns + @as(u64, @max(m.interval_ms, floor)) * std.time.ns_per_ms;
+        m.mu.lock();
+        while (!m.woken and !m.kicked and sync.now() < due) m.cv.waitUntil(&m.mu, due);
+        const woken = m.woken;
+        const kicked = m.kicked;
+        m.woken = false;
+        m.kicked = false;
+        m.mu.unlock();
+        if (woken) return .{ .n_rects = 0, .win_changed = false };
+        const changed = m.refresh();
+        m.interval_ms = nextInterval(m.interval_ms, changed, kicked);
+        return .{ .n_rects = 0, .win_changed = changed };
     }
 
     /// Application windows, bottom to top. Reuses the list from a poll in the last 50 ms.
@@ -71,6 +98,25 @@ pub const Monitor = struct {
         return n;
     }
 };
+
+/// Polling backoff: back to the fastest interval on a change or a kick, else double up to the maximum.
+pub fn nextInterval(cur_ms: u32, changed: bool, kicked: bool) u32 {
+    if (changed or kicked) return Monitor.min_interval_ms;
+    return @min(Monitor.max_interval_ms, @max(Monitor.min_interval_ms, cur_ms *| 2));
+}
+
+test "monitor polling backs off while stable and resets on change or demand" {
+    var ms: u32 = Monitor.min_interval_ms;
+    var seen: [6]u32 = undefined;
+    for (&seen) |*s| {
+        ms = nextInterval(ms, false, false);
+        s.* = ms;
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 500, 1000, 2000, 2000, 2000, 2000 }, &seen);
+    try std.testing.expectEqual(Monitor.min_interval_ms, nextInterval(2000, true, false));
+    try std.testing.expectEqual(Monitor.min_interval_ms, nextInterval(2000, false, true));
+    try std.testing.expectEqual(Monitor.max_interval_ms, nextInterval(std.math.maxInt(u32), false, false));
+}
 
 /// Converts window-server windows (points, front to back) to the runtime's window records, which are bottom to
 /// top like X11 stacking lists (`z` 1 is the bottom). With more windows than `out` holds, the frontmost are kept.

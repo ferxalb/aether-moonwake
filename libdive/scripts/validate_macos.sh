@@ -36,4 +36,37 @@ else
     echo "skipping check_symbols.sh (llvm-nm not on PATH)"
 fi
 
+echo "--- 8. Live desktop map from the window server (no permission needed) ---"
+BIN=./zig-out/bin/opendive
+# A private service socket: never talk to an already running service built from other sources.
+SVC_DIR=$(mktemp -d)
+export TMPDIR="$SVC_DIR"
+trap 'pkill -f "^$BIN serve\$" 2>/dev/null || true; rm -rf "$SVC_DIR"' EXIT
+caps=$("$BIN" capabilities)
+case "$caps" in
+    *'"window_list":true'*) ;;
+    *) echo "FAIL: window server list unavailable"; exit 1 ;;
+esac
+wins=$(printf '%s\n' "$caps" | sed -n 's/.*"windows":\([0-9]*\).*/\1/p')
+mapw=$("$BIN" observe | sed -n '1s/.* windows \([0-9]*\).*/\1/p')
+echo "application windows: window server $wins, desktop map $mapw"
+if [ "${wins:-0}" -gt 0 ] && [ "${mapw:-0}" -eq 0 ]; then
+    echo "FAIL: windows are on screen but the desktop map is empty"
+    exit 1
+fi
+case "$caps" in
+    *'"accessibility":true'*)
+        elems=$("$BIN" desk windows | sed -n 's/.* elements=\([0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
+        echo "accessibility elements in the map: $elems"
+        if [ "$elems" -eq 0 ]; then
+            echo "FAIL: accessibility is granted but no elements reached the map"
+            exit 1
+        fi
+        ;;
+    *) echo "accessibility not granted: element snapshot not exercised" ;;
+esac
+
+echo "--- 9. MCP over stdio ---"
+OPENDIVE="$BIN" sh ../examples/mcp/smoke.sh | grep -c '"result"' | sed 's/^/MCP results: /'
+
 echo "MACOS_VALIDATION: COMPLETE"

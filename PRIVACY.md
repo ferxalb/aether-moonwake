@@ -1,6 +1,6 @@
 # Privacy and permissions
 
-OpenDive observes and controls your desktop. This page explains what it can access, what stays on your machine and what can leave it. The descriptions apply to version 0.4.0 and are based on the source code in this repository.
+OpenDive observes and controls your desktop. This page explains what it can access, what stays on your machine and what can leave it. The descriptions apply to version 0.0.1.rc-01 and are based on the source code in this repository.
 
 ## Summary
 
@@ -18,13 +18,14 @@ Without an API key (`OPENAI_API_KEY`, or the Keychain on macOS), OpenDive never 
 
 - **Screen pixels.** Linux uses X11 (XComposite window capture, root-window region capture) and XDamage change notifications. macOS uses CoreGraphics. Frames are kept in memory only and reused in fixed buffers.
 - **Accessibility tree.** Linux uses AT-SPI 2 and macOS uses the Accessibility API. OpenDive reads window titles, application names, element roles, labels, values, states and geometry for up to 8 tracked windows. It does not read values of secure (password) fields: the map shows them as `secure` with no value.
+- **Window list (macOS).** The window server's list of on-screen windows: application name, process id, window geometry and stacking, and the window title only when Screen Recording is granted. macOS shows no prompt for this list. It is kept in memory only.
 - **Input.** Linux uses XTest for foreground input, X events sent to a specific window for background input, and AT-SPI actions. macOS uses CoreGraphics events. Synthetic input is tagged so the engine can tell it apart from human input.
 - **Applications.** The `open <app>` command launches only applications from a fixed allowlist, for example galculator, mousepad, gedit, firefox and google-chrome. Arbitrary commands are refused.
 
 ## Permissions
 
 - **Linux:** No permission prompt is shown. Access follows your session. Any process that can open your X11 display can capture and control it, and any process on your D-Bus session bus can read the accessibility tree. `opendive permissions` and `opendive doctor` report whether the X11 display and the AT-SPI 2 bus are reachable. Native Wayland sessions without XWayland do not allow global capture or input this way. OpenDive reports their portal and PipeWire status but cannot control them. See the README's [Limitations](README.md#limitations).
-- **macOS (experimental):** Accessibility and Screen Recording permissions are required. `opendive permissions` triggers the system prompts.
+- **macOS (experimental):** Accessibility is required for element snapshots, actions, synthetic input and the takeover tap, and Screen Recording for screenshots and window titles. `opendive permissions` triggers the system prompts. The window list is available without either permission, so `observe` shows windows even before they are granted.
 
 ## What is stored
 

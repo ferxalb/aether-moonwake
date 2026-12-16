@@ -1,16 +1,17 @@
-# Release build for Linux x86_64. Runs on a version tag (vMAJOR.MINOR.PATCH) or manually with an explicit version.
-# The tag must equal the version compiled into the runtime. The job validates the release candidate with the full
-# Linux suite, builds the archive reproducibly (twice, compared), tests installation from the archive in a clean
-# container, and attaches the artifacts to a DRAFT GitHub release. A maintainer reviews and publishes it.
+# Release build for macOS (arm64, x86_64) and Linux (x86_64).
+# Triggers on version tags (v0.0.1.rc-01, v0.0.1, ...) or manual workflow_dispatch.
+# The tag version (without leading 'v') must match `pub const version` in libdive/runtime/runtime.zig.
+# Prerelease tags (containing rc/alpha/beta/-) publish as GitHub Pre-releases so `install.sh` can fetch them immediately.
+# Stable tags (vMAJOR.MINOR.PATCH) create a Draft release for maintainer review.
 name: release
 
 on:
   push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build (e.g. 0.4.0); must match libdive/runtime/runtime.zig"
+        description: "Version to build (e.g. 0.0.1.rc-01); must match libdive/runtime/runtime.zig"
         required: true
 
 permissions:
@@ -18,9 +19,87 @@ permissions:
 
 env:
   ZIG_VERSION: "0.17.1"
-  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  ZIG_SHA256_LINUX_X86_64: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  ZIG_SHA256_MACOS_ARM64: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
 
 jobs:
+  macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
+          v="${v#v}"
+          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
+          if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Native macOS validation suite
+        working-directory: libdive
+        run: sh scripts/validate_macos.sh
+
+      - name: Build macOS arm64 release archive
+        run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist arm64
+
+      - name: Clean-prefix install, rollback and uninstall test
+        run: sh packaging/macos/clean_install_test.sh "dist/opendive-${{ steps.version.outputs.version }}-macos-arm64.tar.gz" dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendive-${{ steps.version.outputs.version }}-macos-arm64
+          path: |
+            dist/opendive-*.tar.gz
+            dist/DEPENDENCIES-macos-arm64.txt
+          if-no-files-found: error
+
+  macos-x86_64:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
+          v="${v#v}"
+          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
+          if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Build macOS x86_64 release archive (universal macOS SDK)
+        run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendive-${{ steps.version.outputs.version }}-macos-x86_64
+          path: |
+            dist/opendive-*.tar.gz
+            dist/DEPENDENCIES-macos-x86_64.txt
+          if-no-files-found: error
+
   linux-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -33,6 +112,7 @@ jobs:
         id: version
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
+          v="${v#v}"
           code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
           if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -40,7 +120,7 @@ jobs:
       - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
         run: |
           curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
-          echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
+          echo "${ZIG_SHA256_LINUX_X86_64}  zig.tar.xz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
@@ -55,8 +135,10 @@ jobs:
         working-directory: libdive
         run: sh scripts/validate_linux.sh
 
-      - name: Build release archive
-        run: sh packaging/linux/dist.sh "${{ steps.version.outputs.version }}" dist
+      - name: Build Linux x86_64 release archive
+        run: |
+          sh packaging/linux/dist.sh "${{ steps.version.outputs.version }}" dist
+          mv dist/DEPENDENCIES.txt dist/DEPENDENCIES-linux-x86_64.txt
 
       - name: Check reproducibility (two independent builds)
         run: sh packaging/linux/check_repro.sh
@@ -69,11 +151,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: opendive-${{ steps.version.outputs.version }}-linux-x86_64
-          path: dist/
+          path: |
+            dist/opendive-*.tar.gz
+            dist/DEPENDENCIES-linux-x86_64.txt
           if-no-files-found: error
 
-  draft-release:
-    needs: linux-x86_64
+  publish-release:
+    needs: [macos-arm64, macos-x86_64, linux-x86_64]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
@@ -84,11 +168,29 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Create draft release (a maintainer publishes it)
+
+      - name: Assemble unified SHA256SUMS and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" --draft --prerelease --verify-tag \
-            --title "OpenDive $v (Research Preview)" --notes-file "docs/releases/v$v.md" \
-            dist/*.tar.gz dist/SHA256SUMS dist/DEPENDENCIES.txt
+          install -m 755 install.sh dist/install.sh
+          (cd dist && sha256sum opendive-*.tar.gz install.sh DEPENDENCIES-*.txt > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+          is_pre=0
+          case "$v" in *rc*|*alpha*|*beta*|*-*) is_pre=1 ;; esac
+
+          set -- "$GITHUB_REF_NAME" --verify-tag
+          if [ "$is_pre" -eq 1 ]; then
+            set -- "$@" --prerelease --title "OpenDive $v (Preview)"
+          else
+            set -- "$@" --draft --title "OpenDive $v"
+          fi
+          if [ -f "docs/releases/v$v.md" ]; then
+            set -- "$@" --notes-file "docs/releases/v$v.md"
+          else
+            set -- "$@" --generate-notes
+          fi
+
+          gh release create "$@" dist/opendive-*.tar.gz dist/install.sh dist/SHA256SUMS dist/DEPENDENCIES-*.txt

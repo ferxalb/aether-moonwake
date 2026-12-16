@@ -4,14 +4,34 @@ All notable changes to OpenDive are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
-## [0.4.0] — 2026-12-15 — first public Research Preview
+### Added
 
-This is the first published release. Version 0.4.0 continues the version string the runtime has reported since the first commit. No earlier versions were released.
+- macOS window monitor over the window-server list. `observe`, `desk windows` and MCP `opendive_desk` show on-screen application windows, owners, geometry and stacking without any permission. Polling backs off from 250 ms to 2 s while the desktop is stable and lists at once on a map query or an action.
+- macOS accessibility snapshots cover up to 8 windows of the target application, including sheets and dialogs, with one batched attribute read per element. `target <text>` and `--target-title` now select the application whose window title or application name contains the text.
+- macOS element roles and states match Linux: list items, cells, tree items, sliders, spin buttons, menus, toolbars, images and dialogs, plus the showing, checked, selected, expanded, editable, has-action and modal states that the resolver uses to choose actions.
+- macOS background keys and text, posted to the owning process (`CGEventPostToPid`) only when the target is that process's front window.
+- macOS takeover tap attributes pointer input to the window under the pointer, so human activity in other windows no longer interrupts a background task.
+- `opendive capabilities` on macOS reports the window list, the number of application windows, window title availability and background input support. `opendive bench` reports the window-list cost.
+- `scripts/validate_macos.sh` checks the live desktop map and MCP against a private service socket.
+
+### Fixed
+
+- macOS accessibility windows had hash-derived ids that matched no other window source. They are now CGWindowIDs when the frame matches a window-server window.
+- macOS reported the snapshot target as the focused window, so a background target could appear focused. Focus now comes from the system-wide focused application.
+- macOS checkbox and radio button state was never read (their values are numbers, not strings).
+
+### Changed
+
+- The macOS platform adapter is split into modules of at most 450 lines each (`runtime/mac_*.zig`). `runtime/mac.zig` keeps the same interface.
+
+## [0.0.1.rc-01] — 2026-12-15 — first public Preview Release Candidate
+
+First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm64`, `x86_64`) and Linux (`x86_64`) archives via GitHub Releases, plus a self-updating POSIX `sh` installer (`install.sh` and `opendive-update`) with SHA-256 verification and automatic rollback.
 
 ### Platform status
 
-- **Linux x86_64 on X11 or XWayland:** validated (see the README's *Validation* section). Binary archive provided.
-- **macOS:** experimental. Build from source only. It was not validated for this release.
+- **macOS (`arm64`, `x86_64`):** preview binaries built on GitHub Actions with Zig 0.17.1 and ad-hoc signed.
+- **Linux (`x86_64`, X11 or XWayland):** validated (see the README's *Validation* section). Binary archive provided.
 - **Native Wayland without XWayland:** capability detection only. Capture and input are not supported.
 
 ### Included
@@ -41,8 +61,9 @@ This is the first published release. Version 0.4.0 continues the version string 
 
 ### Added during release preparation
 
-- Reproducible release archive (`packaging/linux/dist.sh`, `check_repro.sh`), with an installer and an uninstaller that tracks every installed file, a `pkg-config` file, checksums and a dependency report.
-- A GitHub Actions release workflow that pins the Zig version and checksum, runs the full validation suite, builds twice for reproducibility, tests installation in a clean container and creates a draft release.
+- Self-updating POSIX `sh` installer (`install.sh`, `opendive-update`) with preview/stable channels, SHA-256 verification, tarball traversal checks, atomic replacement, automatic smoke-test rollback, and manifest-tracked uninstallation.
+- macOS release packaging (`packaging/macos/dist.sh`, `clean_install_test.sh`, `opendive.pc.in`) and multi-platform GitHub Actions release pipeline (`macos-arm64`, `macos-x86_64`, `linux-x86_64`).
+- Reproducible Linux release archive (`packaging/linux/dist.sh`, `check_repro.sh`), with manifest-tracked install/uninstall, `pkg-config`, checksums and a dependency report.
 - A keyless desktop demo with real applications (galculator and mousepad), plus CLI, MCP and C SDK examples.
 - `-Dstrip=true` build option. Run-time tests now include the Linux platform adapter's unit tests.
 - Documentation: rewritten README, PRIVACY.md, SECURITY.md and CONTRIBUTING.md.
@@ -51,5 +72,5 @@ This is the first published release. Version 0.4.0 continues the version string 
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/opendive/compare/v0.4.0...HEAD
-[0.4.0]: https://github.com/ferxalb/opendive/releases/tag/v0.4.0
+[Unreleased]: https://github.com/ferxalb/opendive/compare/v0.0.1.rc-01...HEAD
+[0.0.1.rc-01]: https://github.com/ferxalb/opendive/releases/tag/v0.0.1.rc-01

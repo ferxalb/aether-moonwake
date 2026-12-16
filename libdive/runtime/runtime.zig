@@ -25,7 +25,7 @@ const openai = dive.openai;
 const json = dive.json;
 const intent = dive.intent;
 
-pub const version = "0.4.0";
+pub const version = "0.0.1.rc-01";
 
 // ================================================================================================ public types
 
@@ -2270,8 +2270,15 @@ pub const Runtime = struct {
         }
     }
 
+    /// Polling window monitors (macOS) list windows now and return to their fastest interval: the map is about to
+    /// be used, or an action may have changed the windows. Thread-safe and O(1); event-driven monitors lack it.
+    fn kickMonitor(rt: *Runtime) void {
+        if (@hasDecl(mac.Monitor, "kick")) rt.mon.kick();
+    }
+
     /// Ask the AX worker for a fresh snapshot and wait (bounded) until the map has absorbed it.
     pub fn deskRefresh(rt: *Runtime, timeout_ms: u32) bool {
+        rt.kickMonitor();
         const before = rt.ax_applied.load(.acquire);
         if (!rt.ax_q.push(.snapshot)) return false;
         const t0 = sync.now();
@@ -2608,6 +2615,7 @@ pub const Runtime = struct {
                         rt.post(.{ .kind = .input_done, .a = p.action_id, .flag = ok });
                         // Fast post-action AX refresh so semantic effects confirm verification promptly.
                         if (ok and !rt.opts.simulate) {
+                            rt.kickMonitor();
                             if (has_events) _ = rt.ax.pumpEvents();
                             rt.doAxSnapshot();
                         }
@@ -2617,6 +2625,7 @@ pub const Runtime = struct {
                         if (sv.gen == dive.dive_current_gen(rt.engine)) ok = rt.opts.simulate or rt.ax.setValue(sv.id, sv.text[0..sv.len]);
                         rt.post(.{ .kind = .input_done, .a = sv.action_id, .flag = ok });
                         if (ok and !rt.opts.simulate) {
+                            rt.kickMonitor();
                             if (has_events) _ = rt.ax.pumpEvents();
                             rt.doAxSnapshot();
                         }
@@ -2686,6 +2695,7 @@ pub const Runtime = struct {
                 abi.ActionKind.bg_type => ok = rt.input.bgTypeText(p.window_id, job.text[0..p.text.len]),
                 else => ok = false,
             }
+            if (ok) rt.kickMonitor();
             rt.post(.{ .kind = .input_done, .a = job.id, .flag = ok });
         }
     }

@@ -77,7 +77,7 @@ normalize_ar "$PREFIX/lib/libdive.a" "$STAGE/lib/libdive.a"
 chmod 644 "$STAGE/lib/libopendive.a" "$STAGE/lib/libdive.a"
 install -m 644 "$PREFIX/include/opendive.h" "$PREFIX/include/dive.h" "$STAGE/include/"
 sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/linux/opendive.pc.in" > "$STAGE/lib/pkgconfig/opendive.pc.in"
-install -m 755 "$REPO/packaging/linux/install.sh" "$REPO/packaging/linux/uninstall.sh" "$STAGE/"
+install -m 755 "$REPO/install.sh" "$REPO/packaging/linux/uninstall.sh" "$STAGE/"
 for f in README.md LICENSE CHANGELOG.md SECURITY.md PRIVACY.md CONTRIBUTING.md; do
     install -m 644 "$REPO/$f" "$STAGE/share/doc/opendive/$f"
 done
