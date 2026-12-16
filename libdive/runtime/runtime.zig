@@ -328,6 +328,9 @@ pub const Runtime = struct {
         app_len: u8 = 0,
         title: [128]u8 = undefined,
         title_len: u8 = 0,
+        /// where keyboard focus really is (the PAL reports it apart from the snapshotted target when it can)
+        focus_pid: i32 = 0,
+        focus_window_id: u64 = 0,
 
         const Node = struct { id: u64, parent: u64, role: u32, flags: u32, rect: abi.Rect, label: [64]u8, label_len: u8, value: [96]u8, value_len: u8, win_idx: u8 = 0 };
     };
@@ -1012,7 +1015,9 @@ pub const Runtime = struct {
     }
 
     fn bgInputEnabled(rt: *const Runtime, win_id: u64) bool {
-        return @import("builtin").os.tag == .linux and rt.opts.background_first and win_id != 0;
+        // Linux: window-targeted X11 events. macOS: key events posted to the owning process (the PAL refuses a
+        // window that is not its process's front window, and pointer input).
+        return rt.opts.background_first and win_id != 0;
     }
 
     /// Linux: input planned before the first accessibility snapshot has no target window or focus binding, so a
@@ -2317,10 +2322,11 @@ pub const Runtime = struct {
         const c = &rt.ax_copy[idx];
         var evs: [64]abi.Event = undefined;
         var n: usize = 0;
-        // Focus binding: when the X11 monitor is active, it is the authoritative focus source (so a background
-        // title-filtered AX snapshot does not clobber real focus); preserve AX focus fallback on macOS/no-monitor.
-        if (!rt.mon.active()) {
-            evs[n] = .{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = c.pid, .window_id = c.window_id } } };
+        // Focus binding: when the monitor knows the active window (X11), it is the authoritative focus source, so a
+        // background title-filtered AX snapshot does not clobber real focus. Otherwise (macOS, no monitor) focus
+        // comes from the PAL's focus report, which is independent of the snapshotted target.
+        if (!(rt.mon.active() and rt.mon.ownsFocus())) {
+            evs[n] = .{ .kind = abi.Ev.focus, .u = .{ .focus = .{ .pid = c.focus_pid, .window_id = c.focus_window_id } } };
             n += 1;
         }
         // Track window geometry in the core for window-relative cursor transforms & contradictory-AX validation.
@@ -2565,6 +2571,13 @@ pub const Runtime = struct {
         if (@hasField(@TypeOf(rt.ax), "n_wins")) {
             c.n_wins = rt.ax.n_wins;
             @memcpy(c.wins[0..c.n_wins], rt.ax.wins[0..c.n_wins]);
+        }
+        if (@hasField(@TypeOf(rt.ax), "focus_pid")) {
+            c.focus_pid = rt.ax.focus_pid;
+            c.focus_window_id = rt.ax.focus_window_id;
+        } else {
+            c.focus_pid = c.pid;
+            c.focus_window_id = c.window_id;
         }
         for (rt.ax.nodes[0..rt.ax.n]) |*nd| {
             const p = rt.display.toModel(nd.x, nd.y);

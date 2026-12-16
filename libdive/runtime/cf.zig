@@ -36,6 +36,7 @@ pub extern "c" var kCFUserNotificationAlertMessageKey: CFStringRef;
 pub extern "c" fn CFRelease(cf: CFTypeRef) void;
 pub extern "c" fn CFRetain(cf: CFTypeRef) CFTypeRef;
 pub extern "c" fn CFHash(cf: CFTypeRef) usize;
+pub extern "c" fn CFEqual(a: CFTypeRef, b: CFTypeRef) Boolean;
 pub extern "c" fn CFGetTypeID(cf: CFTypeRef) CFTypeID;
 pub extern "c" fn CFStringGetTypeID() CFTypeID;
 pub extern "c" fn CFArrayGetTypeID() CFTypeID;
@@ -165,7 +166,24 @@ pub extern "c" fn CGEventSourceCreate(state: i32) ?CGEventSourceRef;
 pub extern "c" fn CGEventSourceSecondsSinceLastEventType(state: i32, ty: CGEventType) CFTimeInterval;
 pub extern "c" fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: CGEventMask, cb: CGEventTapCallBack, info: ?*anyopaque) ?CFMachPortRef;
 pub extern "c" fn CGEventTapEnable(tap: CFMachPortRef, enable: bool) void;
+pub extern "c" fn CGEventPostToPid(pid: i32, e: CGEventRef) void;
 pub extern "c" fn CGPreflightScreenCaptureAccess() bool;
+
+// Window list (CGWindow.h). Ids, owners, layers and bounds need no permission; kCGWindowName needs Screen Recording.
+pub const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
+pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
+pub extern "c" var kCGWindowNumber: CFStringRef;
+pub extern "c" var kCGWindowOwnerPID: CFStringRef;
+pub extern "c" var kCGWindowOwnerName: CFStringRef;
+pub extern "c" var kCGWindowName: CFStringRef;
+pub extern "c" var kCGWindowLayer: CFStringRef;
+pub extern "c" var kCGWindowBounds: CFStringRef;
+pub extern "c" var kCGWindowAlpha: CFStringRef;
+pub extern "c" fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) ?CFArrayRef;
+pub extern "c" fn CGRectMakeWithDictionaryRepresentation(d: CFDictionaryRef, r: *CGRect) bool;
+pub extern "c" fn CFDictionaryGetValue(d: CFDictionaryRef, key: ?*const anyopaque) ?CFTypeRef;
+pub const kCFNumberSInt64Type: CFIndex = 4;
+pub const kCFNumberDoubleType: CFIndex = 13;
 pub extern "c" fn CGRequestScreenCaptureAccess() bool;
 
 // ------------------------------------------------------------------------------------------------ ImageIO
@@ -186,6 +204,8 @@ pub const kAXErrorAPIDisabled: AXError = -25211;
 pub const kAXErrorCannotComplete: AXError = -25204;
 pub const kAXValueCGPointType: u32 = 1;
 pub const kAXValueCGSizeType: u32 = 2;
+/// Entry type in AXUIElementCopyMultipleAttributeValues results for an attribute the element does not have.
+pub const kAXValueAXErrorType: u32 = 5;
 pub extern "c" var kAXTrustedCheckOptionPrompt: CFStringRef;
 pub extern "c" fn AXIsProcessTrusted() Boolean;
 pub extern "c" fn AXIsProcessTrustedWithOptions(opts: ?CFDictionaryRef) Boolean;
@@ -199,6 +219,7 @@ pub extern "c" fn AXUIElementCopyElementAtPosition(app: AXUIElementRef, x: f32, 
 pub extern "c" fn AXUIElementGetPid(e: AXUIElementRef, pid: *i32) AXError;
 pub extern "c" fn AXUIElementSetMessagingTimeout(e: AXUIElementRef, seconds: f32) AXError;
 pub extern "c" fn AXValueGetType(v: AXValueRef) u32;
+pub extern "c" fn AXValueGetTypeID() CFTypeID;
 pub extern "c" fn AXValueGetValue(v: AXValueRef, ty: u32, out: *anyopaque) Boolean;
 pub extern "c" fn CFArrayCreate(alloc: CFAllocatorRef, values: [*]const CFTypeRef, n: CFIndex, cb: ?*const anyopaque) ?CFArrayRef;
 pub extern "c" var kCFTypeArrayCallBacks: [5]?*anyopaque;

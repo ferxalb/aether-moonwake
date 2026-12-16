@@ -334,6 +334,11 @@ pub const Monitor = struct {
         return m.raw != null;
     }
 
+    /// X11 knows the active window (_NET_ACTIVE_WINDOW): the monitor is the authoritative focus source.
+    pub fn ownsFocus(m: *const Monitor) bool {
+        return m.active();
+    }
+
     pub fn wake(m: *Monitor) void {
         odl_mon_wake(m.raw);
     }

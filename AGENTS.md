@@ -18,6 +18,12 @@ Read README.md before editing. Review the affected interfaces and tests first.
    written overflow policy.
 4. **The human always wins.** Untagged user input stops the agent within one frame. Cancellation is a generation bump that is checked at
    every boundary, not a flag that someone polls "eventually".
+5. **Strict modularization (≤ 450 lines per file).** No single source file may exceed 450 lines. Whenever a file exceeds this limit,
+   modularize it into cohesive, single-responsibility units with narrow, explicit interfaces, low coupling, and clean ownership boundaries
+   so the codebase stays stable, readable, and easy to scale.
+6. **Combine Zig and C at their finest.** Use each language where it excels: Zig for core logic, comptime invariants, explicit memory
+   control, and SIMD; C11 for stable ABI headers and thin shims over macro- or header-heavy OS libraries. Keep the Zig/C seam narrow,
+   zero-overhead, UB-free, and machine-verified on both sides.
 
 ## Code rules (libdive, Zig)
 
@@ -28,9 +34,26 @@ Read README.md before editing. Review the affected interfaces and tests first.
   IOSurface or a platform object in the core.
 - **One writer.** Only the engine thread mutates engine state. Cross-thread communication uses SPSC rings with fixed capacity.
 - Write SIMD explicitly with `@Vector`; LLVM loop vectorization is disabled in Zig 0.16/0.17.
-- Pin the Zig version (currently 0.17.1). No `@cImport` (removed in 0.17) and no `translate-c` in the core.
-- The C ABI uses `extern struct`, explicit-width integers, status codes, length-delimited buffers, nullability-annotated headers, and no
-  unwinding or callbacks that re-enter the engine.
+- **Pin and verify the Zig version (currently 0.17.1).** Zig changes syntax, builtins, and stdlib APIs across every minor release—never
+  assume idioms from older or unreleased versions. Always verify against the pinned compiler and existing `libdive/` patterns. In 0.17.1:
+  no `@cImport` (removed) and no `translate-c`; use `@splat` instead of removed array `**`; do not `@bitCast` `extern struct`/`extern union`
+  (use `@ptrCast`/`@alignCast` or `std.mem.bytesToValue`/`bytesAsSlice`); use `callconv(.c)` and explicit type builtins (`@Struct`, `@Int`,
+  etc.) instead of removed `@Type`; keep `.strip` uniform across modules in one executable and set `use_llvm = true` for stack protection.
+
+## Code rules (Zig / C boundary)
+
+- **Right language for the job.** Put core logic, state machines, scheduling, policy, arenas, and `@Vector` SIMD in Zig. Use C11 for
+  public ABI headers (`include/*.h`) and thin platform shims over macro- or header-heavy C libraries (e.g. X11, AT-SPI 2, D-Bus, GLib,
+  zlib). For small, stable plain-C OS APIs (e.g. CoreFoundation/CoreGraphics), prefer minimal hand-written `extern "c"` declarations in Zig.
+- **Thin C shims only.** C platform shims translate OS calls into flat, bounded structs and status codes; keep business logic, policy,
+  and orchestration in Zig. C files follow the same ≤ 450-line modularization limit.
+- **Strict, UB-free ABI types.** Cross the boundary only with `extern struct`/`extern union`, explicit-width integers, explicit padding,
+  opaque handles, length-delimited borrowed buffers, and nullability-annotated headers. Never pass Zig enums as inbound C discriminants:
+  use raw `u32` and reject unknown values with status codes. Version structs additively via `abi_version` and `struct_size`. No unwinding
+  and no callbacks that re-enter the engine.
+- **Machine-verified agreement.** Compile C sources and C ABI tests strictly (`-std=c11 -Wall -Wextra -Werror`). Assert matching sizes
+  and field offsets on both sides (`_Static_assert`/`offsetof` in C and `@sizeOf`/`@offsetOf` in Zig) for every public and internal
+  Zig/C struct, and keep `libdive.a` free of unintended libc/compiler-rt symbols (`scripts/check_symbols.sh`).
 
 ## Code rules (host / PAL, Zig)
 

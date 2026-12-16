@@ -5,7 +5,7 @@ OpenDive observes and controls your desktop. This page explains what it can acce
 ## Summary
 
 | Mode | Network | What leaves the machine |
-|---|---|---|
+| --- | --- | --- |
 | `doctor`, `capabilities`, `observe`, `find`, `desk ...`, `do ...`, demo, C SDK `odr_desk_exec` | none | nothing |
 | `run` / `chat` / MCP `opendive_task` when the request resolves locally (simple intents, trusted procedures) | none | nothing; `"requests":0` in the statistics shows that no request was made |
 | `run` / `chat` / MCP `opendive_task` when the request escalates to a model | HTTPS/WSS to the model provider | see [Model escalation](#model-escalation) |

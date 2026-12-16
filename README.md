@@ -43,7 +43,7 @@ opendive desk "act press button Save" # "Done." only after the effect is observe
 ## What it does
 
 | Capability | How |
-|---|---|
+| --- | --- |
 | **Local spatial resolution** | A bounded desktop map stores windows, accessibility elements, a 32-band spatial index and visual fingerprints. Queries support roles, labels and relations (`right of`, `left of`, `above`, `below`, `in "window"`, `nth:N`). Each result is `exact`, `likely`, `ambiguous`, `missing` or `suspect`, and OpenDive never picks between equally good matches. |
 | **Verified actions** | Every action goes through the engine's policy, staleness and confirmation checks. The result is `Done.` only when independent evidence confirms it: XDamage pixels, or AT-SPI state, text or window events. Otherwise the result is `Unverified` (input was sent but no effect was seen) or `Not executed` (with a reason). |
 | **Background execution** | AT-SPI actions (`press`, `set_value`) and window-targeted X11 events leave the physical pointer, keyboard focus and clipboard alone. Foreground input needs explicit authorization. |
@@ -141,7 +141,7 @@ The core engine alone (`libdive.a`, [`dive.h`](libdive/include/dive.h)) is sans-
 
 ## Architecture
 
-```
+```diagram
  CLI (opendive ...)   MCP (stdio / Unix socket)   C ABI (odr_*)
           \                     |                     /
            +----------- runtime (one instance) ------+
@@ -180,7 +180,7 @@ Full details are in [PRIVACY.md](PRIVACY.md). To report vulnerabilities, see [SE
 All numbers are *measured* on the 0.4.0 release candidate in a Linux x86_64 container: Zig 0.17.1, ReleaseSafe build (microbenchmarks ReleaseFast), Xvfb at 1280x720, Openbox, AT-SPI 2, GTK3. Each comparison uses the frozen baseline commit `4a00bc5`, built the same way in the same container. No model or network was involved, so model-side savings are not measured. These numbers describe this environment only. They are not general performance claims.
 
 | Workload (24 trials; ground truth from the application's own state file) | Baseline `4a00bc5` | 0.4.0 |
-|---|---|---|
+| --- | --- | --- |
 | Unique control: success, latency p50 / p95 / max | 24/24, 191 / 201 / 207 ms | `desk`: 24/24, 118 / 132 / 147 ms |
 | Repeated control by row name: success, wrong target | 3/24 (coincidental), 0 | `desk`: 24/24, 0 |
 | Repeated control latency p50 / p95 / max | 1272 / 1288 / 1288 ms | 117 / 125 / 128 ms |

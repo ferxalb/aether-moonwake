@@ -547,6 +547,18 @@ fn bench(gpa: std.mem.Allocator, f: *const Flags) u8 {
     report("tile diff (SIMD)", diff_ns);
     report(mac.Capturer.default_mime, enc_ns);
     if (ax_ok) report("ax snapshot", ax_ns);
+    if (builtin.os.tag == .macos) {
+        // Window-server list: what the macOS window monitor pays per poll.
+        var wl_ns = gpa.alloc(u64, n) catch return 1;
+        var wins: usize = 0;
+        for (0..n) |k| {
+            const t0 = sync.now();
+            wins = mac.impl.windowCount();
+            wl_ns[k] = sync.now() - t0;
+        }
+        report("window list", wl_ns);
+        io.print(1, "  application windows listed: {d}\n", .{wins});
+    }
     io.print(1, "  mean encoded size ({s}): {d} KB; ax elements: {d}\n", .{ mac.Capturer.default_mime, bytes / n / 1024, ax_elems });
     return 0;
 }
@@ -565,5 +577,6 @@ fn report(name: []const u8, xs: []u64) void {
 test {
     // Platform adapter tests (pure helpers such as the launch allowlist and text mapping) run with the runtime tests.
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
+    if (@import("builtin").os.tag == .macos) _ = @import("mac.zig");
     _ = rtm;
 }

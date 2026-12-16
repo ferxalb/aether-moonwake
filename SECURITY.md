@@ -5,7 +5,7 @@ OpenDive controls a desktop on behalf of software agents, so its own defects can
 ## Supported versions
 
 | Version | Status |
-|---|---|
+| --- | --- |
 | 0.4.x (Research Preview) | security fixes on the latest release |
 | older or unreleased builds | not supported |
 
