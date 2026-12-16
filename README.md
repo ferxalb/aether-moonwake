@@ -1,4 +1,6 @@
-# OpenDive
+![OpenDive](assets/opedive-banner.png)
+
+<h1 align="center">OpenDive</h1>
 
 OpenDive is a headless-first desktop automation engine written in Zig. It keeps a live map of the windows and controls on your desktop. It resolves requests like `button Open right of "Golf"` to exactly one control, or refuses if more than one matches. It acts through accessibility in the background, without moving your pointer or stealing focus, and reports an action as done only after it sees the effect.
 
