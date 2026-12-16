@@ -106,6 +106,14 @@ extern "c" fn posix_spawn(
     envp: [*:null]const ?[*:0]u8,
 ) c_int;
 
+extern "c" fn posix_spawnp(
+    pid: *c.pid_t,
+    file: [*:0]const u8,
+    file_actions: ?*const anyopaque,
+    attrp: ?*const anyopaque,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]u8,
+) c_int;
 extern "c" fn posix_spawn_file_actions_init(fa: *anyopaque) c_int;
 extern "c" fn posix_spawn_file_actions_destroy(fa: *anyopaque) c_int;
 extern "c" fn posix_spawn_file_actions_addopen(fa: *anyopaque, fd: c_int, path: [*:0]const u8, oflag: c_int, mode: c_uint) c_int;
@@ -130,7 +138,14 @@ fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
         _ = posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0);
         _ = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0);
     }
-    if (posix_spawn(&pid, self, if (have_fa) &fa else null, null, &argv, environ) != 0) return null;
+    // Spawn exactly this executable. argv[0] is often a bare name found on PATH ("opendive"), which posix_spawn would
+    // resolve against the working directory; Linux names the running binary directly, elsewhere PATH is searched.
+    const fa_ptr: ?*const anyopaque = if (have_fa) &fa else null;
+    const rc = if (@import("builtin").os.tag == .linux)
+        posix_spawn(&pid, "/proc/self/exe", fa_ptr, null, &argv, environ)
+    else
+        posix_spawnp(&pid, self, fa_ptr, null, &argv, environ);
+    if (rc != 0) return null;
     const deadline = sync.now() + 5 * std.time.ns_per_s;
     while (sync.now() < deadline) {
         sync.sleepNs(20 * std.time.ns_per_ms);

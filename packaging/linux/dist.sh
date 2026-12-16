@@ -1,0 +1,140 @@
+#!/bin/sh
+# Build the Linux x86_64 release archive reproducibly.
+#
+#   sh packaging/linux/dist.sh [VERSION] [OUTDIR]
+#
+# VERSION defaults to the version compiled into the runtime (libdive/runtime/runtime.zig) and must match it.
+# OUTDIR defaults to dist/. Produces:
+#   opendive-VERSION-linux-x86_64.tar.gz   binary, static libraries, headers, pkg-config file, docs, examples, demo
+#   SHA256SUMS                             checksums of every archive in OUTDIR
+#   DEPENDENCIES.txt                       shared libraries, glibc floor and package names
+#
+# Reproducibility: pinned Zig, baseline x86_64 CPU, stripped debug info (no build paths), sorted tar entries with fixed
+# owner and mtime (SOURCE_DATE_EPOCH, default: the commit time), gzip without a timestamp. Building the same commit
+# with the same Zig and the same system libraries produces identical bytes; packaging/linux/check_repro.sh checks it.
+set -eu
+
+ZIG_VERSION=0.17.1
+REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+LIBDIVE="$REPO/libdive"
+OUT="${2:-$REPO/dist}"
+
+code_version=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' "$LIBDIVE/runtime/runtime.zig")
+VERSION="${1:-$code_version}"
+VERSION="${VERSION#v}"
+[ "$VERSION" = "$code_version" ] || { echo "dist: requested $VERSION but the runtime reports $code_version" >&2; exit 1; }
+
+zv=$(zig version 2>/dev/null || true)
+[ "$zv" = "$ZIG_VERSION" ] || { echo "dist: need Zig $ZIG_VERSION (found '${zv:-none}')" >&2; exit 1; }
+[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || { echo "dist: build on Linux x86_64" >&2; exit 1; }
+tar --version 2>/dev/null | grep -q 'GNU tar' || { echo "dist: GNU tar is required" >&2; exit 1; }
+
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    SOURCE_DATE_EPOCH=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 0)
+fi
+export SOURCE_DATE_EPOCH
+commit=${OPENDIVE_COMMIT:-$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}
+dirty=""
+if [ -z "${OPENDIVE_COMMIT:-}" ] && [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then dirty="-dirty"; fi
+
+NAME="opendive-$VERSION-linux-x86_64"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT INT TERM
+STAGE="$WORK/$NAME"
+PREFIX="$WORK/prefix"
+
+echo "dist: building $NAME (commit $commit$dirty, Zig $zv, SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH)"
+# -j1: parallel compilation numbers anonymous constants in the bundled compiler_rt
+# nondeterministically; a serial build makes every archive member byte-identical.
+# A private, empty Zig cache keeps objects built elsewhere (in parallel or by other versions) out of the archive.
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$WORK/zig-cache}" ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$WORK/zig-local}"
+(cd "$LIBDIVE" && zig build install -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dcpu=baseline --prefix "$PREFIX")
+
+mkdir -p "$STAGE/bin" "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/share/doc/opendive" \
+    "$STAGE/share/opendive/examples/cli" "$STAGE/share/opendive/examples/mcp" "$STAGE/share/opendive/examples/c" \
+    "$STAGE/share/opendive/demo"
+install -m 755 "$PREFIX/bin/opendive" "$STAGE/bin/opendive"
+
+# Zig names static-library members by their absolute cache paths (including the builder's home directory), which
+# is neither private nor reproducible. Rewrite each archive with basename members in the original order.
+normalize_ar() { # normalize_ar <input.a> <output.a>
+    nd="$WORK/ar.$$"
+    rm -rf "$nd" && mkdir -p "$nd"
+    members=$(zig ar t "$1")
+    names=""
+    for m in $members; do
+        b=$(basename -- "$m")
+        case " $names " in *" $b "*) echo "dist: duplicate archive member $b in $1" >&2; exit 1 ;; esac
+        zig ar p "$1" "$m" > "$nd/$b"
+        names="$names $b"
+    done
+    rm -f "$2"
+    (cd "$nd" && zig ar rcsD "$2" $names)
+    rm -rf "$nd"
+}
+normalize_ar "$PREFIX/lib/libopendive.a" "$STAGE/lib/libopendive.a"
+normalize_ar "$PREFIX/lib/libdive.a" "$STAGE/lib/libdive.a"
+chmod 644 "$STAGE/lib/libopendive.a" "$STAGE/lib/libdive.a"
+install -m 644 "$PREFIX/include/opendive.h" "$PREFIX/include/dive.h" "$STAGE/include/"
+sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/linux/opendive.pc.in" > "$STAGE/lib/pkgconfig/opendive.pc.in"
+install -m 755 "$REPO/packaging/linux/install.sh" "$REPO/packaging/linux/uninstall.sh" "$STAGE/"
+for f in README.md LICENSE CHANGELOG.md SECURITY.md PRIVACY.md CONTRIBUTING.md; do
+    install -m 644 "$REPO/$f" "$STAGE/share/doc/opendive/$f"
+done
+install -m 644 "$REPO/LICENSE" "$STAGE/LICENSE"
+install -m 644 "$REPO/packaging/linux/README.txt" "$STAGE/README.txt"
+install -m 755 "$REPO/examples/cli/quickstart.sh" "$STAGE/share/opendive/examples/cli/"
+install -m 755 "$REPO/examples/mcp/smoke.sh" "$STAGE/share/opendive/examples/mcp/"
+install -m 644 "$REPO/examples/mcp/README.md" "$STAGE/share/opendive/examples/mcp/"
+install -m 644 "$REPO/examples/c/desk_query.c" "$STAGE/share/opendive/examples/c/"
+install -m 755 "$REPO/examples/c/build.sh" "$STAGE/share/opendive/examples/c/"
+install -m 755 "$REPO/demo/desktop_demo.sh" "$STAGE/share/opendive/demo/"
+
+cat > "$STAGE/BUILDINFO" <<EOF
+name=opendive
+version=$VERSION
+commit=$commit$dirty
+target=x86_64-linux-gnu (cpu=baseline)
+optimize=ReleaseSafe strip=true
+zig=$zv
+source_date_epoch=$SOURCE_DATE_EPOCH
+EOF
+
+# The archive must not carry build-machine paths or user names.
+leaks() { grep -rlaF -e "$REPO" -e "$WORK" -e "${HOME:-/nonexistent-home}/" -e ".cache/zig" -e ".zig-cache" "$STAGE"; }
+if leaks >/dev/null 2>&1; then
+    echo "dist: build paths leaked into:" >&2
+    leaks >&2
+    exit 1
+fi
+
+# Smoke test the staged binary before packaging.
+"$STAGE/bin/opendive" version | grep -qx "opendive $VERSION" || { echo "dist: staged binary reports the wrong version" >&2; exit 1; }
+
+find "$STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+mkdir -p "$OUT"
+ARCHIVE="$OUT/$NAME.tar.gz"
+(cd "$WORK" && tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
+    -cf - "$NAME") | gzip -9 -n > "$ARCHIVE"
+
+# Dependency report: what the binary needs at run time and the oldest glibc it accepts.
+{
+    echo "OpenDive $VERSION ($NAME) — runtime dependencies"
+    echo
+    echo "Direct shared libraries (DT_NEEDED):"
+    readelf -d "$STAGE/bin/opendive" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/  \1/p'
+    echo
+    echo "Minimum glibc symbol version: $(objdump -T "$STAGE/bin/opendive" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+    echo
+    echo "Debian / Ubuntu 24.04 packages:"
+    echo "  libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
+    echo "Desktop session: an X11 or XWayland display, a D-Bus session bus and at-spi2-core (AT-SPI 2 registry)."
+    echo "Demo extras: xvfb openbox dbus-x11 at-spi2-core xdotool galculator mousepad"
+    echo "C SDK (static linking): build-essential pkg-config libx11-dev libxtst-dev libxdamage-dev libxcomposite-dev libatspi2.0-dev zlib1g-dev"
+    echo
+    echo "Build toolchain: Zig $zv (ReleaseSafe, -Dstrip=true, -Dcpu=baseline). No other build dependencies are vendored."
+} > "$OUT/DEPENDENCIES.txt"
+
+(cd "$OUT" && sha256sum ./*.tar.gz DEPENDENCIES.txt | sed 's| \./| |' > SHA256SUMS)
+echo "dist: wrote $ARCHIVE"
+cat "$OUT/SHA256SUMS"

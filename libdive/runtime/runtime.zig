@@ -255,6 +255,7 @@ pub const Runtime = struct {
     ax_applied: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     local_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     local_ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    local_unverified: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // last local step: dispatched, effect not confirmed
     ax_fresh_seq: u64 = 0, // engine seq when the last snapshot was applied
     ax_pending: bool = false,
     // Element ids of the last applied snapshot and the one being applied (swapped; capacity reserved at create).
@@ -370,6 +371,7 @@ pub const Runtime = struct {
         query: [256]u8 = undefined,
         query_len: u16 = 0,
         waiting_ax: bool = false,
+        unverified: bool = false, // set just before finishLocal when the action was dispatched but not confirmed
         action_id: u64 = 0,
         candidates: [9]u64 = undefined,
         n_candidates: u8 = 0,
@@ -481,6 +483,7 @@ pub const Runtime = struct {
         if (rt.threads[6]) |th| th.join();
         if (rt.threads[7]) |th| th.join();
         rt.mon.close();
+        if (@hasDecl(mac.Ax, "deinit")) rt.ax.deinit(); // AX worker (threads[2]) has been joined above
         rt.ev_mutex.lock();
         rt.ev_cond.broadcast();
         rt.ev_mutex.unlock();
@@ -768,7 +771,7 @@ pub const Runtime = struct {
                 if (m.b == 1) {
                     rt.finishLocal(m.flag, m.textSlice());
                 } else if (m.b == 2) {
-                    rt.emit(.local_result, 0, m.textSlice());
+                    rt.emit(.local_result, if (m.flag) 0 else 1, m.textSlice());
                     if (m.a != 0) rt.emitFinished(if (m.flag) .done else .failed, m.textSlice());
                 } else rt.agent.functionResult(now, @intCast(m.a), m.flag, m.textSlice());
             },
@@ -843,7 +846,7 @@ pub const Runtime = struct {
         if (mode == .local or (mode == .auto and local and !rt.agent.active())) {
             if (!local) {
                 if (rt.tryStartLocalSpatialOrProc(text, false)) return;
-                rt.emit(.local_result, 0, "Not a local command. Try: help");
+                rt.emit(.local_result, 1, "Not a local command. Try: help");
                 return;
             }
             return rt.startLocal(text, it, false);
@@ -857,7 +860,7 @@ pub const Runtime = struct {
             if (rt.tryStartLocalSpatialOrProc(text, true)) return;
         }
         if (!rt.hasApiKey()) {
-            rt.emit(.error_, 0, "No OpenAI API key configured (set OPENAI_API_KEY or run: opendive key set). Local commands still work; type help.");
+            rt.emit(.error_, 0, if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: opendive key set). Nothing was sent. Local commands still work; type help.");
             rt.emitFinished(.failed, "no API key");
             return;
         }
@@ -931,7 +934,7 @@ pub const Runtime = struct {
                 @memcpy(j.text[0..n], trimmed[0..n]);
                 j.len = @intCast(n);
                 if (rt.aux_q.push(j)) return true;
-                rt.emit(.local_result, 0, "Busy; try again.");
+                rt.emit(.local_result, 1, "Busy; try again.");
                 if (from_task) rt.emitFinished(.failed, "Busy; try again.");
                 return true;
             }
@@ -1012,6 +1015,13 @@ pub const Runtime = struct {
         return @import("builtin").os.tag == .linux and rt.opts.background_first and win_id != 0;
     }
 
+    /// Linux: input planned before the first accessibility snapshot has no target window or focus binding, so a
+    /// focus event that arrives a moment later would (correctly) invalidate it. Wait for the snapshot in both the
+    /// background-first and legacy modes instead of racing it.
+    fn needAxBeforeInput(_: *const Runtime, win_id: u64) bool {
+        return @import("builtin").os.tag == .linux and win_id == 0;
+    }
+
     /// Decision thread: execute a desk-resolved step through the normal engine action path, so policy, confirmation,
     /// staleness and disabled-target checks all still apply. The desk only chooses the target; it never decides risk.
     fn onDeskAct(rt: *Runtime, m: *const Msg) void {
@@ -1074,8 +1084,10 @@ pub const Runtime = struct {
     }
 
     /// Tool thread: run one step and wait for the engine's verdict (up to a human-confirmation timeout when forced).
-    fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) bool {
-        if (label.len > 255 or 1 + label.len + value.len > text_cap) return false;
+    const StepOutcome = enum { done, unverified, not_executed };
+
+    fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) StepOutcome {
+        if (label.len > 255 or 1 + label.len + value.len > text_cap) return .not_executed;
         const extra: u64 = if (kind == .scroll) (@as(u64, key) << 16) else 0;
         var m: Msg = .{ .kind = .desk_act, .a = if (kind == .key) key else id, .b = @as(u64, @intFromEnum(kind)) | (if (force) @as(u64, 0x100) else 0) | extra };
         m.text[0] = @intCast(label.len);
@@ -1087,10 +1099,11 @@ pub const Runtime = struct {
         const wait: u64 = if (force) 90 * std.time.ns_per_s else 15 * std.time.ns_per_s;
         const deadline = sync.now() + wait;
         while (rt.local_seq.load(.acquire) == s0) {
-            if (sync.now() > deadline) return false;
+            if (sync.now() > deadline) return .unverified; // no result in time: the step may still be in flight
             sync.sleepNs(2 * std.time.ns_per_ms);
         }
-        return rt.local_ok.load(.acquire);
+        if (rt.local_ok.load(.acquire)) return .done;
+        return if (rt.local_unverified.load(.acquire)) .unverified else .not_executed;
     }
 
     extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
@@ -1234,7 +1247,7 @@ pub const Runtime = struct {
                 .scroll => .scroll,
             };
             const step_arg: u32 = if (kind == .scroll) @as(u16, @bitCast(act.scroll_dy)) else act.key;
-            const ok = rt.deskStep(kind, id, lab[0..lab_len], txt[0..txt_len], step_arg, act.force_confirm);
+            const ok = rt.deskStep(kind, id, lab[0..lab_len], txt[0..txt_len], step_arg, act.force_confirm) == .done;
             rt.desk_mu.lock();
             const bad = s.run.executed(sync.now(), ok, 1500 * std.time.ns_per_ms);
             rt.desk_mu.unlock();
@@ -1379,16 +1392,23 @@ pub const Runtime = struct {
             } else if (kind == .key and rec.active) {
                 rec.beginStep(d, .key, 0, 0, key, 0, null) catch return "recording: key step refused";
                 force = rec.pending_step.consequential;
+            } else if (kind == .scroll and rec.active) {
+                return "recording: scroll steps cannot be recorded yet; finish with proc stop before scrolling";
             }
         }
-        const ok = rt.deskStep(kind, id, lab[0..lab_len], value, key, force);
+        const outcome = rt.deskStep(kind, id, lab[0..lab_len], value, key, force);
+        const ok = outcome == .done;
         if (rt.desk_s.rec.active) {
             _ = rt.deskRefresh(1500);
             rt.desk_mu.lock();
             defer rt.desk_mu.unlock();
             rt.desk_s.rec.endStep(rt.desk_s.desk, ok);
         }
-        return if (ok) "Done." else "Not executed (declined, stale, disabled, unverified or rejected by the engine).";
+        return switch (outcome) {
+            .done => "Done.",
+            .unverified => "Unverified: dispatched, but no observable effect was confirmed (not counted as done).",
+            .not_executed => "Not executed (declined, stale, disabled or rejected by the engine).",
+        };
     }
 
     fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: bool) void {
@@ -1417,7 +1437,7 @@ pub const Runtime = struct {
             },
             K.type_text => {
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                if (@import("builtin").os.tag == .linux and rt.opts.background_first and wid == 0) {
+                if (rt.needAxBeforeInput(wid)) {
                     rt.local.waiting_ax = true;
                     rt.requestAx();
                 } else {
@@ -1428,7 +1448,7 @@ pub const Runtime = struct {
             K.press_key => {
                 rt.local.arg = it.arg;
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                if (@import("builtin").os.tag == .linux and rt.opts.background_first and wid == 0) {
+                if (rt.needAxBeforeInput(wid)) {
                     rt.local.waiting_ax = true;
                     rt.requestAx();
                 } else {
@@ -1442,7 +1462,7 @@ pub const Runtime = struct {
                 const sy: i16 = -it.dy * 40;
                 rt.local.arg = (@as(u32, @as(u16, @bitCast(sx))) << 16) | @as(u16, @bitCast(sy));
                 const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
-                if (@import("builtin").os.tag == .linux and rt.opts.background_first and wid == 0) {
+                if (rt.needAxBeforeInput(wid)) {
                     rt.local.waiting_ax = true;
                     rt.requestAx();
                 } else {
@@ -1491,8 +1511,10 @@ pub const Runtime = struct {
         rt.local.active = false;
         rt.local.from_task = false;
         rt.local_ok.store(ok, .release);
+        rt.local_unverified.store(rt.local.unverified, .release);
+        rt.local.unverified = false;
         _ = rt.local_seq.fetchAdd(1, .release);
-        rt.emit(.local_result, 0, text);
+        rt.emit(.local_result, if (ok) 0 else 1, text); // id: 0 succeeded, 1 failed (CLI exit code, MCP isError)
         if (from_task) {
             rt.emitFinished(if (ok) .done else .failed, text);
         }
@@ -1995,6 +2017,7 @@ pub const Runtime = struct {
                     var b: [128]u8 = undefined;
                     rt.finishLocal(false, std.fmt.bufPrint(&b, "Not executed: {s}.", .{rejectName(reason)}) catch "rejected");
                 } else if (detail == abi.EffectDetail.none) {
+                    rt.local.unverified = true;
                     rt.finishLocal(false, "Unverified: dispatched but no observable effect within timeout.");
                 } else {
                     rt.finishLocal(true, "Done.");
