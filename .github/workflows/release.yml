@@ -51,6 +51,24 @@ jobs:
         working-directory: libdive
         run: sh scripts/validate_macos.sh
 
+      - name: Import code-signing identity (self-signed; ad hoc without secrets)
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12_BASE64" ]; then
+            echo "::warning::MACOS_SIGN_P12_BASE64 is not set: ad-hoc signature, users grant permissions again after each update"
+            exit 0
+          fi
+          umask 077
+          printf "%s" "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          printf "%s" "$P12_PASSWORD" > "$RUNNER_TEMP/sign.pass"
+          kc="$RUNNER_TEMP/opendive-sign.keychain-db"
+          id=$(sh packaging/macos/signing.sh import "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass" "$kc")
+          rm -f "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass"
+          echo "OPENDIVE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "OPENDIVE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+
       - name: Build macOS arm64 release archive
         run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist arm64
 
@@ -88,6 +106,24 @@ jobs:
           echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Import code-signing identity (self-signed; ad hoc without secrets)
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12_BASE64" ]; then
+            echo "::warning::MACOS_SIGN_P12_BASE64 is not set: ad-hoc signature, users grant permissions again after each update"
+            exit 0
+          fi
+          umask 077
+          printf "%s" "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          printf "%s" "$P12_PASSWORD" > "$RUNNER_TEMP/sign.pass"
+          kc="$RUNNER_TEMP/opendive-sign.keychain-db"
+          id=$(sh packaging/macos/signing.sh import "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass" "$kc")
+          rm -f "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass"
+          echo "OPENDIVE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "OPENDIVE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
       - name: Build macOS x86_64 release archive (universal macOS SDK)
         run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist x86_64

@@ -70,6 +70,23 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
     }
 }
 
+/// Stops a running service so the next call starts a fresh one (macOS: after permissions were granted, which a
+/// running process does not see). The service is found through its socket and identified by LOCAL_PEERPID.
+pub fn stopRunning() void {
+    if (@import("builtin").os.tag != .macos) return;
+    var pb: [256]u8 = undefined;
+    const path = socketPath(&pb) orelse return;
+    const fd = connectTo(path) orelse return;
+    defer _ = c.close(fd);
+    const sol_local = 0;
+    const local_peerpid = 0x002;
+    var pid: c.pid_t = 0;
+    var len: c.socklen_t = @sizeOf(c.pid_t);
+    if (c.getsockopt(fd, sol_local, local_peerpid, std.mem.asBytes(&pid).ptr, &len) != 0) return;
+    if (pid <= 0 or pid == c.getpid()) return;
+    _ = c.kill(pid, c.SIG.TERM);
+}
+
 fn peerMatchesUser(conn: c.fd_t) bool {
     const builtin = @import("builtin");
     if (builtin.os.tag == .linux) {

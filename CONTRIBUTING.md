@@ -40,6 +40,8 @@ docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_t
 
 The version comes from `libdive/runtime/runtime.zig` (`pub const version`). Release tags are `vMAJOR.MINOR.PATCH` and must match it. The release workflow (`.github/workflows/release.yml`) rebuilds, validates and attaches the artifacts to a **draft** release, which a maintainer publishes.
 
+On macOS, `sh packaging/macos/dist.sh` builds a signed `OpenDive.app` into the archive. macOS keeps a user's Accessibility and Screen Recording grants only while each release is signed by the same certificate. Create one once with `sh packaging/macos/signing.sh create <dir outside the repo>`, back it up, and store it as the repository secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`. Locally, export `OPENDIVE_SIGN_IDENTITY` (the certificate SHA-1). Without it, `dist.sh` falls back to an ad-hoc signature and warns.
+
 `dist.sh` builds serially (`-j1`) in a private, empty Zig cache. Parallel compilation and reused cache objects number anonymous constants in the bundled compiler runtime differently, which changes `libopendive.a`. Expect a clean build to take several minutes.
 
 ## Pull requests

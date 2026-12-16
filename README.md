@@ -24,10 +24,11 @@ opendive-update --check                 # exit 0 if current, 10 if update availa
 ~/.local/share/opendive/uninstall.sh
 ```
 
-On macOS, grant Accessibility and Screen Recording permissions first:
+On macOS, OpenDive installs as `OpenDive.app` (in `~/.local/lib/opendive`, with `opendive` on your PATH linking into it), and macOS grants the permissions to **OpenDive**, not to your terminal. `opendive permissions` opens the right System Settings pane, waits while you turn OpenDive on, and continues by itself. You do not need to restart the terminal:
 
 ```sh
-opendive permissions
+opendive permissions          # Accessibility, then Screen Recording
+opendive permissions status   # check without prompting (exit 0 when both are granted)
 opendive doctor
 ```
 
@@ -124,7 +125,7 @@ zig build -Doptimize=ReleaseSafe     # zig-out/bin/opendive, zig-out/lib/*.a, zi
 ./zig-out/bin/opendive doctor
 ```
 
-On macOS (experimental), install Xcode Command Line Tools and run `zig build -Doptimize=ReleaseSafe`, then `opendive permissions` to grant Accessibility and Screen Recording.
+On macOS (experimental), install Xcode Command Line Tools and run `zig build -Doptimize=ReleaseSafe`, then `opendive permissions` to grant Accessibility and Screen Recording. A bare development binary is its own permission identity, and macOS may ask again after each rebuild. Release archives ship a signed `OpenDive.app` (see `packaging/macos/signing.sh`).
 
 To build the release archive reproducibly, run `sh packaging/linux/dist.sh` (see [CONTRIBUTING.md](CONTRIBUTING.md#release-packaging)).
 
@@ -183,6 +184,7 @@ The core engine alone (`libdive.a`, [`dive.h`](libdive/include/dive.h)) is sans-
 - **Conflict-aware human control.** Conflicting human input on the target window, uncertain attribution, emergency cancellation, or any human input during shared foreground control bumps the generation (`DIVE_GEN_TAKEOVER` / `DIVE_GEN_CONFLICT`).
 - **Event-driven observation and honest verification.** On Linux, a monitor thread subscribes to XDamage, SubstructureNotify and PropertyChange events, tracking X11 window IDs, stacking, geometry and damage. The AX worker keeps AT-SPI 2 event subscriptions across up to 8 tracked windows, including modal dialogs. Verification settles as soon as fresh independent evidence arrives, with bounded fallback deadlines.
 - **Linux display backends.** `opendive capabilities` (MCP `opendive_capabilities`, C `odr_capabilities_json`) distinguishes `x11`, `xwayland`, `wayland` and `headless`, and reports XDamage, XComposite, XTest, AT-SPI 2, XDG portals and PipeWire. Control is implemented for X11 and XWayland only.
+- **macOS process identity.** macOS charges privacy permissions to the *responsible* process, which for a command-line tool is the terminal or MCP client that started it. On macOS every command except `version` and `help` re-executes itself once with responsibility disclaimed (`OPENDIVE_RESPONSIBLE=1` marks the child), so the permissions belong to `OpenDive.app` in release installs. The parent is a waiter that holds no state: it shares the terminal and stdio, forwards signals sent by other processes (terminal signals already reach the child through the process group) and exits with the child's status. If the re-exec is unavailable, the command runs in-process as before. The service started by `call` and `desk` inherits the same identity. Release bundles are signed with one long-lived self-signed certificate, so the designated requirement (bundle id plus certificate) and the grants survive updates. `opendive permissions` reads progress from a fresh `permissions status` probe each second for at most 10 minutes, because a running process does not see a new Screen Recording grant. At the end it restarts a running service.
 - **macOS adapter.** A monitor thread lists on-screen application windows from the window server (ids, owners, geometry and stacking need no permission; titles need Screen Recording). It polls with backoff, 250 ms after a change and up to 2 s while the desktop is stable, and lists at once on a map query or an action. Between listings it sleeps on a condition variable. The AX worker snapshots up to 8 windows of the target application (sheets and dialogs included) with one batched attribute read per element, and binds each window to its CGWindowID, so the map, the engine and the monitor share window identity. Keyboard focus comes from accessibility (the system-wide focused application), never from z-order or from the snapshot target. Background keys and text are posted to the owning process only when the target is that process's front window. Background pointer input is refused, and labelled controls use `AXPress` and `AXValue` instead. The takeover tap attributes pointer input to the window under the pointer. Keyboard input stays unattributed, and the engine treats it conservatively.
 - **Perception.** Region capture, XComposite window capture with root-clip fallback, and zlib-compressed PNG encoding, all into caller-owned scratch buffers.
 - **Deterministic core.** A single writer feeds events and monotonic time into caller-owned memory. The core returns commands and deadlines, and all platform calls and transport live in the runtime.
@@ -196,7 +198,7 @@ On Linux, GTK 4 reports window-relative positions, which the runtime converts us
 - **Nothing leaves the machine** unless an API key is configured and a model-assisted task cannot be resolved locally. In that case, the task text, a compact desktop map and **unredacted screenshots** of the main display are sent to the model provider.
 - **MCP clients** receive tool results, including screenshots and the desktop map. Your client may forward them to its own provider.
 - **Nothing is persisted by default.** Procedures are saved only to a path you choose. No logs or telemetry are written.
-- **Permissions.** On Linux, access follows your X11 display and D-Bus session, and there are no prompts. On macOS, the window list (application names, window geometry and stacking) is read without a prompt. Element snapshots, actions and the takeover tap need Accessibility, and screenshots and window titles need Screen Recording.
+- **Permissions.** On Linux, access follows your X11 display and D-Bus session, and there are no prompts. On macOS, the window list (application names, window geometry and stacking) is read without a prompt. Element snapshots, actions and the takeover tap need Accessibility, and screenshots and window titles need Screen Recording. Both are granted to OpenDive itself, not to the terminal or MCP client that launches it, and `opendive permissions` walks you through them.
 - **Safety.** Consequential actions (send, delete, purchase, credentials, system settings) require confirmation. Use `--confirm deny` when no person is present. `open <app>` launches only allowlisted applications.
 
 Full details are in [PRIVACY.md](PRIVACY.md). To report vulnerabilities, see [SECURITY.md](SECURITY.md).

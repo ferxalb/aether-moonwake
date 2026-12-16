@@ -25,7 +25,7 @@ Without an API key (`OPENAI_API_KEY`, or the Keychain on macOS), OpenDive never 
 ## Permissions
 
 - **Linux:** No permission prompt is shown. Access follows your session. Any process that can open your X11 display can capture and control it, and any process on your D-Bus session bus can read the accessibility tree. `opendive permissions` and `opendive doctor` report whether the X11 display and the AT-SPI 2 bus are reachable. Native Wayland sessions without XWayland do not allow global capture or input this way. OpenDive reports their portal and PipeWire status but cannot control them. See the README's [Limitations](README.md#limitations).
-- **macOS (experimental):** Accessibility is required for element snapshots, actions, synthetic input and the takeover tap, and Screen Recording for screenshots and window titles. `opendive permissions` triggers the system prompts. The window list is available without either permission, so `observe` shows windows even before they are granted.
+- **macOS (experimental):** Accessibility is required for element snapshots, actions, synthetic input and the takeover tap, and Screen Recording for screenshots and window titles. Both permissions are granted to OpenDive itself (`OpenDive.app`, bundle id `dev.opendive.agent`), not to the terminal or MCP client that launches it. Granting OpenDive does not extend access to anything else that client runs. `opendive permissions` triggers the system prompts and opens System Settings. `opendive permissions status` checks without prompting. To revoke access, turn OpenDive off in System Settings > Privacy & Security. The window list is available without either permission, so `observe` shows windows even before they are granted.
 
 ## What is stored
 

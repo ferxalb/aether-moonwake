@@ -37,21 +37,15 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
+    case "$1" in --*=*) o="${1%%=*}"; v="${1#*=}"; shift; set -- "$o" "$v" "$@" ;; esac # --opt=value -> --opt value
     case "$1" in
         --channel)        [ $# -ge 2 ] || die "--channel requires a value"; CHANNEL="$2"; CHANNEL_SET=1; shift 2 ;;
-        --channel=*)      CHANNEL="${1#--channel=}"; CHANNEL_SET=1; shift ;;
         --version)        [ $# -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
-        --version=*)      VERSION="${1#--version=}"; shift ;;
         --prefix)         [ $# -ge 2 ] || die "--prefix requires a directory"; PREFIX="$2"; shift 2 ;;
-        --prefix=*)       PREFIX="${1#--prefix=}"; shift ;;
         --arch)           [ $# -ge 2 ] || die "--arch requires a value"; ARCH_OVERRIDE="$2"; shift 2 ;;
-        --arch=*)         ARCH_OVERRIDE="${1#--arch=}"; shift ;;
         --repo)           [ $# -ge 2 ] || die "--repo requires owner/name"; REPO="$2"; REPO_SET=1; shift 2 ;;
-        --repo=*)         REPO="${1#--repo=}"; REPO_SET=1; shift ;;
         --from-archive)   [ $# -ge 2 ] || die "--from-archive requires a path"; FROM_ARCHIVE="$2"; shift 2 ;;
-        --from-archive=*) FROM_ARCHIVE="${1#--from-archive=}"; shift ;;
         --sha256sums)     [ $# -ge 2 ] || die "--sha256sums requires a path"; LOCAL_SUMS="$2"; shift 2 ;;
-        --sha256sums=*)   LOCAL_SUMS="${1#--sha256sums=}"; shift ;;
         --update)         MODE="update"; shift ;;
         --check)          MODE="check"; shift ;;
         --rollback)       MODE="rollback"; shift ;;
@@ -71,17 +65,14 @@ MANIFEST_DIR="$PREFIX/share/opendive"
 MANIFEST="$MANIFEST_DIR/install-manifest.txt"
 META_FILE="$MANIFEST_DIR/install-meta.env"
 ROLLBACK_DIR="$MANIFEST_DIR/.rollback"
+APP_DIR="$PREFIX/lib/opendive/OpenDive.app" # macOS: the binary lives in this bundle; bin/opendive links to it
 INSTALLED_SELF="$MANIFEST_DIR/install.sh"
 
 META_VERSION="" ; META_CHANNEL="" ; META_REPO=""
 load_meta() {
     [ -f "$META_FILE" ] || return 0
     while IFS='=' read -r k v; do
-        case "$k" in
-            VERSION) META_VERSION="$v" ;;
-            CHANNEL) META_CHANNEL="$v" ;;
-            REPO)    META_REPO="$v" ;;
-        esac
+        case "$k" in VERSION) META_VERSION="$v" ;; CHANNEL) META_CHANNEL="$v" ;; REPO) META_REPO="$v" ;; esac
     done < "$META_FILE"
     [ "$CHANNEL_SET" -eq 0 ] && [ -n "$META_CHANNEL" ] && CHANNEL="$META_CHANNEL"
     [ "$REPO_SET" -eq 0 ] && [ -n "$META_REPO" ] && REPO="$META_REPO"
@@ -194,10 +185,23 @@ installed_version() {
     fi
 }
 
+# install_app <src.app>: swap the bundle whole (a partial copy breaks its signature); bin/opendive links into it.
+install_app() {
+    mkdir -p "$(dirname -- "$APP_DIR")" "$PREFIX/bin" && rm -rf -- "$APP_DIR.tmp.$$" "$APP_DIR.old.$$"
+    cp -Rp "$1" "$APP_DIR.tmp.$$" && { xattr -dr com.apple.quarantine "$APP_DIR.tmp.$$" 2>/dev/null || true; }
+    if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "$APP_DIR.old.$$"; fi
+    mv "$APP_DIR.tmp.$$" "$APP_DIR" && rm -rf -- "$APP_DIR.old.$$"
+    ln -sfn "$APP_DIR/Contents/MacOS/opendive" "$PREFIX/bin/opendive.tmp.$$" && mv -f "$PREFIX/bin/opendive.tmp.$$" "$PREFIX/bin/opendive"
+}
+
 restore_rollback_files() {
-    cp "$ROLLBACK_DIR/bin/opendive" "$PREFIX/bin/opendive.tmp.$$"
-    chmod 755 "$PREFIX/bin/opendive.tmp.$$"
-    mv -f "$PREFIX/bin/opendive.tmp.$$" "$PREFIX/bin/opendive"
+    if [ -d "$ROLLBACK_DIR/OpenDive.app" ]; then
+        install_app "$ROLLBACK_DIR/OpenDive.app"
+    else
+        cp "$ROLLBACK_DIR/bin/opendive" "$PREFIX/bin/opendive.tmp.$$" && chmod 755 "$PREFIX/bin/opendive.tmp.$$"
+        mv -f "$PREFIX/bin/opendive.tmp.$$" "$PREFIX/bin/opendive"
+        rm -rf -- "$APP_DIR" # the restored release predates the app bundle
+    fi
     [ -f "$ROLLBACK_DIR/install-manifest.txt" ] && cp "$ROLLBACK_DIR/install-manifest.txt" "$MANIFEST"
     [ -f "$ROLLBACK_DIR/install-meta.env" ] && cp "$ROLLBACK_DIR/install-meta.env" "$META_FILE"
     return 0
@@ -215,6 +219,7 @@ save_rollback() {
     [ -x "$PREFIX/bin/opendive" ] || return 0
     rm -rf "$ROLLBACK_DIR" && mkdir -p "$ROLLBACK_DIR/bin"
     cp "$PREFIX/bin/opendive" "$ROLLBACK_DIR/bin/opendive" && chmod 755 "$ROLLBACK_DIR/bin/opendive"
+    if [ -d "$APP_DIR" ]; then cp -Rp "$APP_DIR" "$ROLLBACK_DIR/OpenDive.app"; fi
     [ -f "$MANIFEST" ] && cp "$MANIFEST" "$ROLLBACK_DIR/install-manifest.txt"
     [ -f "$META_FILE" ] && cp "$META_FILE" "$ROLLBACK_DIR/install-meta.env"
     return 0
@@ -236,11 +241,11 @@ self_update_installer() { # self_update_installer <base_url> <sums_file>
         info "Updated installer script; continuing upgrade..."
         export OPENDIVE_INSTALLER_REEXEC=1
         set -- --prefix "$PREFIX" --channel "$CHANNEL" --repo "$REPO" --update --_reexec
-        [ -n "$VERSION" ] && set -- "$@" --version "$VERSION"
-        [ -n "$ARCH_OVERRIDE" ] && set -- "$@" --arch "$ARCH_OVERRIDE"
-        [ "$FORCE" -eq 1 ] && set -- "$@" --force
-        [ "$QUIET" -eq 1 ] && set -- "$@" --quiet
-        [ "$YES" -eq 1 ] && set -- "$@" --yes
+        if [ -n "$VERSION" ]; then set -- "$@" --version "$VERSION"; fi
+        if [ -n "$ARCH_OVERRIDE" ]; then set -- "$@" --arch "$ARCH_OVERRIDE"; fi
+        if [ "$FORCE" -eq 1 ]; then set -- "$@" --force; fi
+        if [ "$QUIET" -eq 1 ]; then set -- "$@" --quiet; fi
+        if [ "$YES" -eq 1 ]; then set -- "$@" --yes; fi
         exec "$INSTALLED_SELF" "$@"
     fi
 }
@@ -265,11 +270,12 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         printf '%s\n' "$3" >> "$tmp_manifest"
     }
 
-    put 755 bin/opendive "$PREFIX/bin/opendive"
-    [ -f "$src/lib/libopendive.a" ] && put 644 lib/libopendive.a "$PREFIX/lib/libopendive.a"
-    [ -f "$src/lib/libdive.a" ] && put 644 lib/libdive.a "$PREFIX/lib/libdive.a"
-    [ -f "$src/include/opendive.h" ] && put 644 include/opendive.h "$PREFIX/include/opendive.h"
-    [ -f "$src/include/dive.h" ] && put 644 include/dive.h "$PREFIX/include/dive.h"
+    if [ "$OS" = "macos" ] && [ -d "$src/OpenDive.app" ]; then install_app "$src/OpenDive.app"
+        { find "$APP_DIR" -type f | LC_ALL=C sort; printf '%s\n' "$PREFIX/bin/opendive"; } >> "$tmp_manifest"
+    else put 755 bin/opendive "$PREFIX/bin/opendive"; fi
+    for f in lib/libopendive.a lib/libdive.a include/opendive.h include/dive.h; do
+        if [ -f "$src/$f" ]; then put 644 "$f" "$PREFIX/$f"; fi
+    done
     if [ -f "$src/lib/pkgconfig/opendive.pc.in" ]; then
         sed "s|@PREFIX@|$PREFIX|g" "$src/lib/pkgconfig/opendive.pc.in" > "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$"
         chmod 644 "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$"
@@ -300,9 +306,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     chmod 755 "$PREFIX/bin/opendive-update.tmp.$$" && mv -f "$PREFIX/bin/opendive-update.tmp.$$" "$PREFIX/bin/opendive-update"
     printf '%s\n' "$PREFIX/bin/opendive-update" >> "$tmp_manifest"
 
-    if [ "$OS" = "macos" ] && command -v xattr >/dev/null 2>&1; then
-        xattr -d com.apple.quarantine "$PREFIX/bin/opendive" 2>/dev/null || true
-    fi
+    if [ "$OS" = "macos" ]; then xattr -d com.apple.quarantine "$PREFIX/bin/opendive" 2>/dev/null || true; fi
 
     # Post-install smoke test; automatically roll back on upgrade if the new binary fails.
     got_ver=$("$PREFIX/bin/opendive" version 2>/dev/null | awk '{print $2}' || true)
@@ -316,10 +320,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         else
             rm -f "$tmp_manifest"
             warn "installed binary failed smoke test ('opendive version')"
-            if [ -f "$ROLLBACK_DIR/bin/opendive" ]; then
-                warn "restoring previous OpenDive binary..."
-                restore_rollback_files 2>/dev/null || true
-            fi
+            if [ -f "$ROLLBACK_DIR/bin/opendive" ]; then warn "restoring previous OpenDive..."; restore_rollback_files 2>/dev/null || true; fi
             exit 1
         fi
     fi
@@ -363,10 +364,10 @@ post_install_notes() {
     esac
     log ""
     if [ "$OS" = "macos" ]; then
-        log "Next: opendive permissions    (grant Accessibility & Screen Recording)"
+        log "Next: opendive permissions    (guides you through Accessibility & Screen Recording for \"OpenDive\")"
         log "      opendive doctor         (verify display, capture and accessibility)"
         log "      opendive-update         (self-update on the $CHANNEL channel)"
-        [ "$MODE" = "update" ] && log "      (if macOS TCC prompts after an update, re-toggle Accessibility/Screen Recording)"
+        log "      opendive permissions status   (check without prompting)"
     else
         log "Next: opendive doctor"
         log "      opendive-update         (self-update on the $CHANNEL channel)"

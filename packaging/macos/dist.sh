@@ -8,7 +8,7 @@
 # ARCH defaults to the host architecture (arm64 or x86_64). Cross-arch builds use the universal macOS SDK.
 #
 # Produces:
-#   opendive-VERSION-macos-ARCH.tar.gz   binary, static libraries, headers, pkg-config, docs, examples, installer
+#   opendive-VERSION-macos-ARCH.tar.gz   OpenDive.app (signed), static libraries, headers, pkg-config, docs, examples, installer
 #   DEPENDENCIES-macos-ARCH.txt          linked system frameworks and dylibs (otool -L)
 #   SHA256SUMS                           checksums of artifacts in OUTDIR
 set -eu
@@ -57,12 +57,29 @@ export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$WORK/zig-local}"
 mkdir -p "$STAGE/bin" "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/share/doc/opendive" \
     "$STAGE/share/opendive/examples/cli" "$STAGE/share/opendive/examples/mcp" "$STAGE/share/opendive/examples/c"
 
-install -m 755 "$PREFIX/bin/opendive" "$STAGE/bin/opendive"
+# The binary lives in OpenDive.app so macOS grants permissions to "OpenDive" (see libdive/runtime/mac_identity.zig);
+# bin/opendive is a relative link into the bundle.
+APP="$STAGE/OpenDive.app"
+mkdir -p "$APP/Contents/MacOS"
+install -m 755 "$PREFIX/bin/opendive" "$APP/Contents/MacOS/opendive"
+sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/macos/Info.plist.in" > "$APP/Contents/Info.plist"
+chmod 644 "$APP/Contents/Info.plist"
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+ln -s ../OpenDive.app/Contents/MacOS/opendive "$STAGE/bin/opendive"
 
-# Ad-hoc sign the Mach-O binary (required on Apple Silicon so macOS does not SIGKILL it).
-if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - --identifier dev.opendive.cli "$STAGE/bin/opendive"
+# Sign the bundle (a signature is required on Apple Silicon). With OPENDIVE_SIGN_IDENTITY (a certificate SHA-1, see
+# packaging/macos/signing.sh) permissions survive updates; an ad-hoc signature ties them to this exact build.
+if [ -n "${OPENDIVE_SIGN_IDENTITY:-}" ]; then
+    set -- --sign "$OPENDIVE_SIGN_IDENTITY"
+    [ -n "${OPENDIVE_SIGN_KEYCHAIN:-}" ] && set -- "$@" --keychain "$OPENDIVE_SIGN_KEYCHAIN"
+    codesign --force --timestamp=none "$@" "$APP"
+    codesign -d -r- "$APP" 2>&1 | grep -q "certificate leaf = H" \
+        || { echo "dist: signature lacks a certificate requirement" >&2; exit 1; }
+else
+    echo "dist: warning: OPENDIVE_SIGN_IDENTITY unset; ad-hoc signature, macOS will ask for permissions again after each update" >&2
+    codesign --force --sign - "$APP"
 fi
+codesign --verify --strict "$APP"
 
 # Strip local cache paths from static archives for privacy and reproducibility.
 normalize_ar() {
@@ -118,7 +135,7 @@ if leaks >/dev/null 2>&1; then
 fi
 
 # Verify binary architecture and smoke-test when running on the native arch.
-file "$STAGE/bin/opendive"
+file "$APP/Contents/MacOS/opendive"
 if [ "$ARCH" = "$host_arch" ]; then
     "$STAGE/bin/opendive" version | grep -qx "opendive $VERSION" \
         || { echo "dist: staged binary reports wrong version" >&2; exit 1; }
@@ -134,7 +151,7 @@ DEP_FILE="$OUT/DEPENDENCIES-macos-$ARCH.txt"
     echo "OpenDive $VERSION ($NAME) — runtime dependencies"
     echo
     echo "Linked system libraries and frameworks (otool -L):"
-    otool -L "$STAGE/bin/opendive" | sed '1d'
+    otool -L "$APP/Contents/MacOS/opendive" | sed '1d'
     echo
     echo "Permissions: Accessibility and Screen Recording (run 'opendive permissions')."
     echo "Build toolchain: Zig $zv (target=$ZIG_TARGET, ReleaseSafe, -Dstrip=true, -Dcpu=$ZIG_CPU)."
