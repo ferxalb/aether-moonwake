@@ -16,6 +16,7 @@ const dive = @import("dive");
 const sync = @import("sync.zig");
 const mac = @import("platform.zig");
 const net = @import("net.zig");
+const press_seq = @import("press_seq.zig");
 
 const abi = dive.abi;
 const Engine = dive.engine.Engine;
@@ -208,6 +209,8 @@ pub const Runtime = struct {
     inbox: sync.Queue(Msg, 128) = .{},
     threads: [8]?std.Thread = @splat(null),
     running: std.atomic.Value(bool) = .init(true),
+    /// Set by the link thread when the endpoint has no WebSocket mode; requests are then written for HTTP.
+    http_fallback: std.atomic.Value(bool) = .init(false),
 
     // UI events. Overflow: the oldest event is dropped (counted).
     events: [256]Event = undefined,
@@ -297,7 +300,10 @@ pub const Runtime = struct {
     preflight_seq: u32 = 0,
     obs_waiting: bool = false,
     shot_waiting: u8 = 0,
-    fn_actions: [8]struct { action_id: u64, fn_index: u8, what: u8 } = undefined,
+    /// Function-tool actions awaiting an outcome. what: 0 = single press/set_text, 1 = press_elements member at pos.
+    fn_actions: [24]struct { action_id: u64, fn_index: u8, what: u8, pos: u8 } = undefined,
+    press_seqs: [4]press_seq.Seq = @splat(.{}),
+    press_targets: [4][press_seq.max_labels]LabelTarget = undefined,
     n_fn_actions: usize = 0,
     local: LocalCmd = .{},
     confirm_text: [512]u8 = undefined,
@@ -513,6 +519,8 @@ pub const Runtime = struct {
                 \\- This is Linux: use Control (CTRL) shortcuts (e.g. CTRL+S, CTRL+C), not macOS Command.
                 \\- For controls with a clear label or spatial relation (e.g. 'button Open right of Delta'), press_element
                 \\  and set_text resolve locally through the accessibility map without moving the pointer or stealing focus.
+                \\- Press labelled controls (buttons, menu items, tabs) with press_element, or with press_elements listing every
+                \\  label in order (e.g. a sequence of keypad buttons); use pixel clicks only for controls without a usable label.
                 \\- Batch several actions in one computer call whenever you do not need to see the intermediate screen.
                 \\- Every action is validated locally against the live desktop. If an action is reported as not executed
                 \\  (stale, focus changed, declined, unverified), re-plan from the fresh observation; never retry a declined action.
@@ -528,6 +536,7 @@ pub const Runtime = struct {
                 \\- This is macOS: use Command (CMD) shortcuts, not Control. Spotlight is CMD+SPACE.
                 \\- To launch or switch apps call open_app instead of clicking the Dock. For a control with a clear label,
                 \\  press_element is faster and more reliable than a pixel click. set_text replaces a field's text.
+                \\  To press several labelled controls in order, call press_elements once with all labels.
                 \\- Batch several actions in one computer call whenever you do not need to see the intermediate screen
                 \\  (for example: click a field, type text, press ENTER). Each turn costs seconds; fewer turns is faster.
                 \\- Every action is validated locally against the live screen. If an action is reported as not executed
@@ -776,7 +785,7 @@ pub const Runtime = struct {
                 } else if (m.b == 2) {
                     rt.emit(.local_result, if (m.flag) 0 else 1, m.textSlice());
                     if (m.a != 0) rt.emitFinished(if (m.flag) .done else .failed, m.textSlice());
-                } else rt.agent.functionResult(now, @intCast(m.a), m.flag, m.textSlice());
+                } else rt.fnResult(now, @intCast(m.a), m.flag, m.textSlice());
             },
             .provider_event => {
                 const s = m.scratch.?;
@@ -1712,29 +1721,25 @@ pub const Runtime = struct {
             rt.agent.transportError(sync.now(), req_id, true, false, "request buffers busy");
             return;
         };
-        const base_instr = rt.instructions[0..rt.instructions_len];
-        var instr_buf: [8192]u8 = undefined;
-        var final_instr: []const u8 = base_instr;
-        if (base_instr.len + 128 < instr_buf.len) {
+        // The live desktop map changes every turn, so it goes in the turn's input: the instructions and tools stay a
+        // byte-identical prefix that the provider can serve from its prompt cache.
+        const map_head = "Current live desktop map (compact structured observation; prefer press_element/press_elements/set_text over pixel clicks):\n";
+        var ctx_buf: [map_head.len + 4096]u8 = undefined;
+        @memcpy(ctx_buf[0..map_head.len], map_head);
+        var ctx: []const u8 = "";
+        {
             rt.desk_mu.lock();
-            const has_map = rt.desk_s.desk.seq > 0;
-            var map_buf: [1536]u8 = undefined;
-            var bw: dive.resolve.BufWriter = .{ .buf = &map_buf };
-            if (has_map) dive.resolve.contextText(rt.desk_s.desk, .{}, &bw);
-            rt.desk_mu.unlock();
-            if (bw.len > 0) {
-                var instr_w = json.Writer.init(&instr_buf);
-                instr_w.raw(base_instr);
-                instr_w.raw("\nCurrent live desktop map (compact structured observation; prefer press_element/set_text over pixel clicks):\n");
-                instr_w.raw(bw.slice());
-                if (instr_w.ok()) final_instr = instr_w.slice();
-            }
+            defer rt.desk_mu.unlock();
+            var bw: dive.resolve.BufWriter = .{ .buf = ctx_buf[map_head.len..] };
+            if (rt.desk_s.desk.seq > 0) dive.resolve.contextText(rt.desk_s.desk, .{}, &bw);
+            if (bw.len > 0) ctx = ctx_buf[0 .. map_head.len + bw.len];
         }
         var w = json.Writer.init(rt.req_bufs[bi]);
         rt.agent.writeRequest(&w, .{
-            .transport = if (rt.opts.force_http) .http else .websocket,
+            .transport = if (rt.httpTransport()) .http else .websocket,
             .model = rt.opts.model,
-            .instructions = final_instr,
+            .instructions = rt.instructions[0..rt.instructions_len],
+            .context = ctx,
             .reasoning_effort = rt.opts.reasoning_effort,
             .screenshot = .{ .mime = mac.Capturer.default_mime, .bytes = rt.obs_jpeg[0..rt.obs_jpeg_len] },
         });
@@ -1757,8 +1762,12 @@ pub const Runtime = struct {
         rt.link_wake.wake();
     }
 
+    fn httpTransport(rt: *const Runtime) bool {
+        return rt.opts.force_http or rt.http_fallback.load(.acquire);
+    }
+
     fn sendSteer(rt: *Runtime, req_id: u32) void {
-        if (rt.opts.force_http) {
+        if (rt.httpTransport()) {
             // HTTP transport does not support mid-turn steering: immediately trigger clean fallback.
             var s: provider.Scratch = .{};
             s.failure.set("steering requires WebSocket transport");
@@ -1801,64 +1810,120 @@ pub const Runtime = struct {
             @memcpy(j.text[0..n], app[0..n]);
             j.len = @intCast(n);
             rt.emitf(.action, 0, "open_app {s}", .{app});
-            if (!rt.aux_q.push(j)) rt.agent.functionResult(sync.now(), i, false, "busy");
+            if (!rt.aux_q.push(j)) rt.fnResult(sync.now(), i, false, "busy");
             return;
         }
+        if (std.mem.eql(u8, name, "press_elements")) return rt.runPressSequence(i, args);
         if (std.mem.eql(u8, name, "press_element") or std.mem.eql(u8, name, "set_text")) {
             const label = json.str(json.get(args, "label") orelse "\"\"", &sb) orelse "";
-            var target_id: u64 = 0;
-            var target_frame: abi.Rect = .{};
-            var target_win: u64 = rt.ax_copy[rt.lastAxIndex()].window_id;
-            {
-                rt.desk_mu.lock();
-                const dq = dive.resolve.parseQuery(label);
-                const ans = if (!dq.bad) dive.resolve.resolveQuery(rt.desk_s.desk, &dq) else dive.resolve.Answer{ .status = .missing };
-                if (ans.status == .exact or ans.status == .likely) {
-                    if (rt.desk_s.desk.elem(ans.hit.slot)) |el| {
-                        target_id = el.id;
-                        target_frame = el.frame;
-                    }
-                    if (rt.desk_s.desk.win(ans.hit.win)) |wn| target_win = wn.id;
-                }
-                rt.desk_mu.unlock();
-                if (ans.status == .ambiguous) {
-                    rt.agent.functionResult(sync.now(), i, false, "ambiguous control; refine with a spatial relation (e.g. 'button Open right of Delta') or use a pixel action");
-                    return;
-                }
-            }
-            if (target_id == 0) {
-                var matches: [4]dive.elements.Store.Match = undefined;
-                const nm = rt.engine.store.matchQuery(label, &matches);
-                if (nm == 0) {
-                    var tmp: [300]u8 = undefined;
-                    rt.agent.functionResult(sync.now(), i, false, std.fmt.bufPrint(&tmp, "no element labelled \"{s}\" in the tracked windows; use a pixel action", .{label}) catch "not found");
-                    return;
-                }
-                if (nm > 1 and matches[0].exact == 0 and matches[1].score == matches[0].score) {
-                    rt.agent.functionResult(sync.now(), i, false, "ambiguous label; use a pixel action or a more specific label");
-                    return;
-                }
-                target_id = matches[0].id;
-                target_frame = matches[0].frame;
-            }
-            var p: abi.Propose = .{ .target = target_id, .planned_at = rt.engine.seq, .x = target_frame.x + @divTrunc(target_frame.w, 2), .y = target_frame.y + @divTrunc(target_frame.h, 2), .gen = rt.agent.gen, .window_id = target_win };
+            var why: [300]u8 = undefined;
+            const t = switch (rt.resolveLabel(label, &why)) {
+                .ok => |t| t,
+                .fail => |msg| return rt.fnResult(sync.now(), i, false, msg),
+            };
+            var p = t.propose(rt);
             var tb: [300]u8 = undefined;
             if (std.mem.eql(u8, name, "set_text")) {
-                const t = json.str(json.get(args, "text") orelse "\"\"", &tb) orelse "";
+                const txt = json.str(json.get(args, "text") orelse "\"\"", &tb) orelse "";
                 p.kind = abi.ActionKind.set_value;
-                p.text = .{ .ptr = t.ptr, .len = @intCast(@min(t.len, 256)) };
+                p.text = .{ .ptr = txt.ptr, .len = @intCast(@min(txt.len, 256)) };
             } else p.kind = abi.ActionKind.ax_press;
-            p.action_id = rt.local_next_id;
-            rt.local_next_id += 1;
-            if (rt.n_fn_actions < rt.fn_actions.len) {
-                rt.fn_actions[rt.n_fn_actions] = .{ .action_id = p.action_id, .fn_index = i, .what = 0 };
-                rt.n_fn_actions += 1;
-            }
+            rt.trackFnAction(p.action_id, i, 0, 0);
             rt.emitf(.action, 0, "{s} \"{s}\"", .{ name, label });
             rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
             return;
         }
-        rt.agent.functionResult(sync.now(), i, false, "unknown function");
+        rt.fnResult(sync.now(), i, false, "unknown function");
+    }
+
+    const LabelTarget = struct {
+        id: u64,
+        frame: abi.Rect,
+        win: u64,
+
+        fn propose(t: LabelTarget, rt: *Runtime) abi.Propose {
+            const id = rt.local_next_id;
+            rt.local_next_id += 1;
+            return .{ .action_id = id, .target = t.id, .planned_at = rt.engine.seq, .x = t.frame.x + @divTrunc(t.frame.w, 2), .y = t.frame.y + @divTrunc(t.frame.h, 2), .gen = rt.agent.gen, .window_id = t.win };
+        }
+    };
+
+    /// Resolve a control by label: spatial query over the desktop map first, then the label matcher.
+    fn resolveLabel(rt: *Runtime, label: []const u8, why: *[300]u8) union(enum) { ok: LabelTarget, fail: []const u8 } {
+        var t: LabelTarget = .{ .id = 0, .frame = .{}, .win = rt.ax_copy[rt.lastAxIndex()].window_id };
+        {
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            const dq = dive.resolve.parseQuery(label);
+            const ans = if (!dq.bad) dive.resolve.resolveQuery(rt.desk_s.desk, &dq) else dive.resolve.Answer{ .status = .missing };
+            if (ans.status == .ambiguous) return .{ .fail = "ambiguous control; refine with a spatial relation (e.g. 'button Open right of Delta') or use a pixel action" };
+            if (ans.status == .exact or ans.status == .likely) {
+                if (rt.desk_s.desk.elem(ans.hit.slot)) |el| {
+                    t.id = el.id;
+                    t.frame = el.frame;
+                }
+                if (rt.desk_s.desk.win(ans.hit.win)) |wn| t.win = wn.id;
+            }
+        }
+        if (t.id != 0) return .{ .ok = t };
+        var matches: [4]dive.elements.Store.Match = undefined;
+        const nm = rt.engine.store.matchQuery(label, &matches);
+        if (nm == 0) return .{ .fail = std.fmt.bufPrint(why, "no element labelled \"{s}\" in the tracked windows; use a pixel action", .{label}) catch "not found" };
+        if (nm > 1 and matches[0].exact == 0 and matches[1].score == matches[0].score) return .{ .fail = "ambiguous label; use a pixel action or a more specific label" };
+        t.id = matches[0].id;
+        t.frame = matches[0].frame;
+        return .{ .ok = t };
+    }
+
+    /// Hand a function-tool result to the agent and log it, so a run can be audited from the event stream.
+    fn fnResult(rt: *Runtime, now: u64, i: u8, ok: bool, text: []const u8) void {
+        rt.emitf(.status, 0, "result {s}: {s}", .{ if (ok) "ok" else "error", text });
+        rt.agent.functionResult(now, i, ok, text);
+    }
+
+    fn trackFnAction(rt: *Runtime, action_id: u64, fn_index: u8, what: u8, pos: u8) void {
+        if (rt.n_fn_actions == rt.fn_actions.len) return;
+        rt.fn_actions[rt.n_fn_actions] = .{ .action_id = action_id, .fn_index = fn_index, .what = what, .pos = pos };
+        rt.n_fn_actions += 1;
+    }
+
+    /// press_elements: every label is resolved before anything runs (all or nothing), then the presses run one at a
+    /// time and are reported as one function result once the last has an outcome or one is rejected.
+    fn runPressSequence(rt: *Runtime, i: u8, args: []const u8) void {
+        if (i >= rt.press_seqs.len) return rt.fnResult(sync.now(), i, false, "too many function calls in one turn");
+        var bufs: [press_seq.max_labels][press_seq.max_label_len]u8 = undefined;
+        var labels: [press_seq.max_labels][]const u8 = undefined;
+        var targets: [press_seq.max_labels]LabelTarget = undefined;
+        var n: u8 = 0;
+        var it = json.ArrayIter.init(json.get(args, "labels") orelse "[]");
+        while (it.next()) |raw| {
+            if (n == press_seq.max_labels) return rt.fnResult(sync.now(), i, false, "at most 16 labels per call");
+            labels[n] = json.str(raw, &bufs[n]) orelse return rt.fnResult(sync.now(), i, false, "labels must be strings");
+            var why: [300]u8 = undefined;
+            targets[n] = switch (rt.resolveLabel(labels[n], &why)) {
+                .ok => |t| t,
+                .fail => |msg| {
+                    var b: [400]u8 = undefined;
+                    return rt.fnResult(sync.now(), i, false, std.fmt.bufPrint(&b, "nothing pressed: \"{s}\": {s}", .{ labels[n], msg }) catch "nothing pressed");
+                },
+            };
+            n += 1;
+        }
+        if (n == 0) return rt.fnResult(sync.now(), i, false, "no labels");
+        if (rt.n_fn_actions == rt.fn_actions.len) return rt.fnResult(sync.now(), i, false, "busy");
+        rt.press_seqs[i].begin(labels[0..n]);
+        @memcpy(rt.press_targets[i][0..n], targets[0..n]);
+        rt.proposePress(i, 0);
+    }
+
+    /// Propose press `k` of sequence `i`, planned against the current screen.
+    fn proposePress(rt: *Runtime, i: u8, k: u8) void {
+        const seq = &rt.press_seqs[i];
+        var p = rt.press_targets[i][k].propose(rt);
+        p.kind = abi.ActionKind.ax_press;
+        rt.trackFnAction(p.action_id, i, 1, k);
+        rt.emitf(.action, 0, "press_elements[{d}] \"{s}\"", .{ k, seq.labels[k][0..seq.label_lens[k]] });
+        rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
     }
 
     fn queueProposal(rt: *Runtime, p: abi.Propose) void {
@@ -1900,6 +1965,13 @@ pub const Runtime = struct {
                     if (rt.engine.store.get(id)) |el| {
                         // only bind to elements that are not older than the plan's observation (fresh snapshot)
                         if (el.geom_ver <= p.planned_at) p.target = id;
+                    }
+                }
+                // Background-first: a plain click on a pressable control runs as its accessibility press (no pointer,
+                // no focus change, no foreground authorization; verified through AT-SPI state).
+                if (rt.opts.background_first and p.kind == abi.ActionKind.click and p.target != 0) {
+                    if (rt.engine.store.get(p.target)) |el| {
+                        if (dive.press_policy.clickAsPress(el.role, el.flags, p.arg & 0xFFFF, p.arg >> 16)) p.kind = abi.ActionKind.ax_press;
                     }
                 }
             }
@@ -2012,8 +2084,16 @@ pub const Runtime = struct {
             rt.fn_actions[k] = rt.fn_actions[rt.n_fn_actions - 1];
             rt.n_fn_actions -= 1;
             const verified = reason == 0 and detail != abi.EffectDetail.none;
+            if (fa.what == 1 and fa.fn_index < rt.press_seqs.len) {
+                const seq = &rt.press_seqs[fa.fn_index];
+                const done = seq.record(fa.pos, verified, if (reason != 0) rejectName(reason) else null) or
+                    (reason != 0 and seq.abandon());
+                if (!done) return rt.proposePress(fa.fn_index, fa.pos + 1);
+                var b: [256]u8 = undefined;
+                return rt.fnResult(now, fa.fn_index, seq.ok(), seq.summary(&b));
+            }
             const txt: []const u8 = if (reason != 0) rejectName(reason) else if (detail == abi.EffectDetail.none) "unverified: dispatched, but no observable effect confirmed" else "done";
-            rt.agent.functionResult(now, fa.fn_index, verified, txt);
+            rt.fnResult(now, fa.fn_index, verified, txt);
             return;
         }
         if (id >= rt.agent_ids_from) {
@@ -2799,7 +2879,9 @@ pub const Runtime = struct {
             return l.rt.link_current_req.load(.acquire) != l.http_req or !l.rt.running.load(.acquire);
         }
         pub fn onHttpError(l: *Link, status: u16, body: []const u8) void {
-            var m: Msg = .{ .kind = .transport_error, .a = l.http_req, .flag = status == 429 or status >= 500 };
+            // A chained request that reached HTTP after a WebSocket fallback restarts as a fresh chain.
+            const lost = std.mem.indexOf(u8, body, "previous_response_not_found") != null;
+            var m: Msg = .{ .kind = .transport_error, .a = l.http_req, .flag = status == 429 or status >= 500 or lost, .b = @intFromBool(lost) };
             var b: [600]u8 = undefined;
             m.setText(std.fmt.bufPrint(&b, "HTTP {d}: {s}", .{ status, body[0..@min(body.len, 400)] }) catch "HTTP error");
             l.rt.post(m);
@@ -2871,6 +2953,7 @@ pub const Runtime = struct {
             if (e == error.HandshakeFailed and (l.ws.status == 404 or l.ws.status == 400 or l.ws.status == 405)) {
                 // The endpoint does not offer WebSocket mode: fall back to HTTP streaming for this runtime.
                 l.mode = .http;
+                rt.http_fallback.store(true, .release);
                 rt.setStat("transport", 2);
                 rt.emit(.status, 0, "WebSocket mode unavailable; using HTTP streaming.");
             }

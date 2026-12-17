@@ -6,6 +6,7 @@ pub const config = @import("config.zig");
 pub const engine = @import("engine.zig");
 pub const damage = @import("damage.zig");
 pub const elements = @import("elements.zig");
+pub const press_policy = @import("press_policy.zig");
 pub const policy = @import("policy.zig");
 pub const intent = @import("intent.zig");
 pub const context = @import("context.zig");
@@ -207,6 +208,7 @@ pub fn dive_context_summary(e: ?*const Engine, buf: ?[*]u8, cap: usize) callconv
 test {
     _ = @import("damage.zig");
     _ = @import("elements.zig");
+    _ = @import("press_policy.zig");
     _ = @import("policy.zig");
     _ = @import("intent.zig");
     _ = @import("context.zig");

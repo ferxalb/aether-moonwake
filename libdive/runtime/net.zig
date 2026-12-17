@@ -6,6 +6,7 @@
 const std = @import("std");
 const dive = @import("dive");
 const sync = @import("sync.zig");
+const tunnel = @import("net_tunnel.zig");
 const Io = std.Io;
 const http = std.http;
 
@@ -14,23 +15,66 @@ pub const Net = struct {
     threaded: Io.Threaded,
     client: http.Client = undefined,
     proxies_arena: std.heap.ArenaAllocator,
+    /// HTTPS proxy handled by net_tunnel (the pinned client would send the request unencrypted in the tunnel).
+    https_proxy: ?*const http.Client.Proxy = null,
+    no_proxy: []const u8 = "",
 
     pub fn init(n: *Net, gpa: std.mem.Allocator, environ: std.process.Environ) void {
         n.* = .{ .gpa = gpa, .threaded = .init(gpa, .{ .environ = environ }), .proxies_arena = .init(gpa) };
         n.client = .{ .allocator = gpa, .io = n.threaded.io() };
         // A larger read buffer keeps whole provider events in one TLS read.
         n.client.read_buffer_size = 64 * 1024;
-        n.client.write_buffer_size = 64 * 1024;
+        // The pinned TLS client flushes its plaintext buffer as a single record and drops anything beyond one
+        // record, so a buffer larger than a record silently truncates requests over 16 KiB (screenshots).
+        n.client.write_buffer_size = max_write_buffer;
     }
 
     pub fn initProxies(n: *Net, env: *const std.process.Environ.Map) void {
         n.client.initDefaultProxies(n.proxies_arena.allocator(), env) catch {};
+        n.https_proxy = n.client.https_proxy;
+        n.client.https_proxy = null;
+        const np = env.get("NO_PROXY") orelse env.get("no_proxy") orelse "";
+        n.no_proxy = n.proxies_arena.allocator().dupe(u8, np) catch "";
+    }
+
+    /// Connection to use for `uri`, or null to let the client connect directly (or through HTTP_PROXY for plain
+    /// http). https/wss targets go through a verified TLS session inside a CONNECT tunnel when a proxy applies.
+    pub fn connectionFor(n: *Net, uri: std.Uri) tunnel.Error!?*http.Client.Connection {
+        const protocol = http.Client.Protocol.fromUri(uri) orelse return null;
+        var hb: [Io.net.HostName.max_len]u8 = undefined;
+        const host = Io.net.HostName.fromUri(uri, &hb) catch return error.InvalidHostName;
+        const port: u16 = uri.port orelse switch (protocol) {
+            .tls => 443,
+            .plain => 80,
+        };
+        const bypass = tunnel.bypassed(n.no_proxy, host.bytes);
+        switch (protocol) {
+            .tls => {
+                const proxy = n.https_proxy orelse return null;
+                if (bypass) return null;
+                return try tunnel.connect(&n.client, proxy, host.bytes, port);
+            },
+            .plain => {
+                if (!bypass or n.client.http_proxy == null) return null;
+                return n.client.connectTcp(host, port, .plain) catch error.ProxyConnectFailed;
+            },
+        }
+    }
+
+    /// Close a connection obtained from `connectionFor` that never reached a request.
+    pub fn discard(n: *Net, conn: ?*http.Client.Connection) void {
+        const c = conn orelse return;
+        c.closing = true;
+        n.client.connection_pool.release(c, n.io());
     }
 
     pub fn io(n: *Net) Io {
         return n.threaded.io();
     }
 };
+
+/// Largest plaintext write buffer the pinned TLS client flushes without loss: one TLS record.
+pub const max_write_buffer: usize = std.crypto.tls.max_ciphertext_inner_record_len;
 
 pub const Error = error{ ConnectFailed, HandshakeFailed, Unauthorized, RateLimited, ServerError, HttpError, Closed, ProtocolError, Timeout, WriteFailed, ReadFailed, MessageTooLarge };
 
@@ -65,6 +109,11 @@ pub const WebSocket = struct {
         var auth_buf: [512]u8 = undefined;
         const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer}) catch return error.ConnectFailed;
         const uri = std.Uri.parse(url) catch return error.ConnectFailed;
+        const conn = w.net.connectionFor(uri) catch |e| {
+            const t = std.fmt.bufPrint(&w.err_text, "proxy: {s}", .{@errorName(e)}) catch "";
+            w.err_len = t.len;
+            return error.ConnectFailed;
+        };
         const extra = [_]http.Header{
             .{ .name = "Upgrade", .value = "websocket" },
             .{ .name = "Sec-WebSocket-Version", .value = "13" },
@@ -77,7 +126,11 @@ pub const WebSocket = struct {
             .headers = .{ .connection = .{ .override = "Upgrade" }, .accept_encoding = .omit, .user_agent = .{ .override = "opendive/0.4" } },
             // Zig 0.17.1's sendHead never emits privileged_headers, so the token goes in extra_headers (redirects are off).
             .extra_headers = &extra,
-        }) catch return error.ConnectFailed;
+            .connection = conn,
+        }) catch {
+            w.net.discard(conn);
+            return error.ConnectFailed;
+        };
         errdefer w.abort();
         w.req.sendBodiless() catch return error.ConnectFailed;
         var redir: [1024]u8 = undefined;
@@ -213,12 +266,17 @@ pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parse
     var auth_buf: [512]u8 = undefined;
     const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer}) catch return error.ConnectFailed;
     const uri = std.Uri.parse(url) catch return error.ConnectFailed;
+    const conn = net.connectionFor(uri) catch return error.ConnectFailed;
     var req = net.client.request(.POST, uri, .{
+        .connection = conn,
         .redirect_behavior = .not_allowed,
         .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .omit, .user_agent = .{ .override = "opendive/0.4" } },
         // Zig 0.17.1's sendHead never emits privileged_headers, so the token goes in extra_headers (redirects are off).
         .extra_headers = &.{ .{ .name = "Accept", .value = "text/event-stream" }, .{ .name = "Authorization", .value = auth } },
-    }) catch return error.ConnectFailed;
+    }) catch {
+        net.discard(conn);
+        return error.ConnectFailed;
+    };
     defer req.deinit();
     req.transfer_encoding = .{ .content_length = body.len };
     // A stalled stream must not block the link thread forever: reads time out (the agent retries).
@@ -256,4 +314,12 @@ pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parse
 fn setRecvTimeout(fd: std.c.fd_t, seconds: i64) void {
     const tv: std.c.timeval = .{ .sec = @intCast(seconds), .usec = 0 };
     _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(std.c.timeval));
+}
+
+test "TLS write buffer never exceeds one record" {
+    try std.testing.expect(max_write_buffer <= std.crypto.tls.max_ciphertext_inner_record_len);
+}
+
+test {
+    _ = tunnel;
 }

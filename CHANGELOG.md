@@ -15,15 +15,27 @@ All notable changes to OpenDive are documented here. The format follows [Keep a 
 - macOS takeover tap attributes pointer input to the window under the pointer, so human activity in other windows no longer interrupts a background task.
 - `opendive capabilities` on macOS reports the window list, the number of application windows, window title availability and background input support. `opendive bench` reports the window-list cost.
 - `scripts/validate_macos.sh` checks the live desktop map and MCP against a private service socket.
+- `press_elements` function tool: presses several controls by label in one turn. Every label is resolved before anything runs; presses then run one at a time, each planned against the screen the previous one produced, and the result names what was pressed. Measured on a calculator task, Linux x86_64 container under Xvfb, Zig 0.17.1 ReleaseSafe, 3 runs: 2 model turns and 6.1–6.9 s end to end over WebSocket.
+- The desktop map is sent as per-turn input instead of in the instructions, so instructions and tools form a stable, cacheable prefix.
+- Function results appear in the event stream as `status` events (`result ok: …` / `result error: …`).
 
 ### Fixed
 
+- HTTPS through a proxy (`HTTPS_PROXY`) sent requests in plaintext inside the CONNECT tunnel. The runtime now opens the tunnel itself (15 s socket timeouts, `Proxy-Authorization` when set, `NO_PROXY` honoured) and runs TLS over it with certificate verification.
+- TLS request bodies larger than 16 KiB were truncated, so screenshot turns stalled until the timeout. The HTTP client write buffer is now one TLS record, so every flush sends the whole body.
+- `--http` mode failed from the second turn: HTTP requests run with `store=false`, so the provider has no response to continue from. Each HTTP turn is now self-contained (task, local summary, function results as text, current screenshot). A lost WebSocket chain falls back the same way.
+- Linux: the agent's own XTest input was taken for a human takeover. Input the runtime just posted is recognised for 300 ms (estimate) within 2 px and ignored by the takeover monitor. Escape always stops the agent.
+- A chained turn that returns only function results no longer attaches a screenshot outside a computer call, which the provider rejects; the model is told to take a screenshot if it needs one.
+- The desktop map listed hidden menu items with off-screen coordinates, which crowded the visible controls out of the model's context. Off-screen elements and elements outside their window are now left out.
+- In background-first mode a click on a pressable control (button, toggle, menu item, link, tab; not editable or secure) runs as an accessibility press, so it no longer fails the pixel stale check.
+- Linux: the agent cursor overlay showed as a black square because its window had no bounding shape. It is now an anti-aliased pointer with a gradient body, a light outline and a dark rim that stay visible on light and dark backgrounds, a click ripple and a red blocked state. With a compositing manager it uses a 32-bit visual with a soft shadow and translucent ripple; without one it falls back to a shaped window. Frames are rendered once at start-up (about 2 ms at 1x, 9 ms at 2x; measured, Linux x86_64 container, Zig 0.17.1 ReleaseSafe, 20 runs) and kept as server-side pixmaps, so each animation step is one move-and-restack request with no pixel upload. The sprite scales by 2x or 3x on high-density displays. If the X server has no Shape extension the overlay stays off.
 - macOS accessibility windows had hash-derived ids that matched no other window source. They are now CGWindowIDs when the frame matches a window-server window.
 - macOS reported the snapshot target as the focused window, so a background target could appear focused. Focus now comes from the system-wide focused application.
 - macOS checkbox and radio button state was never read (their values are numbers, not strings).
 
 ### Changed
 
+- Linux: the agent cursor overlay is on by default; `OPENDIVE_CURSOR_OVERLAY=0` hides it.
 - The macOS platform adapter is split into modules of at most 450 lines each (`runtime/mac_*.zig`). `runtime/mac.zig` keeps the same interface.
 
 ## [0.0.1.rc-01] — 2026-12-15 — first public Preview Release Candidate
