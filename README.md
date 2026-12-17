@@ -165,9 +165,17 @@ cc desk_query.c -o desk_query $(pkg-config --cflags --libs moonwake)
 
 The core engine alone (`libmoonwake_core.a`, [`moonwake_core.h`](core/include/moonwake_core.h)) is sans-I/O. You allocate `moonwake_memory_size()` bytes, call `moonwake_create`, then alternate `moonwake_feed` and `moonwake_poll`. See [`core/tests/c_abi_test.c`](core/tests/c_abi_test.c).
 
+## OpenAI settings on macOS
+
+Open `Moonwake.app` and choose **OpenAI Settings…** from the moon in the menu bar. Paste your API key into the secure field, choose a model and reasoning level, then click **Save**. A new key replaces the Moonwake entry in Keychain. Leave the field empty to keep the existing key. Saving makes no API request. Use `moonwake key delete` to remove the stored key.
+
+The menu offers GPT-6.3 Astra, GPT-6.2 Sol (default), GPT-6.1 Terra and GPT-6 Luna. Reasoning ranges from `low` (default) through `medium`, `high`, `xhigh` and `max`. Only Terra and Luna accept `none` in the menu. Model access depends on your API project.
+
+Moonwake stores the model and reasoning level in macOS preferences. New CLI, MCP and service processes pick them up at startup. Restart running sessions to apply changes. Explicit `--model` and `--effort` options take priority. `MOONWAKE_MODEL` overrides the saved model and `OPENAI_API_KEY` overrides Keychain.
+
 ## Architecture
 
-On macOS, open `Moonwake.app` in Finder or run `open ~/.local/lib/moonwake/Moonwake.app` after installation to show the menu bar icon. This opens an AppKit menu on the main thread with a Quit action. It starts no automation or capture. CLI and MCP sessions run independently.
+On macOS, open `Moonwake.app` in Finder or run `open ~/.local/lib/moonwake/Moonwake.app` after installation to show the menu bar icon. The main thread runs the AppKit menu for OpenAI settings and Quit. It starts no automation or capture. CLI and MCP sessions run independently.
 
 The `aether-moonwake` project builds the `moonwake` CLI. C clients use `moonwake_core.h` and `moonwake_*` for the core, or `moonwake.h` and `odr_*` for the runtime. Recompile clients against the renamed core symbols. On macOS the new bundle identity requires fresh permissions and uses a separate Keychain service.
 

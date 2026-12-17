@@ -52,7 +52,7 @@ const usage =
     \\  --target-pid PID     restrict accessibility tracking to one process
     \\  --confirm MODE       dialog (default) | deny   (how consequential steps are confirmed)
     \\  --model NAME         model for escalation (default gpt-6.2-sol; env MOONWAKE_MODEL)
-    \\  --effort LEVEL       reasoning effort: none|low|medium|high (default low)
+    \\  --effort LEVEL       reasoning effort: none|low|medium|high|xhigh|max (default low)
     \\  --width PX           screenshot width in model space (default 1280)
     \\  --max-steps N        model turns per task (default 60)
     \\  --http               use HTTP streaming instead of the WebSocket session
@@ -70,8 +70,8 @@ const usage =
 ;
 
 const Flags = struct {
-    model: []const u8 = "gpt-6.2-sol",
-    effort: ?[]const u8 = "low",
+    model: []const u8 = "",
+    effort: ?[]const u8 = "",
     width: u32 = 1280,
     http: bool = false,
     confirm: rtm.ConfirmMode = .dialog,
@@ -90,7 +90,6 @@ const Flags = struct {
 };
 
 pub fn main(init: std.process.Init) u8 {
-    // Runtime storage is allocated once at startup and lives until exit.
     const gpa = std.heap.c_allocator;
     const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 3;
     if (args.len < 2) {
@@ -194,6 +193,7 @@ pub fn main(init: std.process.Init) u8 {
         return 0;
     }
 
+    @import("model_preferences.zig").apply(&f);
     var key_buf: [256]u8 = undefined;
     const key = loadKey(&key_buf);
     const sigset = blockSignals(); // before any runtime thread exists, so all of them inherit the mask
