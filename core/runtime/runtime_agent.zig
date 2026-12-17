@@ -185,7 +185,7 @@ pub fn runFunction(rt: *Runtime, i: u8) void {
     var sb: [256]u8 = undefined;
     if (std.mem.eql(u8, name, "open_app")) {
         const app = json.str(json.get(args, "name") orelse "\"\"", &sb) orelse "";
-        var j: AuxJob = .{ .kind = .open_app, .fn_index = i };
+        var j: AuxJob = .{ .kind = .open_app, .fn_index = i, .gen = moonwake.moonwake_current_gen(rt.engine) };
         const n = @min(app.len, j.text.len);
         @memcpy(j.text[0..n], app[0..n]);
         j.len = @intCast(n);

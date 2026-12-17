@@ -7,7 +7,7 @@ set -u
 ARCHIVE="$1"
 SUMS="${2:-}"
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-WORK=$(mktemp -d)
+WORK=$(cd "$(mktemp -d)" && pwd -P) # install.sh records physical paths: /var/folders is /private/var/folders
 trap 'rm -rf "$WORK"' EXIT INT TERM
 PREFIX="$WORK/prefix"
 NAME=$(basename -- "$ARCHIVE" .tar.gz)

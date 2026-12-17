@@ -173,7 +173,7 @@ M1="$WORK/aether-moonwake-0.0.1.rc-01-macos-x86_64.app.tar.gz"
 M2="$WORK/aether-moonwake-0.0.1.rc-02-macos-x86_64.app.tar.gz"
 make_mock_app_archive "0.0.1.rc-01" "$M1"
 make_mock_app_archive "0.0.1.rc-02" "$M2"
-H="$WORK/home"; mkdir -p "$H"
+H="$(cd "$WORK" && pwd -P)/home"; mkdir -p "$H" # install.sh records physical paths (macOS: /var is /private/var)
 APPS_APP="$H/Applications/Moonwake.app"; LEGACY="$H/.local/lib/moonwake/Moonwake.app"; META="$H/.local/share/moonwake/install-meta.env"
 mac_install() {
     HOME="$H" TEST_OS=Darwin PATH="$WORK/mock:$PATH" MOONWAKE_PREFIX='' MOONWAKE_APP_DIR='' \
@@ -200,7 +200,16 @@ got=$("$H/.local/bin/moonwake" version)
 check "--rollback restores 0.0.1.rc-01 into ~/Applications" $([ "$got" = "moonwake 0.0.1.rc-01" ] && [ -d "$APPS_APP" ]; echo $?) "$got"
 check "--rollback does not recreate the legacy bundle" $([ ! -e "$LEGACY" ]; echo $?)
 check "--rollback keeps APP_DIR in install-meta.env" $(grep -qxF "APP_DIR=$APPS_APP" "$META"; echo $?)
+MANIFEST_H="$H/.local/share/moonwake/install-manifest.txt"
+check "--rollback lists the bundle where it is now" \
+    $(grep -qxF "$APPS_APP/Contents/MacOS/moonwake" "$MANIFEST_H" && ! grep -q "/lib/moonwake/" "$MANIFEST_H"; echo $?)
 
+mac_install --from-archive "$M2" --app-dir "$H/Applications/."
+check "another spelling of the bundle folder keeps the new bundle" \
+    $([ "$("$H/.local/bin/moonwake" version)" = "moonwake 0.0.1.rc-02" ] && [ -d "$APPS_APP" ]; echo $?)
+
+# Records from before a move (an upgrade stopped after relinking): uninstall still follows the link.
+grep -v '^APP_DIR=' "$META" > "$META.tmp" && mv "$META.tmp" "$META"
 HOME="$H" sh "$H/.local/share/moonwake/uninstall.sh" >/dev/null
 check "uninstall removes Moonwake.app from ~/Applications" $([ ! -e "$APPS_APP" ]; echo $?)
 left=$(find "$H/.local" \( -type f -o -type l \) 2>/dev/null || true)
@@ -211,6 +220,24 @@ check "a custom prefix keeps the bundle inside the prefix" \
     $([ -d "$WORK/custom/lib/moonwake/Moonwake.app" ] && [ ! -e "$APPS_APP" ]; echo $?)
 rc=0; mac_install --from-archive "$M2" --app-dir relative/dir 2>/dev/null || rc=$?
 check "a relative --app-dir is rejected" $([ "$rc" -ne 0 ]; echo $?)
+rm -rf "$WORK/custom" "$H/.local" "$H/Applications"
+
+# A link that cannot be replaced fails the install and keeps the bundle bin/moonwake still names.
+mac_install --from-archive "$M1" --app-dir "$H/.local/lib/moonwake"
+grep -v '^APP_DIR=' "$META" > "$META.tmp" && mv "$META.tmp" "$META"
+mkdir -p "$WORK/mock-ln" && printf '#!/bin/sh\nexit 1\n' > "$WORK/mock-ln/ln" && chmod +x "$WORK/mock-ln/ln"
+rc=0; PATH="$WORK/mock-ln:$PATH" mac_install --from-archive "$M2" 2>/dev/null || rc=$?
+check "a failed relink fails the install" $([ "$rc" -ne 0 ]; echo $?)
+check "a failed relink keeps the old bundle working" \
+    $([ "$("$H/.local/bin/moonwake" version)" = "moonwake 0.0.1.rc-01" ] && [ -d "$LEGACY" ]; echo $?)
+rm -rf "$H/.local" "$H/Applications"
+
+# Rolling back to a release without a bundle removes the bundle in use, even with another --app-dir.
+mac_install --from-archive "$A1"
+mac_install --from-archive "$M2"
+mac_install --rollback --app-dir "$WORK/Other"
+check "rollback to a standalone release removes the linked bundle" \
+    $([ ! -e "$APPS_APP" ] && [ ! -L "$H/.local/bin/moonwake" ] && [ "$("$H/.local/bin/moonwake" version)" = "moonwake 0.0.1.rc-01" ]; echo $?)
 
 echo "=== installer test suite: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

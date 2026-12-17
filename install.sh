@@ -194,26 +194,31 @@ linked_app() {
     case "$l" in /*/Moonwake.app/Contents/MacOS/moonwake) printf '%s\n' "${l%/Contents/MacOS/moonwake}" ;; esac
 }
 
+# atomic_copy <mode> <src> <dst>: replace dst in one rename, so a reader never sees a partial file.
+atomic_copy() { cp "$2" "$3.tmp.$$" && chmod "$1" "$3.tmp.$$" && mv -f "$3.tmp.$$" "$3"; }
+
 # install_app <src.app> [old.app]: swap the bundle whole (a partial copy breaks its signature), link it, drop old.app.
+# APP_DIR becomes a physical path first, and old.app is compared physically: "~/Applications/." is the same folder.
 install_app() {
-    old="${2:-}"
-    mkdir -p "$(dirname -- "$APP_DIR")" "$PREFIX/bin" && rm -rf -- "$APP_DIR.tmp.$$" "$APP_DIR.old.$$"
-    cp -Rp "$1" "$APP_DIR.tmp.$$" && { xattr -dr com.apple.quarantine "$APP_DIR.tmp.$$" 2>/dev/null || true; }
+    mkdir -p "$(dirname -- "$APP_DIR")" "$PREFIX/bin" && APP_DIR="$(cd -- "$(dirname -- "$APP_DIR")" && pwd -P)/Moonwake.app" || return 1
+    rm -rf -- "$APP_DIR.tmp.$$" "$APP_DIR.old.$$" && cp -Rp "$1" "$APP_DIR.tmp.$$" || return 1; xattr -dr com.apple.quarantine "$APP_DIR.tmp.$$" 2>/dev/null || true
     if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "$APP_DIR.old.$$"; fi
     mv "$APP_DIR.tmp.$$" "$APP_DIR" && rm -rf -- "$APP_DIR.old.$$"
-    ln -sfn "$APP_DIR/Contents/MacOS/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake"
-    case "$old" in "$APP_DIR"|"") ;; /*/Moonwake.app) rm -rf -- "$old"; rmdir -- "$PREFIX/lib/moonwake" 2>/dev/null || true ;; esac
+    ln -sfn "$APP_DIR/Contents/MacOS/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake" || return 1
+    [ -d "${2:-}" ] && [ "$(cd -- "$2" && pwd -P)" != "$(cd -- "$APP_DIR" && pwd -P)" ] || return 0
+    case "$2" in /*/Moonwake.app) rm -rf -- "$2"; rmdir -- "$PREFIX/lib/moonwake" 2>/dev/null || true ;; esac
 }
 
 restore_rollback_files() {
     if [ -d "$ROLLBACK_DIR/Moonwake.app" ]; then
-        install_app "$ROLLBACK_DIR/Moonwake.app" "$(linked_app)"
-    else
-        cp "$ROLLBACK_DIR/bin/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && chmod 755 "$PREFIX/bin/moonwake.tmp.$$"
-        mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake"
-        rm -rf -- "$APP_DIR" # the restored release predates the app bundle
+        install_app "$ROLLBACK_DIR/Moonwake.app" "$(linked_app)" || return 1
+    else # the restored release predates the app bundle: drop the bundle in use, wherever it is, once replaced
+        cur_app=$(linked_app); atomic_copy 755 "$ROLLBACK_DIR/bin/moonwake" "$PREFIX/bin/moonwake" || return 1
+        if [ -n "$cur_app" ]; then rm -rf -- "$cur_app"; fi
     fi
-    [ -f "$ROLLBACK_DIR/install-manifest.txt" ] && cp "$ROLLBACK_DIR/install-manifest.txt" "$MANIFEST"
+    if [ -f "$ROLLBACK_DIR/install-manifest.txt" ]; then # list the bundle where it is now, not where the snapshot had it
+        a=$(linked_app); { grep -v '/Moonwake\.app/' "$ROLLBACK_DIR/install-manifest.txt" || true; [ -z "$a" ] || find "$a" -type f | LC_ALL=C sort; } > "$MANIFEST"
+    fi
     [ -f "$ROLLBACK_DIR/install-meta.env" ] || return 0
     grep -v '^APP_DIR=' "$ROLLBACK_DIR/install-meta.env" > "$META_FILE" || true # the bundle stays where it is now
     if [ "$(linked_app)" = "$APP_DIR" ]; then printf 'APP_DIR=%s\n' "$APP_DIR" >> "$META_FILE"; fi
@@ -248,8 +253,7 @@ self_update_installer() { # self_update_installer <base_url> <sums_file>
     if http_get "$1/install.sh" "$new_inst"; then
         [ "$(sha256_file "$new_inst")" = "$remote_sum" ] || die "SHA-256 mismatch for remote install.sh"
         mkdir -p "$MANIFEST_DIR"
-        cp "$new_inst" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
-        mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
+        atomic_copy 755 "$new_inst" "$INSTALLED_SELF"
         info "Updated installer script; continuing upgrade..."
         export MOONWAKE_INSTALLER_REEXEC=1 MOONWAKE_VERSION="$VERSION" MOONWAKE_ARCH="$ARCH_OVERRIDE"
         set -- --prefix "$PREFIX" --channel "$CHANNEL" --repo "$REPO" --update --_reexec
@@ -275,7 +279,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
 
     put() {
         mkdir -p "$(dirname -- "$3")"
-        cp "$src/$2" "$3.tmp.$$" && chmod "$1" "$3.tmp.$$" && mv -f "$3.tmp.$$" "$3"
+        atomic_copy "$1" "$src/$2" "$3"
         printf '%s\n' "$3" >> "$tmp_manifest"
     }
 
@@ -301,8 +305,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     if [ -f "$src/install.sh" ]; then
         put 755 install.sh "$INSTALLED_SELF"
     elif [ -f "$0" ] && [ "$(cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")" != "$INSTALLED_SELF" ]; then
-        cp "$0" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
-        mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
+        atomic_copy 755 "$0" "$INSTALLED_SELF"
         printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
     elif [ -f "$INSTALLED_SELF" ]; then
         printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
@@ -318,11 +321,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     # Post-install smoke test; automatically roll back on upgrade if the new binary fails.
     got_ver=$("$PREFIX/bin/moonwake" version 2>/dev/null | awk '{print $2}' || true)
     if [ -z "$got_ver" ]; then
-        missing_libs=""
-        if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-            missing_libs=$(ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
-        fi
-        if [ -n "$missing_libs" ] && [ -f "$src/BUILDINFO" ]; then
+        if [ -n "$(missing_libs)" ] && [ -f "$src/BUILDINFO" ]; then
             got_ver=$(sed -n 's/^version=//p' "$src/BUILDINFO" | head -n 1)
         else
             rm -f "$tmp_manifest"
@@ -351,13 +350,16 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     post_install_notes
 }
 
+# Shared libraries the installed Linux binary cannot find (empty elsewhere or without ldd).
+missing_libs() {
+    if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' '; fi
+}
+
 post_install_notes() {
-    if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-        missing=$(ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
-        if [ -n "$missing" ]; then
-            warn "Missing shared libraries: $missing"
-            log "  Ubuntu/Debian: sudo apt-get install libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
-        fi
+    missing=$(missing_libs)
+    if [ -n "$missing" ]; then
+        warn "Missing shared libraries: $missing"
+        log "  Ubuntu/Debian: sudo apt-get install libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
     fi
     path_line="export PATH=\"$PREFIX/bin:\$PATH\""
     [ "$OS" = "macos" ] && path_line="echo '$path_line' >> ~/.zshrc && source ~/.zshrc"

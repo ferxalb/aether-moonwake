@@ -344,13 +344,15 @@ pub fn auxLoop(rt: *Runtime) void {
             .open_app => {
                 const name = job.text[0..job.len];
                 var rb: [moonwake.app_name.max_name]u8 = undefined;
-                const opened: ?[]const u8 = if (rt.opts.simulate) name else app_launch.open(name, 3 * std.time.ns_per_s, &rb);
+                // Fuzzy matching only for what a person typed: the model names apps itself and gets its exact request.
+                const still: GenCheck = .{ .rt = rt, .gen = job.gen };
+                const opened: ?[]const u8 = if (rt.opts.simulate) name else app_launch.open(name, 3 * std.time.ns_per_s, &rb, job.local, still);
                 const ok = opened != null;
                 // Give the app a moment to take focus before the next observation.
                 if (ok) sync.sleepNs(250 * std.time.ns_per_ms);
                 var m: Msg = .{ .kind = .function_done, .a = job.fn_index, .b = @intFromBool(job.local), .flag = ok };
                 var b: [300]u8 = undefined;
-                m.setText(openedText(&b, opened, name));
+                m.setText(if (opened == null and !still.ok()) "cancelled" else openedText(&b, opened, name));
                 rt.post(m);
             },
             .desk_proc_run => {
