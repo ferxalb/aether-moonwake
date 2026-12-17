@@ -1,0 +1,43 @@
+name: Verify public release
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public assets and install Linux package
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          version=$(sh packaging/release_version.sh)
+          test "$TAG" = "v$version"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          mkdir dist
+          cd dist
+          for asset in SHA256SUMS install.sh; do
+            curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-all-errors "$base/$asset" -o "$asset"
+          done
+          cmp install.sh ../install.sh
+          for target in linux-x86_64 macos-arm64 macos-x86_64; do
+            for asset in "aether-moonwake-$version-$target.tar.gz" "DEPENDENCIES-$target.txt"; do
+              curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-all-errors "$base/$asset" -o "$asset"
+            done
+          done
+          mv SHA256SUMS published
+          cd ..
+          sh packaging/assemble.sh "$version"
+          cmp dist/published dist/SHA256SUMS
+          sh install.sh --repo "$GITHUB_REPOSITORY" --version "$version" --prefix "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test/bin/moonwake" version | grep -Fx "moonwake $version"

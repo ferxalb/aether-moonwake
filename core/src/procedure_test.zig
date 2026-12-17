@@ -289,3 +289,18 @@ test "a step whose target is covered, disabled or consequential is not executed 
     const nx = run.next(d, 41, null);
     try testing.expect(nx == .fail and nx.fail == .target_disabled);
 }
+
+test "procedure: app identity survives X11 and AT-SPI spelling the app name in different case" {
+    var t = try TestDesk.init(.{});
+    defer t.deinit();
+    const d = t.d;
+    const ws: abi.WindowState = .{ .window_id = 9, .pid = 3, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 400, .h = 300 } };
+    const slot = d.updateWindow(0, ws, "Desk B", "Gtk_desk_app").?; // X11 WM_CLASS
+    const recorded = d.wins[slot].app_hash;
+    _ = d.updateWindow(1, ws, "Desk B", "gtk_desk_app").?; // AT-SPI application name
+    try testing.expectEqual(recorded, d.wins[slot].app_hash);
+    try testing.expect(hub_procedure.appPresent(d, recorded));
+    try testing.expect(!hub_procedure.appPresent(d, desk_mod.appHash("mousepad")));
+    // Lowercase names keep the hash they had before case folding, so saved procedures still match.
+    try testing.expectEqual(std.hash.Wyhash.hash(7, "gtk_desk_app"), recorded);
+}

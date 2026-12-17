@@ -38,7 +38,7 @@ docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_t
     ubuntu:24.04 sh /t.sh /dist/aether-moonwake-VERSION-linux-x86_64.tar.gz
 ```
 
-The version comes from `core/runtime/runtime.zig` (`pub const version`). Release tags are `vMAJOR.MINOR.PATCH` and must match it. The release workflow (`.github/workflows/release.yml`) rebuilds, validates and attaches the artifacts to a **draft** release, which a maintainer publishes.
+The release workflow validates pull requests and pushes to main without signing credentials. To rehearse a signed build, run `gh workflow run release.yml --ref BRANCH -f version=VERSION` with the version from `core/runtime/runtime.zig`. Inspect the release-bundle artifact. Only a matching tag push can publish. Preview tags such as `v0.0.1.rc-02` publish immediately. Stable tags such as `v0.0.1` create a draft for manual publication. Public verification downloads every asset and checks installation on Linux.
 
 On macOS, `sh packaging/macos/dist.sh` builds a signed `Moonwake.app` into the archive. macOS keeps a user's Accessibility and Screen Recording grants only while each release is signed by the same certificate. Create one once with `sh packaging/macos/signing.sh create <dir outside the repo>`, back it up, and store it as the repository secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`. Locally, export `MOONWAKE_SIGN_IDENTITY` (the certificate SHA-1). Without it, `dist.sh` falls back to an ad-hoc signature and warns.
 

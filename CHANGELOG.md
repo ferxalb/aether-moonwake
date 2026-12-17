@@ -4,6 +4,11 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+## [0.0.1.rc-02] — Preview
+
+- Renamed the distribution to AETHER Moonwake. See the [migration guide](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive).
+- Require signing credentials for macOS release builds and validate archive names and checksums before publication.
+
 ### Added
 
 - macOS: AETHER Moonwake now has its own permission identity. Release archives ship a signed `Moonwake.app` (installed to `<prefix>/lib/moonwake`, with `bin/moonwake` linking into it), and every command re-executes itself as its own responsible process. Accessibility and Screen Recording are granted to **AETHER Moonwake** instead of the terminal or MCP client that launches it. Releases signed with one self-signed certificate keep the grants across updates (`packaging/macos/signing.sh`, CI secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`).
@@ -86,5 +91,6 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...HEAD
+[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-02...HEAD
+[0.0.1.rc-02]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...v0.0.1.rc-02
 [0.0.1.rc-01]: https://github.com/ferxalb/aether-moonwake/releases/tag/v0.0.1.rc-01

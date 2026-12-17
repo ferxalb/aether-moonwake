@@ -97,12 +97,19 @@ dk 'act press button Open right of Golf' >/dev/null
 out=$(dk "proc stop")
 check "procedure learned from a verified step" $(has "$out" "learned open_golf with 1"; echo $?)
 dk 'act press button Reverse list' >/dev/null
-sleep 0.3
 check "app state: list reversed" $([ "$(state reversed)" = "1" ]; echo $?)
-rm -f "$WORK/state.txt.keep"; cp "$WORK/state.txt" "$WORK/state.txt.keep"
+# Wait for the new AT-SPI layout without replaying a side effect.
+i=0
+while [ "$i" -lt 10 ]; do
+    out=$(dk "resolve button Open right of Golf")
+    has "$out" "ref=e[0-9a-f]" && break
+    i=$((i + 1))
+    sleep 0.1
+done
+check "Golf resolves after reorder" $(has "$out" "ref=e[0-9a-f]"; echo $?)
 out=$(dk "proc run open_golf")
 check "procedure replays on the reordered layout" $(has "$out" "ok steps=1"; echo $?)
-check "app state: Golf opened, nothing else" $([ "$(state opened)" = "Golf," ]; echo $?)
+check "app state: Golf opened, nothing else" $([ "$(state opened)" = "Golf," ] && [ "$(state last)" = "open:Golf" ]; echo $?)
 
 # 6. Parameterized text: the example value is never stored.
 dk "proc record fill" >/dev/null

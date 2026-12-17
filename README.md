@@ -4,7 +4,9 @@ AETHER Moonwake is a headless-first desktop automation engine written in Zig. It
 
 You can use it from the **CLI**, from any **MCP** client, or embed it through a **C ABI**. Local work needs no model and no API key. A model is contacted only for tasks that cannot be resolved locally, and only when you configure a key.
 
-> **Preview (`0.0.1.rc-01`).** Prebuilt binaries are published via GitHub Releases for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, X11/XWayland). Native Wayland without XWayland is not supported for control. This release candidate is not production-ready. See [Limitations](#limitations).
+> **Preview (`0.0.1.rc-02`).** Release builds target GitHub Releases for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, X11/XWayland). Native Wayland without XWayland is not supported for control. This release candidate is not production-ready. See [Limitations](#limitations).
+
+Upgrading from OpenDive? Follow the [migration steps](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive) before switching your CLI or MCP client.
 
 ## Quick install (macOS & Linux, self-updating)
 
@@ -35,8 +37,8 @@ moonwake doctor
 ```sh
 # 1. Or install manually from the release archive:
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf aether-moonwake-0.0.1.rc-01-linux-x86_64.tar.gz
-./aether-moonwake-0.0.1.rc-01-linux-x86_64/install.sh            # installs into ~/.local; prints missing packages, if any
+tar -xzf aether-moonwake-0.0.1.rc-02-linux-x86_64.tar.gz
+./aether-moonwake-0.0.1.rc-02-linux-x86_64/install.sh            # installs into ~/.local; prints missing packages, if any
 export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Run the self-contained demo on a private virtual display (your own desktop is not touched)
@@ -208,7 +210,7 @@ Full details are in [PRIVACY.md](PRIVACY.md). To report vulnerabilities, see [SE
 
 All numbers are *measured* on the Linux x86_64 release build in a Linux x86_64 container: Zig 0.17.1, ReleaseSafe build (microbenchmarks ReleaseFast), Xvfb at 1280x720, Openbox, AT-SPI 2, GTK3. Each comparison uses the frozen baseline commit `4a00bc5`, built the same way in the same container. No model or network was involved, so model-side savings are not measured. These numbers describe this environment only. They are not general performance claims.
 
-| Workload (24 trials; ground truth from the application's own state file) | Baseline `4a00bc5` | Current (`0.0.1.rc-01`) |
+| Workload (24 trials; ground truth from the application's own state file) | Baseline `4a00bc5` | Recorded (`0.0.1.rc-01`) |
 | --- | --- | --- |
 | Unique control: success, latency p50 / p95 / max | 24/24, 191 / 201 / 207 ms | `desk`: 24/24, 118 / 132 / 147 ms |
 | Repeated control by row name: success, wrong target | 3/24 (coincidental), 0 | `desk`: 24/24, 0 |
@@ -241,7 +243,7 @@ DISPLAY=:N moonwake bench --runs 20
 
 ## Validation
 
-The release candidate passed the full Linux suite (`sh core/scripts/validate_linux.sh`): core unit and C ABI tests, runtime tests, WebSocket recovery tests, the GTK3 background-first suite, the desktop-map suite (34/34, GTK3 and Chromium) and the real-application suite (21/21, GTK4, modal dialogs, scrolling, unverified refusal, galculator, mousepad and MCP). It also passed the keyless demo (11/11) and a clean-container installation test from the release archive on Ubuntu 24.04. macOS was not validated for this release. `scripts/validate_macos.sh` exists for macOS hosts.
+RC-01 passed the full Linux suite (`sh core/scripts/validate_linux.sh`): core unit and C ABI tests, runtime tests, WebSocket recovery tests, the GTK3 background-first suite, the desktop-map suite (34/34, GTK3 and Chromium) and the real-application suite (21/21, GTK4, modal dialogs, scrolling, unverified refusal, galculator, mousepad and MCP). It also passed the keyless demo (11/11) and a clean-container installation test from the release archive on Ubuntu 24.04. macOS was not validated for this release. `scripts/validate_macos.sh` exists for macOS hosts.
 
 ## Limitations
 
@@ -251,7 +253,7 @@ The release candidate passed the full Linux suite (`sh core/scripts/validate_lin
 - **Background input is not universal.** Some toolkits ignore synthetic window-targeted X11 events. AETHER Moonwake reports those steps as `Unverified` instead of `Done`, and does not switch to foreground input without your authorization.
 - **Verification is evidence-based, not semantic.** `Done.` means an independent pixel or accessibility change was observed after the action. It does not prove that the change was the one you intended.
 - **Model escalation** uses the OpenAI Responses API only. Screenshots are not redacted. Voice input is macOS-only.
-- **The binary archive** is built for x86_64 with glibc 2.36 or newer. Other architectures must build from source.
+- **The Linux binary archive** is built for x86_64 with glibc 2.36 or newer. Other architectures must build from source.
 - **macOS** builds from the same sources but was not validated for this release. Expect rough edges. Background input covers keys and text only (no background clicks or scrolling), and whether an inactive application accepts them varies, so such steps may end as `Unverified`. Window changes are noticed by polling (up to 2 s late while the desktop is stable). Without Screen Recording, windows have no titles, so `target <text>` matches application names only.
 
 ## Contributing and license

@@ -13,3 +13,6 @@ build
 *.key
 evidence/
 dist/
+
+*.p12
+*.pass
