@@ -77,6 +77,9 @@ Read README.md before editing. Review the affected interfaces and tests first.
 
 ## Process
 
+- **Branches: at most 3, only when asked, none orphaned.** The repository (local and remote) never holds more than 3
+  branches, `main` included. Create, rename, stack or push a branch only when the user asks for it. Every branch
+  other than `main` has an open pull request; delete it locally and remotely as soon as it is merged or abandoned.
 - **CI validates, release releases.** Branch pushes run `ci.yml` only (size limit, symbols, Linux and macOS suites,
   installer tests). `release.yml` runs only on a version tag push or a manual dispatch; never trigger it from commits.
 - Keep changes small. No speculative abstractions: add a trait or interface only when there is a second real implementation.
