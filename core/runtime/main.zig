@@ -45,6 +45,7 @@ const usage =
     \\model-assisted commands (simple intents and trusted procedures still run locally first):
     \\  run [options] "<task>"          perform a task headlessly (exit 0 done, 1 failed, 2 stopped, 3 setup error)
     \\  chat [options]                  interactive session on stdin (--voice: speech, macOS)
+    \\  app                             launch the macOS floating voice assistant & quick settings
     \\  key status|set|delete           API key status (Linux: OPENAI_API_KEY only; macOS: also the Keychain)
     \\
     \\options:
@@ -148,6 +149,7 @@ pub fn main(init: std.process.Init) u8 {
     }
 
     if (eq(cmd, "key")) return keyCmd(&f);
+    if (eq(cmd, "app")) return if (builtin.os.tag == .macos) @import("mac_menu.zig").run() else 3;
     if (eq(cmd, "capabilities")) {
         var cb: [1024]u8 = undefined;
         io.print(1, "{s}\n", .{mac.formatCapabilitiesJson(&cb)});
@@ -409,11 +411,10 @@ fn keyCmd(f: *const Flags) u8 {
         return if (eq(sub, "delete")) 0 else 3;
     }
     if (eq(sub, "set")) {
-        io.print(2, "Paste the OpenAI API key and press Enter (input is read from stdin, not stored in shell history):\n", .{});
+        io.print(2, "Paste the OpenAI API key and press Enter (read from stdin, not shell history):\n", .{});
         var buf: [512]u8 = undefined;
         var r = io.LineReader.init(0, &buf);
-        const line = r.next() orelse return 3;
-        const k = std.mem.trim(u8, line, " \t\r\n");
+        const k = std.mem.trim(u8, r.next() orelse return 3, " \t\r\n");
         if (k.len < 20) {
             io.print(2, "That does not look like an API key.\n", .{});
             return 3;
@@ -422,7 +423,7 @@ fn keyCmd(f: *const Flags) u8 {
             io.print(2, "Keychain write failed.\n", .{});
             return 1;
         }
-        io.print(2, "Saved to the Keychain (shared with the AETHER Moonwake app).\n", .{});
+        io.print(2, "Saved to Keychain (shared with Moonwake.app).\n", .{});
         return 0;
     }
     if (eq(sub, "delete")) {
@@ -443,8 +444,7 @@ fn keyCmd(f: *const Flags) u8 {
 }
 
 test {
-    // Platform adapter tests (pure helpers such as the launch allowlist and text mapping) run with the runtime tests.
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = @import("mac.zig");
-    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig") };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig") };
 }

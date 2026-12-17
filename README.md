@@ -165,17 +165,17 @@ cc desk_query.c -o desk_query $(pkg-config --cflags --libs moonwake)
 
 The core engine alone (`libmoonwake_core.a`, [`moonwake_core.h`](core/include/moonwake_core.h)) is sans-I/O. You allocate `moonwake_memory_size()` bytes, call `moonwake_create`, then alternate `moonwake_feed` and `moonwake_poll`. See [`core/tests/c_abi_test.c`](core/tests/c_abi_test.c).
 
-## OpenAI settings on macOS
+## OpenAI settings & floating voice HUD on macOS
 
-Open `Moonwake.app` and choose **OpenAI Settings…** from the moon in the menu bar. Paste your API key into the secure field, choose a model and reasoning level, then click **Save**. A new key replaces the Moonwake entry in Keychain. Leave the field empty to keep the existing key. Saving makes no API request. Use `moonwake key delete` to remove the stored key.
+Open `Moonwake.app` (or run `moonwake app`) to launch the native macOS floating assistant and menu bar icon.
 
-The menu offers GPT-6.3 Astra, GPT-6.2 Sol (default), GPT-6.1 Terra and GPT-6 Luna. Reasoning ranges from `low` (default) through `medium`, `high`, `xhigh` and `max`. Only Terra and Luna accept `none` in the menu. Model access depends on your API project.
-
-Moonwake stores the model and reasoning level in macOS preferences. New CLI, MCP and service processes pick them up at startup. Restart running sessions to apply changes. Explicit `--model` and `--effort` options take priority. `MOONWAKE_MODEL` overrides the saved model and `OPENAI_API_KEY` overrides Keychain.
+- **Quick API key setup:** If no key is configured yet, or when you choose **OpenAI API Key & Settings…** (`⌘,`) or click the model badge on the floating pill, a native frosted-glass setup panel opens. Click **Paste & Save** to validate and store an `sk-…` key from your clipboard into macOS Keychain in one click, or type into the secure field and press Return. Saving makes no API request. Use **Remove Key** or `moonwake key delete` to remove the stored key.
+- **Latest OpenAI models & variable reasoning:** Choose between GPT-6.2 Sol (default), GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Luna, and adjust reasoning effort from `low` (default) through `medium`, `high`, `xhigh` and `max` (`none` is available for Terra and Luna). You can switch model or reasoning directly from the menu bar submenus or the Quick Setup panel; changes apply immediately to active idle floating sessions and to newly started CLI, MCP and service processes. Explicit `--model` and `--effort` options take priority (`MOONWAKE_MODEL` overrides the saved model and `OPENAI_API_KEY` overrides Keychain).
+- **Voice-first floating HUD with automatic prompt fallback:** The floating HUD starts in voice mode using OpenAI's native `gpt-live-transcribe` streaming transcription session with local energy VAD (no audio is uploaded while silent). If no microphone is detected or microphone access is unavailable, Moonwake automatically opens the floating prompt cursor bar so you can type tasks immediately. All floating windows set `NSWindowSharingNone` so they stay hidden from screen captures.
 
 ## Architecture
 
-On macOS, open `Moonwake.app` in Finder or run `open ~/.local/lib/moonwake/Moonwake.app` after installation to show the menu bar icon. The main thread runs the AppKit menu for OpenAI settings and Quit. It starts no automation or capture. CLI and MCP sessions run independently.
+On macOS, open `Moonwake.app` in Finder, run `open ~/.local/lib/moonwake/Moonwake.app`, or run `moonwake app` to launch the menu bar icon and floating HUD (`mac_menu.zig`, `mac_session.zig`, `mac_float_hud.zig`, `mac_float_bubble.zig`, `mac_settings_panel.zig`). The main thread runs the AppKit UI and polls runtime events on a lightweight timer; automation and capture run only while a floating session is active. CLI and MCP sessions run independently.
 
 The `aether-moonwake` project builds the `moonwake` CLI. C clients use `moonwake_core.h` and `moonwake_*` for the core, or `moonwake.h` and `odr_*` for the runtime. Recompile clients against the renamed core symbols. On macOS the new bundle identity requires fresh permissions and uses a separate Keychain service.
 

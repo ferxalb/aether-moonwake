@@ -44,6 +44,7 @@ pub const requestScreenRecording = system.requestScreenRecording;
 pub const openApp = system.openApp;
 
 pub const Mic = mic.Mic;
+pub const hasInputDevice = mic.hasInputDevice;
 
 pub const Monitor = monitor.Monitor;
 pub const formatCapabilitiesJson = monitor.formatCapabilitiesJson;

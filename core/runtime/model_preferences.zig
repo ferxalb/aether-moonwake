@@ -4,14 +4,52 @@ const cf = @import("cf.zig");
 const Ref = cf.CFStringRef;
 
 pub const models = [_][:0]const u8{ "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna" };
+pub const model_labels = [_][:0]const u8{
+    "GPT-6.2 Sol (Balanced)",
+    "GPT-6.3 Astra (Flagship)",
+    "GPT-6.1 Terra (Fast)",
+    "GPT-6 Luna (Lightweight)",
+};
+pub const model_short = [_][:0]const u8{ "Sol", "Astra", "Terra", "Luna" };
 pub const efforts = [_][:0]const u8{ "low", "medium", "high", "xhigh", "max", "none" };
+pub const effort_labels = [_][:0]const u8{ "Low", "Medium", "High", "XHigh", "Max", "None" };
+
+/// Native OpenAI real-time streaming transcription model (lowest latency, highest accuracy).
+pub const voice_model: [:0]const u8 = "gpt-live-transcribe";
+
 pub const Choice = struct {
     model: usize = 0,
     effort: usize = 0,
 
+    pub fn supportsNone(model_idx: usize) bool {
+        return model_idx >= 2 and model_idx < models.len;
+    }
+
     pub fn valid(self: Choice) bool {
         return self.model < models.len and self.effort < efforts.len and
-            (self.model >= 2 or !std.mem.eql(u8, efforts[self.effort], "none"));
+            (supportsNone(self.model) or !std.mem.eql(u8, efforts[self.effort], "none"));
+    }
+
+    pub fn normalized(self: Choice) Choice {
+        var c = self;
+        if (c.model >= models.len) c.model = 0;
+        if (c.effort >= efforts.len) c.effort = 0;
+        if (!supportsNone(c.model) and std.mem.eql(u8, efforts[c.effort], "none")) c.effort = 0;
+        return c;
+    }
+
+    pub fn effortOption(self: Choice) ?[]const u8 {
+        const c = self.normalized();
+        const e = efforts[c.effort];
+        return if (std.mem.eql(u8, e, "none")) null else e;
+    }
+
+    pub fn badge(self: Choice, out: []u8) [:0]const u8 {
+        if (out.len < 2) return "Sol · low";
+        const c = self.normalized();
+        const s = std.fmt.bufPrint(out[0 .. out.len - 1], "{s} · {s}", .{ model_short[c.model], efforts[c.effort] }) catch return "Sol · low";
+        out[s.len] = 0;
+        return out[0..s.len :0];
     }
 };
 
@@ -112,4 +150,9 @@ test "explicit options override defaults without carrying none to Astra" {
     flags = .{ .effort = "max" };
     resolve(&flags, choice);
     try std.testing.expectEqualStrings("max", flags.effort.?);
+
+    var badge_buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("Astra · low", (Choice{ .model = 1, .effort = 5 }).badge(&badge_buf));
+    try std.testing.expect((Choice{ .model = 3, .effort = 5 }).effortOption() == null);
+    try std.testing.expectEqualStrings("low", (Choice{ .model = 0, .effort = 5 }).effortOption().?);
 }

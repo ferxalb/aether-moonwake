@@ -1,6 +1,43 @@
-//! macOS microphone capture for voice input.
+//! macOS microphone detection and capture for voice input.
 const std = @import("std");
 const cf = @import("cf.zig");
+
+// ------------------------------------------------------------------------------------------------ device probe
+
+const AudioObjectID = u32;
+const AudioObjectPropertyAddress = extern struct {
+    selector: u32,
+    scope: u32,
+    element: u32,
+};
+
+const kAudioObjectSystemObject: AudioObjectID = 1;
+const kAudioObjectUnknown: AudioObjectID = 0;
+const kAudioHardwarePropertyDefaultInputDevice: u32 = 0x64496E20; // 'dIn '
+const kAudioObjectPropertyScopeGlobal: u32 = 0x676C6F62; // 'glob'
+const kAudioObjectPropertyElementMain: u32 = 0;
+
+extern "c" fn AudioObjectGetPropertyData(
+    object_id: AudioObjectID,
+    address: *const AudioObjectPropertyAddress,
+    qualifier_size: u32,
+    qualifier_data: ?*const anyopaque,
+    data_size: *u32,
+    out_data: *anyopaque,
+) i32;
+
+/// Returns true when macOS reports an active default audio input device.
+pub fn hasInputDevice() bool {
+    const addr: AudioObjectPropertyAddress = .{
+        .selector = kAudioHardwarePropertyDefaultInputDevice,
+        .scope = kAudioObjectPropertyScopeGlobal,
+        .element = kAudioObjectPropertyElementMain,
+    };
+    var dev: AudioObjectID = kAudioObjectUnknown;
+    var size: u32 = @sizeOf(AudioObjectID);
+    const st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, null, &size, &dev);
+    return st == 0 and dev != kAudioObjectUnknown;
+}
 
 // ------------------------------------------------------------------------------------------------ microphone
 

@@ -1,177 +1,179 @@
-//! Main-thread AppKit entry point for the Finder-launched bundle.
-const Id = ?*anyopaque;
-const Z = [*:0]const u8;
-extern "c" fn dlopen(path: Z, flags: c_int) Id;
-extern "c" fn objc_getClass(name: Z) Id;
-extern "c" fn sel_registerName(name: Z) Id;
-extern "c" fn objc_msgSend() void;
-extern "c" fn objc_autoreleasePoolPush() Id;
-extern "c" fn objc_autoreleasePoolPop(pool: Id) void;
+//! Main-thread AppKit entry point for the macOS menu bar & floating voice assistant.
+const std = @import("std");
+const objc = @import("mac_objc.zig");
+const prefs = @import("model_preferences.zig");
+const session = @import("mac_session.zig");
 
-fn get(obj: Id, selector: Z) Id {
-    const send: *const fn (Id, Id) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    return send(obj, sel_registerName(selector));
-}
+const Id = objc.Id;
+const Z = objc.Z;
 
-fn set(obj: Id, selector: Z, value: Id) void {
-    const send: *const fn (Id, Id, Id) callconv(.c) void = @ptrCast(&objc_msgSend);
-    send(obj, sel_registerName(selector), value);
-}
+const MenuState = struct {
+    toggle_item: Id = null,
+    model_items: [prefs.models.len]Id = @splat(null),
+    effort_items: [prefs.efforts.len]Id = @splat(null),
+};
 
-fn string(value: Z) Id {
-    const send: *const fn (Id, Id, Z) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    return send(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), value);
-}
+var ui: MenuState = .{};
 
 pub fn run() u8 {
     // Keep AppKit out of headless startup. The framework stays loaded until exit.
-    const rtld_now = 2;
-    _ = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", rtld_now) orelse return 3;
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    const app = get(objc_getClass("NSApplication"), "sharedApplication") orelse return 3;
-    const named: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    const image = named(objc_getClass("NSImage"), sel_registerName("imageNamed:"), string("MoonwakeTemplate")) orelse return 3;
-    const bar = get(objc_getClass("NSStatusBar"), "systemStatusBar");
-    const create: *const fn (Id, Id, f64) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    const square_length = -2.0;
-    const item = create(bar, sel_registerName("statusItemWithLength:"), square_length) orelse return 3;
-    const button = get(item, "button") orelse return 3;
-    set(button, "setImage:", image);
-    set(button, "setToolTip:", string("AETHER Moonwake"));
-    const menu = get(objc_getClass("NSMenu"), "new") orelse return 3;
-    if (!setupSettings(app, menu)) return 3;
-    const quit = menuItem(menu, "Quit Moonwake", "terminate:", "q") orelse return 3;
-    set(quit, "setTarget:", app);
-    set(item, "setMenu:", menu);
-    invoke(app, "run");
+    if (!objc.loadAppKit()) return 3;
+    const pool = objc.objc_autoreleasePoolPush();
+    defer objc.objc_autoreleasePoolPop(pool);
+
+    const app = objc.get(objc.cls("NSApplication"), "sharedApplication") orelse return 3;
+    const bar = objc.get(objc.cls("NSStatusBar"), "systemStatusBar");
+    const create: *const fn (Id, Id, f64) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
+    const square_length: f64 = -2.0;
+    const item = create(bar, objc.sel("statusItemWithLength:"), square_length) orelse return 3;
+    const btn = objc.get(item, "button") orelse return 3;
+
+    const named: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
+    if (named(objc.cls("NSImage"), objc.sel("imageNamed:"), objc.str("MoonwakeTemplate"))) |img| {
+        objc.set(btn, "setImage:", img);
+    } else if (objc.sfSymbol("moon.stars.fill", 15.0, 0.1)) |sym| {
+        objc.setBool(sym, "setTemplate:", true);
+        objc.set(btn, "setImage:", sym);
+    } else {
+        objc.set(btn, "setTitle:", objc.str("☾"));
+    }
+    objc.set(btn, "setToolTip:", objc.str("AETHER Moonwake"));
+
+    if (!session.init(syncMenuState)) return 3;
+
+    const menu = objc.get(objc.cls("NSMenu"), "new") orelse return 3;
+    if (!buildMenus(app, menu)) return 3;
+    objc.set(item, "setMenu:", menu);
+    syncMenuState();
+
+    // Launch floating voice-first HUD (or auto-fallback to floating prompt cursor / key setup).
+    session.startFloating(null);
+
+    objc.invoke(app, "run");
+    session.shutdown();
     return 0;
 }
 
-const std = @import("std");
-const cf = @import("cf.zig");
-const prefs = @import("model_preferences.zig");
-const Action = *const fn (Id, Id, Id) callconv(.c) void;
-extern "c" fn objc_allocateClassPair(base: Id, name: Z, extra: usize) Id;
-extern "c" fn objc_registerClassPair(cls: Id) void;
-extern "c" fn class_addMethod(cls: Id, sel: Id, action: Action, types: Z) u8;
+fn buildMenus(app: Id, menu: Id) bool {
+    const cls_id = objc.objc_allocateClassPair(objc.cls("NSObject"), "MoonwakeMenuTarget", 0) orelse return false;
+    const methods = [_]struct { name: Z, func: objc.Action }{
+        .{ .name = "toggleFloating:", .func = onToggleFloating },
+        .{ .name = "openPrompt:", .func = onOpenPrompt },
+        .{ .name = "showSettings:", .func = onShowSettings },
+        .{ .name = "pickModel:", .func = onPickModel },
+        .{ .name = "pickEffort:", .func = onPickEffort },
+        .{ .name = "quitApp:", .func = onQuit },
+    };
+    for (methods) |m| {
+        if (objc.class_addMethod(cls_id, objc.sel(m.name), m.func, "v@:@") == 0) return false;
+    }
+    objc.objc_registerClassPair(cls_id);
+    const target = objc.get(cls_id, "new") orelse return false;
 
-fn invoke(obj: Id, selector: Z) void {
-    const send: *const fn (Id, Id) callconv(.c) void = @ptrCast(&objc_msgSend);
-    send(obj, sel_registerName(selector));
-}
+    ui.toggle_item = objc.menuItem(menu, "Start Floating Voice", "toggleFloating:", " ") orelse return false;
+    objc.set(ui.toggle_item, "setTarget:", target);
 
-fn number(obj: Id, selector: Z) isize {
-    const send: *const fn (Id, Id) callconv(.c) isize = @ptrCast(&objc_msgSend);
-    return send(obj, sel_registerName(selector));
-}
+    const prompt_item = objc.menuItem(menu, "Open Floating Prompt…", "openPrompt:", "k") orelse return false;
+    objc.set(prompt_item, "setTarget:", target);
 
-fn addButton(alert: Id, title: Z) void {
-    const send: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    _ = send(alert, sel_registerName("addButtonWithTitle:"), string(title));
-}
+    objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
 
-fn menuItem(menu: Id, title: Z, action: Z, shortcut: Z) Id {
-    const add: *const fn (Id, Id, Id, Id, Id) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    return add(menu, sel_registerName("addItemWithTitle:action:keyEquivalent:"), string(title), sel_registerName(action), string(shortcut));
-}
+    // Latest OpenAI Models submenu
+    const model_root = objc.menuItem(menu, "Model (OpenAI)", "", "") orelse return false;
+    const model_sub = objc.get(objc.cls("NSMenu"), "new") orelse return false;
+    for (prefs.model_labels, 0..) |lbl, idx| {
+        const mi = objc.menuItem(model_sub, lbl, "pickModel:", "") orelse return false;
+        objc.set(mi, "setTarget:", target);
+        objc.setInt(mi, "setTag:", @intCast(idx));
+        ui.model_items[idx] = mi;
+    }
+    objc.set(model_root, "setSubmenu:", model_sub);
 
-fn setupSettings(app: Id, menu: Id) bool {
-    const cls = objc_allocateClassPair(objc_getClass("NSObject"), "MoonwakeSettings", 0) orelse return false;
-    if (class_addMethod(cls, sel_registerName("showSettings:"), showSettings, "v@:@") == 0) return false;
-    objc_registerClassPair(cls);
-    const target = get(cls, "new") orelse return false;
-    const item = menuItem(menu, "OpenAI Settings…", "showSettings:", ",") orelse return false;
-    set(item, "setTarget:", target);
-    set(menu, "addItem:", get(objc_getClass("NSMenuItem"), "separatorItem"));
+    // Variable Reasoning Effort submenu
+    const effort_root = objc.menuItem(menu, "Reasoning Effort", "", "") orelse return false;
+    const effort_sub = objc.get(objc.cls("NSMenu"), "new") orelse return false;
+    objc.setBool(effort_sub, "setAutoenablesItems:", false);
+    for (prefs.effort_labels, 0..) |lbl, idx| {
+        const ei = objc.menuItem(effort_sub, lbl, "pickEffort:", "") orelse return false;
+        objc.set(ei, "setTarget:", target);
+        objc.setInt(ei, "setTag:", @intCast(idx));
+        ui.effort_items[idx] = ei;
+    }
+    objc.set(effort_root, "setSubmenu:", effort_sub);
 
-    // A menu-only app has no default Edit menu to route keyboard shortcuts.
-    const main = get(objc_getClass("NSMenu"), "new");
-    const edit = get(objc_getClass("NSMenu"), "new");
-    const root = get(objc_getClass("NSMenuItem"), "new");
-    set(main, "addItem:", root);
-    set(edit, "setTitle:", string("Edit"));
-    set(root, "setSubmenu:", edit);
-    _ = menuItem(edit, "Paste", "paste:", "v");
-    _ = menuItem(edit, "Select All", "selectAll:", "a");
-    set(app, "setMainMenu:", main);
+    objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
+
+    const settings_item = objc.menuItem(menu, "OpenAI API Key & Settings…", "showSettings:", ",") orelse return false;
+    objc.set(settings_item, "setTarget:", target);
+
+    objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
+
+    const quit = objc.menuItem(menu, "Quit Moonwake", "quitApp:", "q") orelse return false;
+    objc.set(quit, "setTarget:", target);
+
+    // Standard Edit menu so Cmd+V / Cmd+C / Cmd+A work in API key and floating prompt fields.
+    const main = objc.get(objc.cls("NSMenu"), "new");
+    const edit = objc.get(objc.cls("NSMenu"), "new");
+    const root = objc.get(objc.cls("NSMenuItem"), "new");
+    objc.set(main, "addItem:", root);
+    objc.set(edit, "setTitle:", objc.str("Edit"));
+    objc.set(root, "setSubmenu:", edit);
+    _ = objc.menuItem(edit, "Cut", "cut:", "x");
+    _ = objc.menuItem(edit, "Copy", "copy:", "c");
+    _ = objc.menuItem(edit, "Paste", "paste:", "v");
+    _ = objc.menuItem(edit, "Select All", "selectAll:", "a");
+    objc.set(app, "setMainMenu:", main);
     return true;
 }
 
-fn view(class: Z, x: f64, y: f64, width: f64, height: f64) Id {
-    const init: *const fn (Id, Id, cf.CGRect) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    const obj = init(get(objc_getClass(class), "alloc"), sel_registerName("initWithFrame:"), .{
-        .origin = .{ .x = x, .y = y },
-        .size = .{ .width = width, .height = height },
-    });
-    return get(obj, "autorelease");
-}
-
-fn row(panel: Id, title: Z, y: f64, control: Id) void {
-    const label = view("NSTextField", 0, y + 2, 100, 22);
-    const flag: *const fn (Id, Id, u8) callconv(.c) void = @ptrCast(&objc_msgSend);
-    for ([_]Z{ "setEditable:", "setBordered:", "setDrawsBackground:" }) |sel| flag(label, sel_registerName(sel), 0);
-    set(label, "setStringValue:", string(title));
-    set(control, "setAccessibilityLabel:", string(title));
-    set(panel, "addSubview:", label);
-    set(panel, "addSubview:", control);
-}
-
-fn popup(y: f64, names: []const [:0]const u8, index: usize) Id {
-    const control = view("NSPopUpButton", 102, y, 228, 28) orelse return null;
-    for (names) |name| set(control, "addItemWithTitle:", string(name));
-    const select: *const fn (Id, Id, isize) callconv(.c) void = @ptrCast(&objc_msgSend);
-    select(control, sel_registerName("selectItemAtIndex:"), @intCast(index));
-    return control;
-}
-
-fn showSettings(_: Id, _: Id, _: Id) callconv(.c) void {
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    invoke(get(objc_getClass("NSApplication"), "sharedApplication"), "activate");
-    const alert = get(objc_getClass("NSAlert"), "new") orelse return;
-    defer invoke(alert, "release");
-    set(alert, "setMessageText:", string("OpenAI Settings"));
-    set(alert, "setInformativeText:", string("Save a new API key in macOS Keychain or leave it blank to keep the current key. Changes apply to new sessions."));
-    const panel = view("NSView", 0, 0, 332, 110) orelse return;
-    const field = view("NSSecureTextField", 104, 80, 224, 24) orelse return;
-    defer set(field, "setStringValue:", string(""));
-    set(field, "setPlaceholderString:", string("sk-…"));
-    row(panel, "API key", 78, field);
-    const choice = prefs.load();
-    const model = popup(40, &prefs.models, choice.model) orelse return;
-    const effort = popup(2, &prefs.efforts, choice.effort) orelse return;
-    row(panel, "Model", 40, model);
-    row(panel, "Reasoning", 2, effort);
-    set(alert, "setAccessoryView:", panel);
-    set(get(alert, "window"), "setInitialFirstResponder:", field);
-    addButton(alert, "Save");
-    addButton(alert, "Cancel");
-    while (number(alert, "runModal") == 1000) {
-        if (saveSettings(field, model, effort)) |message| {
-            set(alert, "setInformativeText:", string(message));
-        } else return;
+fn syncMenuState() void {
+    const choice = prefs.load().normalized();
+    if (ui.toggle_item != null) {
+        const title: Z = if (session.isActive()) "Hide Floating Assistant" else "Start Floating Voice";
+        objc.set(ui.toggle_item, "setTitle:", objc.str(title));
+    }
+    for (ui.model_items, 0..) |mi, idx| {
+        if (mi != null) objc.setInt(mi, "setState:", if (idx == choice.model) 1 else 0);
+    }
+    const allow_none = prefs.Choice.supportsNone(choice.model);
+    for (ui.effort_items, 0..) |ei, idx| {
+        if (ei == null) continue;
+        objc.setInt(ei, "setState:", if (idx == choice.effort) 1 else 0);
+        const is_none = idx == prefs.efforts.len - 1;
+        objc.setBool(ei, "setEnabled:", !is_none or allow_none);
     }
 }
 
-fn saveSettings(field: Id, model: Id, effort: Id) ?Z {
-    const m = number(model, "indexOfSelectedItem");
-    const e = number(effort, "indexOfSelectedItem");
-    if (m < 0 or e < 0) return "Select a model and reasoning level.";
-    const choice: prefs.Choice = .{ .model = @intCast(m), .effort = @intCast(e) };
-    if (!choice.valid()) return "Astra and Sol require at least low reasoning. Only Terra and Luna support none.";
-    const value = get(field, "stringValue") orelse return "Cannot read the API key.";
-    const invalid = "Enter a valid OpenAI key starting with sk- or leave the field empty.";
-    const length = cf.CFStringGetLength(value);
-    if (length > 256) return invalid;
-    if (length > 0) {
-        var buf: [256]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buf);
-        const key = cf.toUtf8(value, &buf);
-        if (key.len != length or !prefs.validKey(key)) return invalid;
-        if (!@import("mac_system.zig").keychainSave("openai_api_key", key)) return "Keychain could not save the key. Check access and try again.";
-        set(field, "setStringValue:", string(""));
-    }
-    if (!prefs.save(choice)) return "Could not save model preferences. Any new key has already been saved.";
-    return null;
+fn onToggleFloating(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.toggleFloating();
+}
+
+fn onOpenPrompt(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.startFloating(.prompt);
+}
+
+fn onShowSettings(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.openSettings();
+}
+
+fn onPickModel(_: Id, _: Id, sender: Id) callconv(.c) void {
+    const idx = objc.getInt(sender, "tag");
+    if (idx < 0 or idx >= prefs.models.len) return;
+    var choice = prefs.load().normalized();
+    choice.model = @intCast(idx);
+    session.applyChoice(choice);
+}
+
+fn onPickEffort(_: Id, _: Id, sender: Id) callconv(.c) void {
+    const idx = objc.getInt(sender, "tag");
+    if (idx < 0 or idx >= prefs.efforts.len) return;
+    var choice = prefs.load().normalized();
+    choice.effort = @intCast(idx);
+    session.applyChoice(choice);
+}
+
+fn onQuit(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.shutdown();
+    const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
+    objc.set(app, "terminate:", null);
 }
