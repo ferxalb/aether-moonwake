@@ -77,6 +77,8 @@ Read README.md before editing. Review the affected interfaces and tests first.
 
 ## Process
 
+- **CI validates, release releases.** Branch pushes run `ci.yml` only (size limit, symbols, Linux and macOS suites,
+  installer tests). `release.yml` runs only on a version tag push or a manual dispatch; never trigger it from commits.
 - Keep changes small. No speculative abstractions: add a trait or interface only when there is a second real implementation.
 - New dependencies need a written reason, a license check (no AGPL in the default build), and a size/latency cost estimate.
 - Perf-sensitive PRs include before/after numbers from `zig build bench` on the matrix classes affected.

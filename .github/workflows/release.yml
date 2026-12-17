@@ -6,9 +6,7 @@
 name: release
 
 on:
-  pull_request:
   push:
-    branches: [main]
     tags: ["v[0-9]*.[0-9]*.[0-9]*"]
   workflow_dispatch:
     inputs:
@@ -66,7 +64,6 @@ jobs:
         run: sh scripts/validate_macos.sh
 
       - name: Import code-signing identity
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         env:
           P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
@@ -92,7 +89,6 @@ jobs:
         run: sh packaging/macos/clean_install_test.sh "dist/aether-moonwake-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.tar.gz" dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
           name: aether-moonwake-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}
           path: |
@@ -123,12 +119,6 @@ jobs:
             libx11-dev libxdamage-dev libxcomposite-dev libxtst-dev libxfixes-dev libatspi2.0-dev zlib1g-dev \
             llvm libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
 
-      - name: Check Zig formatting on changed files
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          git diff --relative --name-only -z --diff-filter=ACMR "$BASE" HEAD -- '*.zig' | sed -z 's|^|./|' | xargs -0 -r zig fmt --check
       - name: Check core symbols
         working-directory: core
         run: sh scripts/check_symbols.sh zig .zig-cache/symcheck
@@ -151,7 +141,6 @@ jobs:
             ubuntu:24.04 sh /t.sh "/dist/aether-moonwake-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz"
 
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
           name: aether-moonwake-${{ needs.prepare.outputs.version }}-linux-x86_64
           path: |
@@ -161,7 +150,6 @@ jobs:
 
   assemble:
     needs: [prepare, macos, linux-x86_64]
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
