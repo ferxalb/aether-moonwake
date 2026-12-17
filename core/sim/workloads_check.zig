@@ -336,4 +336,3 @@ pub fn sample(s: *Sim, i: usize) !void {
     if (!s.noise_tile[i]) try s.m.e3_task.add(s.gpa, v);
     s.world_t[i] = 0;
 }
-

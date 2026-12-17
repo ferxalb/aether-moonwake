@@ -326,4 +326,3 @@ test "async cancel from another thread takes effect at the next call" {
     try testing.expectEqual(abi.GenReason.cancel_async, H.find(c, abi.Cmd.gen_changed).?.u.gen.reason);
     try testing.expectEqual(@as(usize, 0), H.count(c, abi.Cmd.post_input));
 }
-

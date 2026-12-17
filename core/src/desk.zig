@@ -254,7 +254,6 @@ pub const Desk = struct {
 
     // ------------------------------------------------------------------------------------------------ windows
 
-
     // Members implemented in part files; call sites are unchanged.
     pub const findWin = desk_windows.findWin;
     pub const win = desk_windows.win;
@@ -306,7 +305,6 @@ pub fn intersects(a: Rect, b: Rect) bool {
 }
 
 // ------------------------------------------------------------------------------------------------ tests
-
 
 test {
     _ = desk_windows;

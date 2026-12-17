@@ -137,7 +137,7 @@ export fn odr_next_event(h: ?*Handle, timeout_ms: i32, out: ?*Event) i32 {
     const deadline: u64 = if (timeout_ms < 0) std.math.maxInt(u64) else sync.now() + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
     var ev: rtm.Event = undefined;
     if (!x.rt.nextEvent(deadline, &ev)) return 0;
-    o.kind = @intFromEnum(ev.kind);
+    o.kind = @backingInt(ev.kind);
     o.id = ev.id;
     o.t_ns = ev.t_ns;
     o.len = ev.len;

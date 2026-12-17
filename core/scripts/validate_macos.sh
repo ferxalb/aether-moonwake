@@ -9,7 +9,8 @@ cd "$ROOT_DIR"
 echo "=== AETHER Moonwake macOS Validation ==="
 echo "toolchain: $(zig version)"
 
-echo "--- 0. Source file size limit and Linux type-check ---"
+echo "--- 0. Source formatting, file size limit and Linux type-check ---"
+sh scripts/check_fmt.sh
 sh scripts/check_file_lines.sh
 zig build check-linux
 

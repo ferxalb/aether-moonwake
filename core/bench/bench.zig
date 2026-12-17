@@ -338,7 +338,7 @@ pub fn main(init: std.process.Init) !void {
             const same = std.mem.eql(u64, a.dirty, r.dirty) and std.mem.eql(u64, a.seq, r.seq) and a.dirty_count == r.dirty_count;
             const calls = reps * rs.len;
             try b.out.print("{{\"bench\":\"P8_mark_vs_naive_{s}\",\"calls\":{d},\"opt_ns_per_call\":{d:.1},\"ref_ns_per_call\":{d:.1},\"speedup\":{d:.2},\"identical_output\":{}}}\n", .{
-                sz[0], calls, @as(f64, @floatFromInt(t_opt)) / @as(f64, @floatFromInt(calls)), @as(f64, @floatFromInt(t_ref)) / @as(f64, @floatFromInt(calls)),
+                sz[0],                                                           calls, @as(f64, @floatFromInt(t_opt)) / @as(f64, @floatFromInt(calls)), @as(f64, @floatFromInt(t_ref)) / @as(f64, @floatFromInt(calls)),
                 @as(f64, @floatFromInt(t_ref)) / @as(f64, @floatFromInt(t_opt)), same,
             });
             try b.out.flush();
@@ -390,7 +390,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const calls = reps * rs.len;
         try b.out.print("{{\"bench\":\"P8_clearInside_vs_naive\",\"calls\":{d},\"opt_ns_per_call\":{d:.1},\"ref_ns_per_call\":{d:.1},\"speedup\":{d:.2},\"note\":\"equivalence is asserted by the unit test (inputs differ per run here)\"}}\n", .{
-            calls, @as(f64, @floatFromInt(t_opt)) / @as(f64, @floatFromInt(calls)), @as(f64, @floatFromInt(t_ref)) / @as(f64, @floatFromInt(calls)),
+            calls,                                                           @as(f64, @floatFromInt(t_opt)) / @as(f64, @floatFromInt(calls)), @as(f64, @floatFromInt(t_ref)) / @as(f64, @floatFromInt(calls)),
             @as(f64, @floatFromInt(t_ref)) / @as(f64, @floatFromInt(t_opt)),
         });
         try b.out.flush();
@@ -412,7 +412,6 @@ pub fn main(init: std.process.Init) !void {
     // ---------------------------------------------------------------- P6: local desktop map and vision
     try benchDesk(&b, gpa, iters);
 }
-
 
 test {
     _ = bench_desk;

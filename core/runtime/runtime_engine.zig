@@ -36,7 +36,6 @@ const LabelTarget = Runtime.LabelTarget;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-
 pub fn focusedElement(rt: *Runtime) ?u64 {
     const c = &rt.ax_copy[rt.lastAxIndex()];
     for (c.nodes[0..c.n]) |*nd| if (nd.flags & abi.AxFlag.focused != 0 and nd.role != mac.Role.window) return nd.id;
@@ -225,7 +224,6 @@ pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent) void {
         if (!rt.opts.background_first and rt.local.active) rt.finishLocal(false, "Stopped: you took over.");
     }
 }
-
 
 pub fn rejectName(reason: u32) []const u8 {
     return switch (reason) {

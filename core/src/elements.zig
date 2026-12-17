@@ -261,7 +261,6 @@ pub const Store = struct {
         return s.delta(from, &.{});
     }
 
-
     // Members implemented in part files; call sites are unchanged.
     pub const Match = elements_query.Match;
     pub const isInteractiveRole = elements_query.isInteractiveRole;
@@ -336,7 +335,6 @@ const Writer = struct {
 
 // ------------------------------------------------------------------ tests
 pub const testing = std.testing;
-
 
 test {
     _ = elements_query;

@@ -87,4 +87,3 @@ pub const Mic = struct {
         m.tail.store(m.head.load(.acquire), .release);
     }
 };
-

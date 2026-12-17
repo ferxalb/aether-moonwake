@@ -239,7 +239,6 @@ pub fn fingerprint(f: Frame, r: Rect) ?Fingerprint {
     return fp;
 }
 
-
 test {
     _ = vision_match;
     _ = vision_test;

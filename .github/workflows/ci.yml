@@ -1,0 +1,98 @@
+# Continuous integration for every pushed branch commit (pull requests show these checks on their head commit).
+# Validates only: formatting, file size limit, core symbols, unit/runtime/E2E suites and the installer tests.
+# It never builds release archives, signs, uploads artifacts or publishes; that is release.yml, run only by a
+# version tag push or by hand.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch supersedes the running checks.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256_LINUX_X86_64: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  ZIG_SHA256_MACOS_ARM64: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+
+jobs:
+  # Cheap gate first: unformatted or oversized sources fail in about a minute, before the long suites start.
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256_LINUX_X86_64}  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Zig formatting (every file)
+        run: sh core/scripts/check_fmt.sh
+      - name: Source file size limit
+        run: sh core/scripts/check_file_lines.sh
+
+  installer:
+    needs: format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh packaging/test_installer.sh
+
+  linux-x86_64:
+    needs: format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256_LINUX_X86_64}  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libx11-dev libxdamage-dev libxcomposite-dev libxtst-dev libxfixes-dev libatspi2.0-dev zlib1g-dev \
+            llvm libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
+      - name: Check core symbols
+        working-directory: core
+        run: sh scripts/check_symbols.sh zig .zig-cache/symcheck
+      - name: Full Linux validation suite
+        working-directory: core
+        run: sh scripts/validate_linux.sh
+
+  macos-arm64:
+    needs: format
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Native macOS validation suite
+        working-directory: core
+        run: sh scripts/validate_macos.sh

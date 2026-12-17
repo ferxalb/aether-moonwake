@@ -282,4 +282,3 @@ test "untrusted AX (misleading): a struck element's content claims force no pixe
     _ = propose(&h, 1, o0.gen, plan_seq, abi.ActionKind.click, 1040, 715, 9, 0, "");
     try testing.expect(H.find(h.poll(), abi.Cmd.post_input) != null);
 }
-

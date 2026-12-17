@@ -283,9 +283,9 @@ pub const Session = struct {
         } else if (policy.eqlIgnoreCase(verb, "stats")) {
             const st = d.stats;
             w.print("seq={d} windows={d} elements={d} ax_upserts={d} ax_unchanged={d} damage_events={d} node_damage_hits={d} fingerprints={d} refs_issued={d} refs_stale={d} cmds={d} exact={d} likely={d} ambiguous={d} missing={d} suspect={d} stale_refs_rejected={d} procs={d} proc_runs={d} proc_ok={d} proc_refused={d} memory={d}\n", .{
-                d.seq,                   countWins(d),     d.store.count, st.ax_upserts,   st.ax_unchanged, st.damage_events,    st.node_damage_hits, st.fp_computed, st.refs_issued, st.refs_stale,
-                s.n.commands,            s.n.exact,        s.n.likely,    s.n.ambiguous,   s.n.missing,     s.n.suspect,         s.n.stale_refs_rejected,
-                s.store.count(),         s.n.proc_runs,    s.n.proc_ok,   s.n.proc_refused, s.mem_size,
+                d.seq,            countWins(d), d.store.count, st.ax_upserts, st.ax_unchanged, st.damage_events, st.node_damage_hits,     st.fp_computed,  st.refs_issued, st.refs_stale,
+                s.n.commands,     s.n.exact,    s.n.likely,    s.n.ambiguous, s.n.missing,     s.n.suspect,      s.n.stale_refs_rejected, s.store.count(), s.n.proc_runs,  s.n.proc_ok,
+                s.n.proc_refused, s.mem_size,
             });
         } else {
             w.raw("err unrecognized (not a deterministic command; escalate to a model)\n");

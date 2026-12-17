@@ -160,4 +160,3 @@ pub const Msg = struct {
         return m.text[0..m.len];
     }
 };
-

@@ -171,7 +171,7 @@ pub fn makeAnchor(d: *const Desk, slot: u32, frame: ?vision.Frame) ?Anchor {
     a.in_scroll = n.nflags & desk_mod.NodeFlag.in_scroll != 0;
     const nbs = neighbors(d, slot);
     inline for (.{ Dir.left, Dir.right, Dir.above, Dir.below }, 0..) |dir, i| {
-        const nb = nbs[@intFromEnum(dir)];
+        const nb = nbs[@backingInt(dir)];
         a.nbr[i] = nb.hash;
         if (nb.text) a.nbr_text |= @as(u8, 1) << @intCast(i);
     }

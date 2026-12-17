@@ -35,7 +35,7 @@ pub fn executeBatch(a: *Agent) void {
         switch (act.kind) {
             .click, .double_click => {
                 p.kind = if (act.kind == .click) abi.ActionKind.click else abi.ActionKind.double_click;
-                p.arg = @intFromEnum(act.button) | (keys.parseMods(b.mods(act)) << 16);
+                p.arg = @backingInt(act.button) | (keys.parseMods(b.mods(act)) << 16);
             },
             .move => p.kind = abi.ActionKind.move,
             .scroll => {

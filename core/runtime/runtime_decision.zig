@@ -86,7 +86,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
     const now = sync.now();
     switch (m.kind) {
         .wake, .shutdown => {},
-        .submit => rt.onSubmit(m.textSlice(), @enumFromInt(m.a)),
+        .submit => rt.onSubmit(m.textSlice(), @fromBackingInt(@intCast(m.a))),
         .desk_act => rt.onDeskAct(m),
         .cancel, .stop => {
             if (rt.agent.active()) {

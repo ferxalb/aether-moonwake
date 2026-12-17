@@ -243,4 +243,3 @@ pub fn needsConfirm(e: *Engine, a: *const Action) bool {
 }
 
 // ------------------------------------------------------------ poll
-

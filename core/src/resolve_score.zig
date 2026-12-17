@@ -105,7 +105,7 @@ pub fn scoreCandidate(d: *const Desk, a: *const Anchor, slot: u32, now: u64, fra
         const horiz = i < 2;
         const w_match: i32 = if (dup) (if (strong) (if (horiz) 170 else 110) else 20) else (if (strong) 40 else 15);
         const w_miss: i32 = if (dup and strong) (if (horiz) 110 else 60) else if (strong) 20 else 0;
-        const nb = nbs_c[@intFromEnum(dir)];
+        const nb = nbs_c[@backingInt(dir)];
         if (nb.hash == a.nbr[i]) {
             ctx += w_match;
             ev.* |= Evidence.context;
@@ -221,4 +221,3 @@ pub fn relocalize(d: *const Desk, a: *const Anchor, frame: vision.Frame, wslot: 
 }
 
 // ------------------------------------------------------------------------------------------------ queries
-

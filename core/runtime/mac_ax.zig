@@ -26,7 +26,6 @@ const visible = attr.visible;
 const clampI32 = attr.clampI32;
 const focusedApp = attr.focusedApp;
 
-
 /// Bounded snapshot of up to `max_ax_wins` windows of one application (the focused one, or the target set with
 /// `setTarget`). AX IPC blocks on the target app, so every element gets a messaging timeout; a hung app costs at
 /// most that timeout per call and the snapshot is cut at the deadline.
@@ -273,8 +272,8 @@ pub const Ax = struct {
             defer cf.CFRelease(arr);
             const get = struct {
                 fn at(x: cf.CFArrayRef, i: BatchIdx) ?cf.CFTypeRef {
-                    if (cf.CFArrayGetCount(x) <= @intFromEnum(i)) return null;
-                    const v = cf.CFArrayGetValueAtIndex(x, @intFromEnum(i)) orelse return null;
+                    if (cf.CFArrayGetCount(x) <= @backingInt(i)) return null;
+                    const v = cf.CFArrayGetValueAtIndex(x, @backingInt(i)) orelse return null;
                     // Missing attributes come back as AXValue-wrapped errors.
                     if (cf.CFGetTypeID(v) == cf.AXValueGetTypeID() and cf.AXValueGetType(v) == cf.kAXValueAXErrorType) return null;
                     return v;
@@ -382,4 +381,3 @@ pub const Ax = struct {
         return a.window_title[0..a.window_title_len];
     }
 };
-

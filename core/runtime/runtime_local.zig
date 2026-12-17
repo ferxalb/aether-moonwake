@@ -36,7 +36,6 @@ const LabelTarget = Runtime.LabelTarget;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-
 pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: bool) void {
     const arg = text[it.arg_off - @min(it.arg_off, 0) ..][0..0];
     _ = arg;
@@ -49,8 +48,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
     @memcpy(rt.local.query[0..n], payload[0..n]);
     rt.local.query_len = @intCast(n);
     switch (it.kind) {
-        K.help => rt.finishLocal(
-            true,
+        K.help => rt.finishLocal(true,
             \\Local commands (no model, sub-millisecond parse): open <app>, focus <app>, click <query>,
             \\double click <query>, right click <query>, set <field> to <text>, type <text>, press <keys> (e.g. ctrl+s),
             \\scroll up|down [n], find <query>, elements, windows, stop, resume. Anything else goes to the model.
@@ -266,4 +264,3 @@ pub fn resolveLocal(rt: *Runtime) void {
     }
     rt.localPropose(p);
 }
-

@@ -36,7 +36,6 @@ const LabelTarget = Runtime.LabelTarget;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-
 // ============================================================================================ workers
 
 pub fn monitorLoop(rt: *Runtime) void {
@@ -367,4 +366,3 @@ pub fn confirmLoop(rt: *Runtime) void {
         }
     }
 }
-

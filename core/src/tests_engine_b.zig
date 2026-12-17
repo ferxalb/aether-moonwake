@@ -334,4 +334,3 @@ test "sched_noise: the end of a suppressed continuous burst triggers an observat
     try testing.expectEqual(@as(usize, 1), runFor(&h, 600 * ms, 10 * ms)); // burst end: within cont_max + settle
     try testing.expect(h.e.stats.burst_ends >= 1);
 }
-

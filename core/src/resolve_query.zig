@@ -35,13 +35,13 @@ pub const Query = struct {
 };
 
 pub const role_words = [_]struct { w: []const u8, role: u32 }{
-    .{ .w = "button", .role = 2 },       .{ .w = "textfield", .role = 3 },    .{ .w = "field", .role = 3 },
-    .{ .w = "entry", .role = 3 },        .{ .w = "textarea", .role = 4 },     .{ .w = "text", .role = 5 },
-    .{ .w = "label", .role = 5 },        .{ .w = "checkbox", .role = 6 },     .{ .w = "radio", .role = 7 },
-    .{ .w = "combo", .role = 8 },        .{ .w = "menuitem", .role = 9 },     .{ .w = "link", .role = 10 },
-    .{ .w = "tab", .role = 13 },         .{ .w = "listitem", .role = 15 },    .{ .w = "row", .role = 15 },
-    .{ .w = "cell", .role = 16 },        .{ .w = "slider", .role = 17 },      .{ .w = "spinbutton", .role = 18 },
-    .{ .w = "treeitem", .role = 22 },    .{ .w = "window", .role = 1 },
+    .{ .w = "button", .role = 2 },    .{ .w = "textfield", .role = 3 }, .{ .w = "field", .role = 3 },
+    .{ .w = "entry", .role = 3 },     .{ .w = "textarea", .role = 4 },  .{ .w = "text", .role = 5 },
+    .{ .w = "label", .role = 5 },     .{ .w = "checkbox", .role = 6 },  .{ .w = "radio", .role = 7 },
+    .{ .w = "combo", .role = 8 },     .{ .w = "menuitem", .role = 9 },  .{ .w = "link", .role = 10 },
+    .{ .w = "tab", .role = 13 },      .{ .w = "listitem", .role = 15 }, .{ .w = "row", .role = 15 },
+    .{ .w = "cell", .role = 16 },     .{ .w = "slider", .role = 17 },   .{ .w = "spinbutton", .role = 18 },
+    .{ .w = "treeitem", .role = 22 }, .{ .w = "window", .role = 1 },
 };
 
 pub fn isSep(c: u8) bool {
@@ -347,4 +347,3 @@ pub fn runQueryTracked(d: *Desk, q: *const Query, out: []Hit, overflow_tied: *bo
     while (k < count) : (k += 1) out[k].ref = d.makeRef(out[k].slot);
     return count;
 }
-

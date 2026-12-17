@@ -183,7 +183,6 @@ pub const Agent = struct {
 
     // -------------------------------------------------------------------------------------------- inputs
 
-
     // Members implemented in part files; call sites are unchanged.
     pub const start = agent_control.start;
     pub const instruct = agent_control.instruct;
@@ -253,7 +252,6 @@ pub fn actionName(b: *const provider.Batch, index: u8) []const u8 {
 // ------------------------------------------------------------------------------------------------ tests
 
 pub const testing = std.testing;
-
 
 test {
     _ = agent_control;

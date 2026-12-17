@@ -135,7 +135,7 @@ pub const WebSocket = struct {
         w.req.sendBodiless() catch return error.ConnectFailed;
         var redir: [1024]u8 = undefined;
         const resp = w.req.receiveHead(&redir) catch return error.HandshakeFailed;
-        w.status = @intFromEnum(resp.head.status);
+        w.status = @backingInt(resp.head.status);
         if (resp.head.status != .switching_protocols) {
             // Read a bounded error body for diagnostics (never logged with credentials).
             var body_buf: [256]u8 = undefined;
@@ -284,7 +284,7 @@ pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parse
     req.sendBodyComplete(body) catch return error.WriteFailed;
     var redir: [1024]u8 = undefined;
     var resp = req.receiveHead(&redir) catch return error.HandshakeFailed;
-    const st: u16 = @intFromEnum(resp.head.status);
+    const st: u16 = @backingInt(resp.head.status);
     var tbuf: [16 * 1024]u8 = undefined;
     const br = resp.reader(&tbuf);
     if (st != 200) {

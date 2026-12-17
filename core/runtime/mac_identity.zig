@@ -107,7 +107,7 @@ pub fn becomeResponsible(gpa: std.mem.Allocator, argv_in: []const [*:0]const u8)
 fn waitChild(pid: c.pid_t) u8 {
     var status: c_int = 0;
     while (c.waitpid(pid, &status, 0) != pid) {
-        if (c._errno().* != @intFromEnum(c.E.INTR)) return 3;
+        if (c._errno().* != @backingInt(c.E.INTR)) return 3;
     }
     const st: u32 = @bitCast(status);
     const sig: u32 = st & 0x7f;

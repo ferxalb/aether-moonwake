@@ -134,7 +134,7 @@ pub fn deskFeedAx(rt: *Runtime, c: *const AxCopy) void {
     // Drop windows whose process exited.
     for (d.wins, 0..) |*wn, i| {
         if (!wn.live or wn.pid <= 0 or wn.pid == c.pid) continue;
-        if (std.c.kill(wn.pid, @as(std.c.SIG, @enumFromInt(0))) != 0 and std.posix.errno(-1) == .SRCH) d.closeWindow(@intCast(i));
+        if (std.c.kill(wn.pid, @as(std.c.SIG, @fromBackingInt(@intCast(0)))) != 0 and std.posix.errno(-1) == .SRCH) d.closeWindow(@intCast(i));
     }
 }
 

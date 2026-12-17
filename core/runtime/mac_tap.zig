@@ -154,4 +154,3 @@ pub const Tap = struct {
         t.armed.store(on, .release);
     }
 };
-

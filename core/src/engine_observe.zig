@@ -197,4 +197,3 @@ pub fn planExecuting(e: *const Engine) bool {
     if (e.act_len == 0) return false;
     return e.actions[e.act_head].state != .awaiting_confirm;
 }
-

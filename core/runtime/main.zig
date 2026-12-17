@@ -296,7 +296,7 @@ fn signalThread(set_in: std.c.sigset_t) void {
     while (true) {
         var sig: c_int = 0;
         if (std.c.sigwait(&set, &sig) != 0) continue;
-        if (sig == @intFromEnum(std.c.SIG.TERM) or sig_count.fetchAdd(1, .monotonic) >= 1) std.c._exit(130);
+        if (sig == @backingInt(std.c.SIG.TERM) or sig_count.fetchAdd(1, .monotonic) >= 1) std.c._exit(130);
         if (sig_rt) |rt| rt.stop();
     }
 }
@@ -323,7 +323,7 @@ fn printEvent(ev: *const rtm.Event, f: *const Flags, t0: u64) void {
         .assistant_delta, .transcript_partial, .speech => return,
         .usage => io.print(2, "  [{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
         .assistant, .local_result => io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
-        .finished => if (ev.id != @intFromEnum(moonwake.agent.Outcome.done)) io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
+        .finished => if (ev.id != @backingInt(moonwake.agent.Outcome.done)) io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
         .confirm_request => io.print(2, "[{d:7.2}s] CONFIRM? {s}\n", .{ t, ev.textSlice() }),
         else => io.print(2, "[{d:7.2}s] {s}: {s}\n", .{ t, @tagName(ev.kind), ev.textSlice() }),
     }
@@ -339,7 +339,7 @@ fn printUntilFinished(rt: *rtm.Runtime, f: *const Flags, local: bool) u8 {
         }
         if (ev.kind == .finished) {
             if (!f.json_out) printStats(rt);
-            return switch (@as(moonwake.agent.Outcome, @enumFromInt(ev.id))) {
+            return switch (@as(moonwake.agent.Outcome, @fromBackingInt(@intCast(ev.id)))) {
                 .done => 0,
                 .failed => 1,
                 .stopped => 2,
