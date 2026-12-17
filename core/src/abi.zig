@@ -3,6 +3,54 @@
 //! Rules: only extern structs and explicit-width integers. Discriminants are raw u32 (never Zig enums) so that
 //! out-of-range values coming from C are representable and rejected instead of being undefined behavior.
 
+const abi_events = @import("abi_events.zig");
+const abi_commands = @import("abi_commands.zig");
+pub const Ev = abi_events.Ev;
+pub const FrameStatus = abi_events.FrameStatus;
+pub const Frame = abi_events.Frame;
+pub const AxFlag = abi_events.AxFlag;
+pub const AxUpsert = abi_events.AxUpsert;
+pub const AxId = abi_events.AxId;
+pub const UserInputFlag = abi_events.UserInputFlag;
+pub const UserInput = abi_events.UserInput;
+pub const ActionKind = abi_events.ActionKind;
+pub const Propose = abi_events.Propose;
+pub const Result = abi_events.Result;
+pub const Confirm = abi_events.Confirm;
+pub const Ack = abi_events.Ack;
+pub const ObsReq = abi_events.ObsReq;
+pub const Request = abi_events.Request;
+pub const Session = abi_events.Session;
+pub const InterestMode = abi_events.InterestMode;
+pub const Interest = abi_events.Interest;
+pub const Focus = abi_events.Focus;
+pub const SpeechOnset = abi_events.SpeechOnset;
+pub const Correction = abi_events.Correction;
+pub const ProviderCapFlag = abi_events.ProviderCapFlag;
+pub const ProviderCaps = abi_events.ProviderCaps;
+pub const WindowFlag = abi_events.WindowFlag;
+pub const WindowState = abi_events.WindowState;
+pub const ForegroundAuth = abi_events.ForegroundAuth;
+pub const EventPayload = abi_events.EventPayload;
+pub const Event = abi_events.Event;
+pub const Cmd = abi_commands.Cmd;
+pub const ObsKind = abi_commands.ObsKind;
+pub const RejectReason = abi_commands.RejectReason;
+pub const EffectDetail = abi_commands.EffectDetail;
+pub const GenReason = abi_commands.GenReason;
+pub const CursorInteraction = abi_commands.CursorInteraction;
+pub const ExecLane = abi_commands.ExecLane;
+pub const CursorState = abi_commands.CursorState;
+pub const max_obs_rects = abi_commands.max_obs_rects;
+pub const Post = abi_commands.Post;
+pub const Observe = abi_commands.Observe;
+pub const Reject = abi_commands.Reject;
+pub const Capture = abi_commands.Capture;
+pub const GenChanged = abi_commands.GenChanged;
+pub const CommandPayload = abi_commands.CommandPayload;
+pub const Command = abi_commands.Command;
+pub const Stats = abi_commands.Stats;
+pub const stats_size_v1 = abi_commands.stats_size_v1;
 pub const abi_version: u32 = 1;
 
 pub const Status = enum(c_int) {
@@ -137,460 +185,8 @@ pub const ConfigFlag = struct {
 
 // ---------------------------------------------------------------- events (host -> engine)
 
-pub const Ev = struct {
-    pub const frame: u32 = 1;
-    pub const ax_upsert: u32 = 2;
-    pub const ax_remove: u32 = 3;
-    pub const ax_reset: u32 = 4;
-    pub const user_input: u32 = 5;
-    pub const resume_agent: u32 = 6;
-    pub const action_propose: u32 = 7;
-    pub const action_result: u32 = 8;
-    pub const confirm: u32 = 9;
-    pub const obs_ack: u32 = 10;
-    pub const obs_request: u32 = 11;
-    pub const cancel: u32 = 12;
-    pub const session: u32 = 13;
-    /// Task-aware observation selection: the host or model marks regions/elements as watched (changes
-    /// there are observed within two capture frames) or ignored (changes there wait like noise).
-    pub const interest: u32 = 14;
-    /// focused application/window identity (snapshot-bound focus precondition).
-    pub const focus: u32 = 15;
-    /// voice VAD speech onset (barge-in: stops audio & cancels model response without stopping actions).
-    pub const speech_onset: u32 = 16;
-    /// live conversational correction while working (bumps gen, marks obsolete turns, requests observation).
-    pub const correction: u32 = 17;
-    /// provider capability negotiation (adjusts patch_px, token budget, and vision mode dynamically).
-    pub const provider_caps: u32 = 18;
-    /// tracked window geometry/visibility/occlusion update for background targeting and coordinate transforms.
-    pub const window_state: u32 = 19;
-    /// explicit foreground/global-input authorization grant or revocation.
-    pub const foreground_auth: u32 = 20;
-};
 
-pub const FrameStatus = struct {
-    pub const complete: u32 = 0;
-    pub const idle: u32 = 1;
-    pub const blank: u32 = 2;
-    pub const started: u32 = 3;
-    pub const suspended: u32 = 4;
-    pub const stopped: u32 = 5;
-};
-
-pub const Frame = extern struct {
-    status: u32 = FrameStatus.complete,
-    n_rects: u32 = 0,
-    rects: ?[*]const Rect = null,
-};
-
-pub const AxFlag = struct {
-    /// The element's label/value fully describe its pixels (text fields, labels). Damage inside its frame is
-    /// subsumed by the semantic delta.
-    pub const authoritative: u32 = 1 << 0;
-    pub const secure: u32 = 1 << 1;
-    pub const focused: u32 = 1 << 2;
-    pub const enabled: u32 = 1 << 3;
-    // Additive state bits (ignored by revision-1 consumers).
-    pub const showing: u32 = 1 << 4;
-    pub const checked: u32 = 1 << 5;
-    pub const selected: u32 = 1 << 6;
-    pub const expanded: u32 = 1 << 7;
-    pub const editable: u32 = 1 << 8;
-    pub const has_action: u32 = 1 << 9;
-    pub const focusable: u32 = 1 << 10;
-    pub const modal: u32 = 1 << 11;
-    pub const offscreen: u32 = 1 << 12;
-};
-
-pub const AxUpsert = extern struct {
-    id: u64 = 0,
-    parent: u64 = 0,
-    role: u32 = 0,
-    flags: u32 = 0,
-    frame: Rect = .{},
-    label: Bytes = .{},
-    value: Bytes = .{},
-};
-
-pub const AxId = extern struct {
-    id: u64 = 0,
-};
-
-pub const UserInputFlag = struct {
-    /// Emergency cancellation (e.g. kill-switch / double Escape): always preempts all lanes.
-    pub const emergency: u32 = 1 << 0;
-    pub const keyboard: u32 = 1 << 1;
-    pub const pointer: u32 = 1 << 2;
-    pub const click: u32 = 1 << 3;
-};
-
-pub const UserInput = extern struct {
-    device: u32 = 0,
-    flags: u32 = 0,
-    x: i32 = 0,
-    y: i32 = 0,
-    pid: i32 = 0,
-    _pad2: u32 = 0,
-    window_id: u64 = 0,
-};
-
-pub const ActionKind = struct {
-    pub const click: u32 = 1;
-    pub const double_click: u32 = 2;
-    pub const type_text: u32 = 3;
-    pub const key: u32 = 4;
-    pub const scroll: u32 = 5;
-    /// move: pointer only (not spatially validated, never confirmed).
-    pub const move: u32 = 6;
-    /// drag from (x, y) to arg = (u32(x2) << 16) | u32(y2), model pixels (16 bits each).
-    pub const drag: u32 = 7;
-    /// press the accessibility element `target` (AXPress); x, y = its center for verification and overlay.
-    pub const ax_press: u32 = 8;
-    /// replace the value of the accessibility element `target` with `text` (posted whole, not sliced).
-    pub const set_value: u32 = 9;
-    /// window-targeted background click (no physical cursor movement, no focus theft).
-    pub const bg_click: u32 = 10;
-    /// window-targeted background double click.
-    pub const bg_double_click: u32 = 11;
-    /// window-targeted background scroll.
-    pub const bg_scroll: u32 = 12;
-    /// window-targeted background text input.
-    pub const bg_type: u32 = 13;
-    /// window-targeted background key event.
-    pub const bg_key: u32 = 14;
-    pub const max: u32 = 14;
-};
-
-pub const Propose = extern struct {
-    action_id: u64 = 0,
-    planned_at: u64 = 0,
-    target: u64 = 0,
-    gen: u32 = 0,
-    kind: u32 = 0,
-    x: i32 = 0,
-    y: i32 = 0,
-    risk: u32 = 0,
-    arg: u32 = 0,
-    text: Bytes = .{},
-    /// Target window id for background-window delivery or snapshot-bound window validation (0 = unspecified).
-    window_id: u64 = 0,
-};
-
-pub const Result = extern struct {
-    action_id: u64 = 0,
-    ok: u32 = 0,
-    _pad: u32 = 0,
-};
-
-pub const Confirm = extern struct {
-    action_id: u64 = 0,
-    approved: u32 = 0,
-    _pad: u32 = 0,
-};
-
-pub const Ack = extern struct {
-    obs_id: u64 = 0,
-};
-
-pub const ObsReq = struct {
-    pub const keyframe: u32 = 1;
-    pub const zoom: u32 = 2;
-    pub const ax_full: u32 = 3;
-};
-
-pub const Request = extern struct {
-    what: u32 = 0,
-    _pad: u32 = 0,
-    rect: Rect = .{},
-};
-
-pub const Session = extern struct {
-    active: u32 = 0,
-    _pad: u32 = 0,
-};
-
-pub const InterestMode = struct {
-    pub const clear_all: u32 = 0;
-    pub const watch: u32 = 1;
-    pub const ignore: u32 = 2;
-    pub const remove: u32 = 3; // the entry with the same elem and rect
-};
-
-/// elem != 0: the element's current frame (looked up at each change); otherwise `rect`.
-pub const Interest = extern struct {
-    mode: u32 = 0,
-    _pad: u32 = 0,
-    elem: u64 = 0,
-    rect: Rect = .{},
-};
-
-pub const Focus = extern struct {
-    pid: i32 = 0,
-    _pad: u32 = 0,
-    window_id: u64 = 0,
-};
-
-pub const SpeechOnset = extern struct {
-    active: u32 = 1,
-    _pad: u32 = 0,
-};
-
-pub const Correction = extern struct {
-    mode: u32 = 0, // 0 = conversational pivot/correction, 1 = urgent stop
-    _pad: u32 = 0,
-    text: Bytes = .{},
-};
-
-pub const ProviderCapFlag = struct {
-    pub const accepts_images: u32 = 1 << 0;
-    pub const accepts_audio: u32 = 1 << 1;
-    pub const supports_crops: u32 = 1 << 2;
-};
-
-pub const ProviderCaps = extern struct {
-    flags: u32 = 0,
-    patch_px: u32 = 0,
-    keyframe_token_cap: u32 = 0,
-    token_budget_per_min: u32 = 0,
-};
-
-pub const WindowFlag = struct {
-    pub const visible: u32 = 1 << 0;
-    pub const occluded: u32 = 1 << 1;
-    pub const off_workspace: u32 = 1 << 2;
-    pub const closed: u32 = 1 << 3;
-};
-
-pub const WindowState = extern struct {
-    window_id: u64 = 0,
-    pid: i32 = 0,
-    flags: u32 = 0,
-    bounds: Rect = .{},
-};
-
-pub const ForegroundAuth = extern struct {
-    authorized: u32 = 0,
-    _pad: u32 = 0,
-    window_id: u64 = 0,
-    duration_ns: u64 = 0,
-};
-
-pub const EventPayload = extern union {
-    frame: Frame,
-    ax: AxUpsert,
-    ax_id: AxId,
-    input: UserInput,
-    propose: Propose,
-    result: Result,
-    confirm: Confirm,
-    ack: Ack,
-    request: Request,
-    session: Session,
-    interest: Interest,
-    focus: Focus,
-    speech_onset: SpeechOnset,
-    correction: Correction,
-    provider_caps: ProviderCaps,
-    window_state: WindowState,
-    foreground_auth: ForegroundAuth,
-};
-
-pub const Event = extern struct {
-    kind: u32,
-    _pad: u32 = 0,
-    /// Host timestamp (monotonic ns). Informational; the engine's clock is the `now_ns` given to moonwake_poll.
-    t_ns: u64 = 0,
-    u: EventPayload,
-};
-
-// ---------------------------------------------------------------- commands (engine -> host)
-
-pub const Cmd = struct {
-    pub const post_input: u32 = 1;
-    pub const observe: u32 = 2;
-    pub const confirm_request: u32 = 3;
-    pub const reject: u32 = 4;
-    pub const provider_cancel: u32 = 5;
-    pub const audio_stop: u32 = 6;
-    pub const overlay_clear: u32 = 7;
-    pub const set_capture: u32 = 8;
-    pub const gen_changed: u32 = 9;
-    pub const ax_resync: u32 = 10;
-    pub const action_done: u32 = 11;
-    pub const cursor_update: u32 = 12;
-};
-
-/// Observation content flags (bitmask in Observe.what).
-pub const ObsKind = struct {
-    pub const ax_delta: u32 = 1 << 0; // read with moonwake_ax_delta(ax_from)
-    pub const crops: u32 = 1 << 1; // capture rects[0..n_rects] at model scale
-    pub const keyframe: u32 = 1 << 2; // capture the whole display at model scale
-    pub const zoom: u32 = 1 << 3; // capture rects[0] at native resolution (model request)
-};
-
-pub const RejectReason = struct {
-    pub const cancelled: u32 = 1; // proposal from an old generation
-    pub const takeover: u32 = 2; // human has control
-    pub const stale: u32 = 3; // target changed after the observation the plan was based on
-    pub const full: u32 = 4; // action queue full
-    pub const invalid: u32 = 5;
-    pub const denied: u32 = 6; // human declined confirmation
-    pub const timeout: u32 = 7;
-    pub const failed: u32 = 8; // host reported failure
-    pub const secure: u32 = 9; // target is a secure field
-    pub const no_effect: u32 = 10; // sched_plan: an earlier action of the plan had no visible effect
-    pub const focus_changed: u32 = 11; // focused app/window changed after planned_at
-    pub const foreground_required: u32 = 12; // foreground/global input requires explicit authorization
-    pub const conflict: u32 = 13; // human interacted with the active background target/window
-    pub const ax_contradiction: u32 = 14; // accessibility metadata contradicted live geometry/state
-};
-
-/// action_done detail (sched_plan).
-pub const EffectDetail = struct {
-    pub const unverified: u32 = 0; // no local verification (scheduler without sched_plan)
-    pub const seen: u32 = 1; // a change at the action's target (or, without a target, any triggering change) settled
-    pub const none: u32 = 2; // no visible effect within effect_timeout_ns
-};
-
-pub const GenReason = struct {
-    pub const takeover: u32 = 1;
-    pub const cancel_event: u32 = 2;
-    pub const cancel_async: u32 = 3;
-    pub const correction: u32 = 4;
-    pub const conflict: u32 = 5;
-};
-
-pub const CursorInteraction = struct {
-    pub const idle: u32 = 0;
-    pub const moving: u32 = 1;
-    pub const hovering: u32 = 2;
-    pub const clicking: u32 = 3;
-    pub const typing: u32 = 4;
-    pub const dragging: u32 = 5;
-    pub const scrolling: u32 = 6;
-    pub const blocked: u32 = 7;
-};
-
-pub const ExecLane = struct {
-    pub const none: u32 = 0;
-    pub const background_semantic: u32 = 1;
-    pub const background_window: u32 = 2;
-    pub const foreground_shared: u32 = 3;
-};
-
-pub const CursorState = extern struct {
-    x: i32 = 0,
-    y: i32 = 0,
-    from_x: i32 = 0,
-    from_y: i32 = 0,
-    to_x: i32 = 0,
-    to_y: i32 = 0,
-    win_x: i32 = 0,
-    win_y: i32 = 0,
-    target_rect: Rect = .{},
-    target_id: u64 = 0,
-    window_id: u64 = 0,
-    pid: i32 = 0,
-    gen: u32 = 0,
-    interaction: u32 = CursorInteraction.idle,
-    lane: u32 = ExecLane.none,
-    visible: u32 = 0,
-    progress_bps: u32 = 10000,
-    click_pulse: u32 = 0,
-    _pad: u32 = 0,
-    move_start_ns: u64 = 0,
-    move_duration_ns: u64 = 0,
-};
-
-pub const max_obs_rects = 8;
-
-pub const Post = extern struct {
-    kind: u32 = 0,
-    arg: u32 = 0,
-    x: i32 = 0,
-    y: i32 = 0,
-    text: Bytes = .{},
-    window_id: u64 = 0,
-};
-
-pub const Observe = extern struct {
-    what: u32 = 0,
-    n_rects: u32 = 0,
-    rects: [max_obs_rects]Rect = @splat(.{}),
-    /// AX delta covers element changes with version > ax_from (read with moonwake_ax_delta).
-    ax_from: u64 = 0,
-    ax_to: u64 = 0,
-    token_estimate: u32 = 0,
-    requested: u32 = 0,
-};
-
-pub const Reject = extern struct {
-    reason: u32 = 0,
-    /// action_done: EffectDetail.
-    detail: u32 = 0,
-};
-
-pub const Capture = extern struct {
-    interval_ns: u64 = 0,
-};
-
-pub const GenChanged = extern struct {
-    reason: u32 = 0,
-    /// Pending actions discarded by this generation change.
-    flushed: u32 = 0,
-};
-
-pub const CommandPayload = extern union {
-    post: Post,
-    observe: Observe,
-    reject: Reject,
-    capture: Capture,
-    gen: GenChanged,
-    cursor: CursorState,
-};
-
-pub const Command = extern struct {
-    kind: u32,
-    /// Generation the command belongs to. Hosts must drop post_input whose gen != moonwake_current_gen().
-    gen: u32,
-    /// action_id or obs_id.
-    id: u64,
-    /// World sequence number at emission (observations: the seq a plan must cite in planned_at).
-    seq: u64,
-    u: CommandPayload,
-};
-
-pub const Stats = extern struct {
-    struct_size: u32 = @sizeOf(Stats),
-    gen: u32 = 0,
-    seq: u64 = 0,
-    events: u64 = 0,
-    events_invalid: u64 = 0,
-    frames_idle: u64 = 0,
-    observations: u64 = 0,
-    obs_tokens: u64 = 0,
-    obs_subsumed_tiles: u64 = 0,
-    obs_suppressed_redundant: u64 = 0,
-    obs_lost: u64 = 0,
-    actions_posted: u64 = 0,
-    actions_rejected: u64 = 0,
-    actions_stale: u64 = 0,
-    rejects_dropped: u64 = 0,
-    ax_overflow: u64 = 0,
-    obs_budget_waits: u64 = 0, // times an unsolicited observation was postponed for token budget
-    elements: u32 = 0,
-    takeover: u32 = 0,
-    memory_used: u64 = 0,
-    // ---- revision 2; a caller passing struct_size == stats_size_v1 receives only the fields above.
-    noise_changes: u64 = 0, // changes classified as noise (deferred, not triggering)
-    burst_ends: u64 = 0, // observations triggered by the end of a suppressed continuous burst
-    plan_holds: u64 = 0, // observation decisions deferred because a plan was executing
-    effects_seen: u64 = 0,
-    effects_missing: u64 = 0,
-    ax_strikes: u64 = 0, // untrusted AX: damage inside an authoritative element that its AX state did not explain
-    ax_audits: u64 = 0, // untrusted AX: covered changes sent as pixels anyway
-    interests: u32 = 0,
-    _pad: u32 = 0,
-};
-
-pub const stats_size_v1: u32 = 144;
+test {
+    _ = abi_events;
+    _ = abi_commands;
+}

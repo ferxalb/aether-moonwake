@@ -34,6 +34,10 @@ echo "--- 6. Core microbenchmarks (ReleaseFast, --quick) ---"
 zig build bench -- --quick
 
 echo "--- 7. Core symbol hygiene check ---"
+# Xcode ships llvm-nm inside its toolchain without putting it on PATH.
+if ! command -v llvm-nm >/dev/null 2>&1 && nm_path=$(xcrun --find llvm-nm 2>/dev/null); then
+    PATH="$(dirname "$nm_path"):$PATH"
+fi
 if command -v llvm-nm >/dev/null 2>&1; then
     sh scripts/check_symbols.sh "$(command -v zig)" .zig-cache/symcheck
 else

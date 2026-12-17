@@ -1,0 +1,297 @@
+//! Linux capture, damage monitor and synthetic input over the X11 shims.
+const std = @import("std");
+const moonwake = @import("moonwake");
+const sync = @import("sync.zig");
+const overlay_x11 = @import("linux_overlay.zig");
+const pal_abi = @import("pal_abi.zig");
+const OdlRect = pal_abi.OdlRect;
+const OdlWinInfo = pal_abi.OdlWinInfo;
+const OdlAxNode = pal_abi.OdlAxNode;
+const OdlAxWin = pal_abi.OdlAxWin;
+const hub_linux = @import("linux.zig");
+
+const echo = hub_linux.echo;
+const OdlX11 = hub_linux.OdlX11;
+const OdlX11Mon = hub_linux.OdlX11Mon;
+const odl_x11_open = hub_linux.odl_x11_open;
+const odl_x11_close = hub_linux.odl_x11_close;
+const odl_capture_bgra = hub_linux.odl_capture_bgra;
+const odl_capture_region_bgra = hub_linux.odl_capture_region_bgra;
+const odl_capture_window_bgra = hub_linux.odl_capture_window_bgra;
+const odl_encode_png_bgra = hub_linux.odl_encode_png_bgra;
+const odl_list_windows = hub_linux.odl_list_windows;
+const odl_bg_click = hub_linux.odl_bg_click;
+const odl_bg_scroll = hub_linux.odl_bg_scroll;
+const odl_bg_key = hub_linux.odl_bg_key;
+const odl_fg_move = hub_linux.odl_fg_move;
+const odl_fg_click = hub_linux.odl_fg_click;
+const odl_fg_scroll = hub_linux.odl_fg_scroll;
+const odl_fg_key = hub_linux.odl_fg_key;
+const odl_mon_open = hub_linux.odl_mon_open;
+const odl_mon_wake = hub_linux.odl_mon_wake;
+const odl_mon_close = hub_linux.odl_mon_close;
+const odl_mon_poll = hub_linux.odl_mon_poll;
+const Point = hub_linux.Point;
+const Display = hub_linux.Display;
+const overlayEnabled = hub_linux.overlayEnabled;
+const noteEcho = hub_linux.noteEcho;
+const textTypeable = hub_linux.textTypeable;
+const asciiToKeysym = hub_linux.asciiToKeysym;
+const macCodeToKeysym = hub_linux.macCodeToKeysym;
+
+pub const Capturer = struct {
+    display: Display,
+    x11: ?*OdlX11 = null,
+    overlay: overlay_x11.Overlay = .{},
+    bufs: [2][]align(64) u8,
+    png_scratch: []u8,
+    cur: u1 = 0,
+    have_prev: bool = false,
+    stride: u32,
+    frames: u64 = 0,
+    last_capture_ns: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, display: Display) !Capturer {
+        const stride = display.model_w * 4;
+        const enable_overlay: c_int = @intFromBool(overlayEnabled(std.c.getenv("MOONWAKE_CURSOR_OVERLAY")));
+        const scratch_len = (1 + @as(usize, display.model_w) * 3) * @as(usize, display.model_h);
+        // Allocate first, open the display last, so a failed allocation releases everything already acquired.
+        const png_scratch = try gpa.alloc(u8, scratch_len);
+        errdefer gpa.free(png_scratch);
+        const frame_len = @as(usize, stride) * display.model_h;
+        const b0 = try gpa.alignedAlloc(u8, .@"64", frame_len);
+        errdefer gpa.free(b0);
+        const b1 = try gpa.alignedAlloc(u8, .@"64", frame_len);
+        @memset(b0, 0);
+        @memset(b1, 0);
+        const x11 = odl_x11_open(enable_overlay);
+        return .{
+            .display = display,
+            .x11 = x11,
+            .overlay = if (enable_overlay != 0 and x11 != null) overlay_x11.Overlay.init(gpa, x11.?) else .{},
+            .bufs = .{ b0, b1 },
+            .png_scratch = png_scratch,
+            .stride = stride,
+        };
+    }
+
+    pub fn current(c: *const Capturer) []const u8 {
+        return c.bufs[c.cur];
+    }
+    pub fn previous(c: *const Capturer) []const u8 {
+        return c.bufs[c.cur ^ 1];
+    }
+
+    pub fn capture(c: *Capturer) !void {
+        const x11 = c.x11 orelse return error.CaptureFailed;
+        const next = c.cur ^ 1;
+        if (odl_capture_bgra(x11, c.bufs[next].ptr, c.display.model_w, c.display.model_h) == 0) return error.CaptureFailed;
+        c.have_prev = c.frames > 0;
+        c.cur = next;
+        c.frames += 1;
+        c.last_capture_ns = sync.now();
+    }
+
+    /// Targeted screen region capture into `dst` (model-space rect -> scaled BGRA). Avoids full-screen capture.
+    pub fn captureRegion(c: *Capturer, r: moonwake.abi.Rect, dst: []u8) ?struct { w: u32, h: u32 } {
+        const x11 = c.x11 orelse return null;
+        if (r.w <= 0 or r.h <= 0) return null;
+        const mw: i64 = @intCast(c.display.model_w);
+        const mh: i64 = @intCast(c.display.model_h);
+        const x0: i64 = std.math.clamp(@as(i64, r.x), 0, mw);
+        const y0: i64 = std.math.clamp(@as(i64, r.y), 0, mh);
+        const x1: i64 = std.math.clamp(@as(i64, r.x) + @as(i64, r.w), 0, mw);
+        const y1: i64 = std.math.clamp(@as(i64, r.y) + @as(i64, r.h), 0, mh);
+        if (x1 <= x0 or y1 <= y0) return null;
+        const dw: u32 = @intCast(x1 - x0);
+        const dh: u32 = @intCast(y1 - y0);
+        if (@as(usize, dw) * dh * 4 > dst.len) return null;
+        const p0 = c.display.toPoint(@intCast(x0), @intCast(y0));
+        const p1 = c.display.toPoint(@intCast(x1), @intCast(y1));
+        const rx: i32 = @intFromFloat(@floor(p0.x));
+        const ry: i32 = @intFromFloat(@floor(p0.y));
+        const rw: i32 = @max(1, @as(i32, @intFromFloat(@ceil(p1.x))) - rx);
+        const rh: i32 = @max(1, @as(i32, @intFromFloat(@ceil(p1.y))) - ry);
+        if (odl_capture_region_bgra(x11, rx, ry, rw, rh, dst.ptr, dw, dh) == 0) return null;
+        return .{ .w = dw, .h = dh };
+    }
+
+    /// Window-specific capture via XComposite offscreen pixmap (with root-clip fallback).
+    pub fn captureWindow(c: *Capturer, win_id: u64, dst: []u8, max_w: u32, max_h: u32) ?struct { w: u32, h: u32 } {
+        const x11 = c.x11 orelse return null;
+        if (@as(usize, max_w) * max_h * 4 > dst.len) return null;
+        var ow: u32 = 0;
+        var oh: u32 = 0;
+        if (odl_capture_window_bgra(x11, win_id, dst.ptr, max_w, max_h, &ow, &oh) == 0) return null;
+        return .{ .w = ow, .h = oh };
+    }
+
+    pub fn synthetic(c: *Capturer, version: u32) void {
+        const next = c.cur ^ 1;
+        const buf = c.bufs[next];
+        const w = c.display.model_w;
+        const h = c.display.model_h;
+        @memset(buf, 0xE0);
+        const bx = (version * 97) % (w - 120);
+        const by = (version * 53) % (h - 60);
+        var y: u32 = by;
+        while (y < by + 60) : (y += 1) {
+            const row = buf[y * c.stride ..][0..c.stride];
+            @memset(row[bx * 4 .. (bx + 120) * 4], 0x30);
+        }
+        c.have_prev = c.frames > 0;
+        c.cur = next;
+        c.frames += 1;
+        c.last_capture_ns = sync.now();
+    }
+
+    pub fn updateOverlay(c: *Capturer, cs: *const moonwake.abi.CursorState) void {
+        const x11 = c.x11 orelse return;
+        const pt = c.display.toPoint(cs.x, cs.y);
+        c.overlay.show(x11, cs, pt.x, pt.y);
+    }
+
+    pub const Format = enum { jpeg, png };
+    pub const default_mime = "image/png";
+
+    /// Zlib-compressed PNG encoder with Sub filter (reuses pre-allocated scratch; 0 steady-state allocs).
+    pub fn encode(c: *Capturer, _: Format, _: f32, out: []u8) ?[]u8 {
+        const n = odl_encode_png_bgra(c.bufs[c.cur].ptr, c.stride, c.display.model_w, c.display.model_h, c.png_scratch.ptr, c.png_scratch.len, out.ptr, out.len);
+        return if (n > 0) out[0..n] else null;
+    }
+
+    /// Encode a clipped sub-rectangle of the current frame as compressed PNG.
+    pub fn encodeRegion(c: *Capturer, r: moonwake.abi.Rect, out: []u8) ?[]u8 {
+        if (r.w <= 0 or r.h <= 0) return null;
+        const mw: i64 = @intCast(c.display.model_w);
+        const mh: i64 = @intCast(c.display.model_h);
+        const x0: u32 = @intCast(std.math.clamp(@as(i64, r.x), 0, mw));
+        const y0: u32 = @intCast(std.math.clamp(@as(i64, r.y), 0, mh));
+        const x1: u32 = @intCast(std.math.clamp(@as(i64, r.x) + @as(i64, r.w), 0, mw));
+        const y1: u32 = @intCast(std.math.clamp(@as(i64, r.y) + @as(i64, r.h), 0, mh));
+        if (x1 <= x0 or y1 <= y0) return null;
+        const base = c.bufs[c.cur][@as(usize, y0) * c.stride + @as(usize, x0) * 4 ..];
+        const n = odl_encode_png_bgra(base.ptr, c.stride, x1 - x0, y1 - y0, c.png_scratch.ptr, c.png_scratch.len, out.ptr, out.len);
+        return if (n > 0) out[0..n] else null;
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ X11 event monitor (XDamage + windows)
+
+pub const Monitor = struct {
+    raw: ?*OdlX11Mon = null,
+    x11: ?*OdlX11 = null,
+
+    pub fn open() Monitor {
+        return .{ .raw = odl_mon_open(), .x11 = odl_x11_open(0) };
+    }
+
+    pub fn active(m: *const Monitor) bool {
+        return m.raw != null;
+    }
+
+    /// X11 knows the active window (_NET_ACTIVE_WINDOW): the monitor is the authoritative focus source.
+    pub fn ownsFocus(m: *const Monitor) bool {
+        return m.active();
+    }
+
+    pub fn wake(m: *Monitor) void {
+        odl_mon_wake(m.raw);
+    }
+
+    pub fn close(m: *Monitor) void {
+        odl_mon_close(m.raw);
+        odl_x11_close(m.x11);
+        m.raw = null;
+        m.x11 = null;
+    }
+
+    pub fn poll(m: *Monitor, timeout_ms: i32, out_rects: []OdlRect) struct { n_rects: usize, win_changed: bool } {
+        var nr: usize = 0;
+        var wc: c_int = 0;
+        _ = odl_mon_poll(m.raw, timeout_ms, out_rects.ptr, out_rects.len, &nr, &wc);
+        return .{ .n_rects = nr, .win_changed = wc != 0 };
+    }
+
+    pub fn listWindows(m: *Monitor, out: []OdlWinInfo, active_id: *u64, complete: *bool) usize {
+        var comp: c_int = 0;
+        const n = odl_list_windows(m.x11, out.ptr, out.len, active_id, &comp);
+        complete.* = comp != 0;
+        return n;
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ input
+
+pub const Input = struct {
+    x11: ?*OdlX11 = null,
+
+    pub fn init() Input {
+        return .{ .x11 = odl_x11_open(0) };
+    }
+
+    pub fn move(in: *const Input, p: Point, _: i64) void {
+        noteEcho(p);
+        odl_fg_move(in.x11, @intFromFloat(p.x), @intFromFloat(p.y));
+    }
+
+    pub fn click(in: *const Input, p: Point, button: u32, count: u32, _: u32, _: i64) void {
+        noteEcho(p);
+        odl_fg_click(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), button, count);
+    }
+
+    pub fn bgClick(in: *const Input, window_id: u64, p: Point, button: u32, count: u32) bool {
+        return odl_bg_click(in.x11, window_id, @intFromFloat(p.x), @intFromFloat(p.y), button, count) != 0;
+    }
+
+    pub fn bgScroll(in: *const Input, window_id: u64, p: Point, dx: i32, dy: i32) bool {
+        return odl_bg_scroll(in.x11, window_id, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy) != 0;
+    }
+
+    pub fn bgKey(in: *const Input, window_id: u64, code: u16, mods: u32) bool {
+        const ks = macCodeToKeysym(code);
+        if (ks == 0) return false;
+        return odl_bg_key(in.x11, window_id, ks, mods) != 0;
+    }
+
+    pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8) bool {
+        // Refuse the whole text before posting anything: a partially typed string is worse than none.
+        if (!textTypeable(text)) return false;
+        var ok = true;
+        for (text) |ch| {
+            if (odl_bg_key(in.x11, window_id, asciiToKeysym(ch), 0) == 0) ok = false;
+        }
+        return ok;
+    }
+
+    pub fn drag(in: *const Input, from: Point, to: Point, _: i64, alive: anytype) bool {
+        noteEcho(from);
+        odl_fg_move(in.x11, @intFromFloat(from.x), @intFromFloat(from.y));
+        if (!alive.ok()) return false;
+        noteEcho(to);
+        odl_fg_move(in.x11, @intFromFloat(to.x), @intFromFloat(to.y));
+        return true;
+    }
+
+    pub fn scroll(in: *const Input, p: Point, dx: i32, dy: i32, _: i64) void {
+        noteEcho(p);
+        odl_fg_scroll(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy);
+    }
+
+    pub fn key(in: *const Input, code: u16, mods: u32, _: i64) void {
+        const ks = macCodeToKeysym(code);
+        if (ks == 0) return;
+        echo.global.noteKey(sync.now());
+        odl_fg_key(in.x11, ks, mods);
+    }
+
+    pub fn typeText(in: *const Input, text: []const u8, _: i64) void {
+        // Nothing is typed when any character has no keysym; verification then reports the step as unverified.
+        if (!textTypeable(text)) return;
+        for (text) |ch| {
+            echo.global.noteKey(sync.now());
+            odl_fg_key(in.x11, asciiToKeysym(ch), 0);
+        }
+    }
+};
+

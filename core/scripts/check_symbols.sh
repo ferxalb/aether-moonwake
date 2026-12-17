@@ -13,7 +13,7 @@ for t in x86_64-linux-gnu aarch64-linux-gnu x86_64-linux-musl aarch64-linux-musl
       all=$(llvm-nm -u "$f" | grep -v ':$' | awk '{print $NF}' | sed 's/^_//' | sort -u)
       bad=$(echo "$all" | grep -Ev "$allow" | grep -v '^$' || true)
       ok=PASS; [ -z "$bad" ] || { ok=FAIL; rc=1; }
-      printf '%s %s ssp=%s bytes=%s undefined=[%s] %s=%s\n' "$t" "$m" "$flavor" "$(stat -c %s "$f")" "$(echo $all)" "$crit" "$ok"
+      printf '%s %s ssp=%s bytes=%s undefined=[%s] %s=%s\n' "$t" "$m" "$flavor" "$(wc -c < "$f" | tr -d ' ')" "$(echo $all)" "$crit" "$ok"
     done
   done
 done

@@ -12,6 +12,12 @@
 #include "linux_pal_types.h"
 #include "linux_pal_x11.h"
 
+/* Opens the shared X11 connection (NULL without a display); enable_overlay allows the agent cursor overlay. */
+odl_x11 *odl_x11_open(int enable_overlay);
+
+/* Destroys the overlay, closes the connection and frees c; NULL is ignored. */
+void odl_x11_close(odl_x11 *c);
+
 /* X error handler that ignores errors: windows may vanish between any two requests. */
 int odl_x11_ignore_errors(Display *d, XErrorEvent *e);
 

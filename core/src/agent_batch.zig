@@ -1,0 +1,233 @@
+//! Action batches: execution, proposals, outcome reconciliation, notes and command queue.
+const std = @import("std");
+const abi = @import("abi.zig");
+const provider = @import("provider.zig");
+const openai = @import("openai.zig");
+const json = @import("json.zig");
+const keys = @import("keys.zig");
+const hub_agent = @import("agent.zig");
+
+const context = hub_agent.context;
+const Outcome = hub_agent.Outcome;
+const NoteKind = hub_agent.NoteKind;
+const Cmd = hub_agent.Cmd;
+const notes_cap = hub_agent.notes_cap;
+const cmd_cap = hub_agent.cmd_cap;
+const Agent = hub_agent.Agent;
+const actionName = hub_agent.actionName;
+const takeover = hub_agent.Agent.takeover;
+
+pub fn executeBatch(a: *Agent) void {
+    a.batch_started = true;
+    const b = &a.batch;
+    var i: u8 = 0;
+    while (i < b.n) : (i += 1) {
+        const act = &b.actions[i];
+        switch (act.kind) {
+            .wait => {
+                a.wait_requested = true;
+                continue;
+            },
+            .screenshot => continue,
+            else => {},
+        }
+        var p: abi.Propose = .{ .planned_at = a.obs_seq, .gen = a.gen, .x = act.x, .y = act.y };
+        switch (act.kind) {
+            .click, .double_click => {
+                p.kind = if (act.kind == .click) abi.ActionKind.click else abi.ActionKind.double_click;
+                p.arg = @intFromEnum(act.button) | (keys.parseMods(b.mods(act)) << 16);
+            },
+            .move => p.kind = abi.ActionKind.move,
+            .scroll => {
+                p.kind = abi.ActionKind.scroll;
+                const sx: i16 = @intCast(std.math.clamp(act.scroll_x, -32000, 32000));
+                const sy: i16 = @intCast(std.math.clamp(act.scroll_y, -32000, 32000));
+                p.arg = (@as(u32, @as(u16, @bitCast(sx))) << 16) | @as(u16, @bitCast(sy));
+            },
+            .drag => {
+                p.kind = abi.ActionKind.drag;
+                const end = act.points[act.n_points - 1];
+                p.arg = (@as(u32, @intCast(std.math.clamp(end[0], 0, 0xFFFF))) << 16) | @as(u32, @intCast(std.math.clamp(end[1], 0, 0xFFFF)));
+            },
+            .keypress => {
+                const spec = b.text(act);
+                if (keys.parse(spec)) |ks| {
+                    p.kind = abi.ActionKind.key;
+                    p.arg = ks;
+                } else if (spec.len > 0 and spec.len <= 4 and std.mem.findScalar(u8, spec, '+') == null) {
+                    p.kind = abi.ActionKind.type_text; // a literal character key the table does not name
+                    p.text = .{ .ptr = spec.ptr, .len = @intCast(spec.len) };
+                } else {
+                    var tmp: [160]u8 = undefined;
+                    a.addNote("", std.fmt.bufPrint(&tmp, "Key combination \"{s}\" is not supported and was not pressed.", .{spec}) catch "");
+                    continue;
+                }
+            },
+            .type_text => {
+                // The engine accepts at most max_text bytes per proposal: split on UTF-8 boundaries.
+                var t = b.text(act);
+                while (t.len > 0) {
+                    var cut = @min(t.len, @as(usize, 256));
+                    while (cut < t.len and cut > 0 and (t[cut] & 0xC0) == 0x80) cut -= 1;
+                    var q = p;
+                    q.kind = abi.ActionKind.type_text;
+                    q.text = .{ .ptr = t.ptr, .len = @intCast(cut) };
+                    a.proposeAction(q, i);
+                    t = t[cut..];
+                }
+                continue;
+            },
+            .wait, .screenshot => unreachable,
+        }
+        a.proposeAction(p, i);
+    }
+    a.maybeBatchDone();
+}
+
+pub fn proposeAction(a: *Agent, p_in: abi.Propose, index: u8) void {
+    if (a.n_exec == a.exec.len) return;
+    var p = p_in;
+    p.action_id = a.next_action_id;
+    a.next_action_id += 1;
+    a.exec[a.n_exec] = .{ .id = p.action_id, .action = index };
+    a.n_exec += 1;
+    a.push(.{ .propose = p });
+}
+
+pub fn maybeBatchDone(a: *Agent) void {
+    if (a.phase != .executing) return;
+    if (!a.completed) return;
+    for (a.exec[0..a.n_exec]) |e| if (!e.resolved) return;
+    for (a.fn_done[0..a.n_fn]) |d| if (!d) return;
+    // Every proposal is resolved and the head is committed: observe the result and report it.
+    a.n_exec = 0;
+    a.phase = .observing;
+    a.push(.capture);
+}
+
+pub fn reconcileUncertainOutcomes(a: *Agent, cause: []const u8) void {
+    if (!a.have_batch) return;
+    for (a.exec[0..a.n_exec]) |e| {
+        if (e.posted and !e.resolved) {
+            var tmp: [320]u8 = undefined;
+            const s = std.fmt.bufPrint(
+                &tmp,
+                "Action {d} ({s}) was sent to the host before {s}; its outcome is uncertain. Inspect the fresh screenshot to verify whether it already took effect before repeating it.",
+                .{ e.action + 1, actionName(&a.batch, e.action), cause },
+            ) catch continue;
+            a.addNote("", s);
+            a.ctx.push(a.now, a.gen, context.TurnRole.local_fact, s);
+        }
+    }
+}
+
+pub fn noteRejection(a: *Agent, index: u8, reason: u32) void {
+    const why: []const u8 = switch (reason) {
+        abi.RejectReason.stale => "the screen changed at the target after your screenshot (stale); re-plan from the new screenshot",
+        abi.RejectReason.focus_changed => "the focused window changed after your screenshot",
+        abi.RejectReason.denied => "the user declined it; do not retry it without asking",
+        abi.RejectReason.timeout => "the confirmation timed out",
+        abi.RejectReason.takeover => "the user took over",
+        abi.RejectReason.cancelled => "it was cancelled",
+        abi.RejectReason.no_effect => "an earlier action in the batch had no visible effect, so the rest was not run",
+        abi.RejectReason.failed => "the system refused the input",
+        abi.RejectReason.secure => "the target is a secure field",
+        abi.RejectReason.invalid => "it was invalid at the current screen state",
+        abi.RejectReason.foreground_required => "foreground/global input requires explicit user authorization; prefer background semantic/window actions or ask first",
+        abi.RejectReason.conflict => "the user interacted with the same target window; wait and re-plan from a fresh observation",
+        abi.RejectReason.ax_contradiction => "accessibility metadata contradicted live window/element state; re-observe before acting",
+        else => "it was rejected",
+    };
+    var tmp: [320]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "Action {d} ({s}) was not executed: {s}.", .{ index + 1, actionName(&a.batch, index), why }) catch return;
+    a.addNote("", s);
+    a.pushNote(.warning, s);
+}
+
+pub fn noteNoEffect(a: *Agent, index: u8) void {
+    var tmp: [200]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "Action {d} ({s}) produced no visible change.", .{ index + 1, actionName(&a.batch, index) }) catch return;
+    a.addNote("", s);
+}
+
+pub fn summarizeBatch(a: *Agent) void {
+    var tmp: [context.max_turn_text]u8 = undefined;
+    var w = json.Writer.init(&tmp);
+    for (0..a.batch.n) |i| {
+        if (i > 0) w.raw("; ");
+        w.raw(actionName(&a.batch, @intCast(i)));
+        const act = &a.batch.actions[i];
+        switch (act.kind) {
+            .click, .double_click, .move, .scroll, .drag => w.print("@{d},{d}", .{ act.x, act.y }),
+            .type_text => {
+                w.raw(" \"");
+                const t = a.batch.text(act);
+                w.raw(t[0..@min(t.len, 40)]);
+                w.raw("\"");
+            },
+            .keypress => {
+                w.raw(" ");
+                w.raw(a.batch.text(act));
+            },
+            else => {},
+        }
+    }
+    if (a.batch.n == 0) w.print("{d} invalid action(s), none executed", .{a.batch.n_invalid});
+    const s = tmp[0..@min(w.len, tmp.len)];
+    a.ctx.push(a.now, a.gen, context.TurnRole.tool_call, s);
+    a.pushNote(.action, s);
+}
+
+pub fn addNote(a: *Agent, prefix: []const u8, text: []const u8) void {
+    const need = prefix.len + text.len + 1;
+    if (a.notes_len + need > notes_cap) return; // bounded: later notes are dropped, earlier ones matter more
+    const base = a.notes_len;
+    if (base > 0) {
+        a.notes[base] = '\n';
+        a.notes_len += 1;
+    }
+    @memcpy(a.notes[a.notes_len .. a.notes_len + prefix.len], prefix);
+    a.notes_len += @intCast(prefix.len);
+    @memcpy(a.notes[a.notes_len .. a.notes_len + text.len], text);
+    a.notes_len += @intCast(text.len);
+}
+
+pub fn finish(a: *Agent, o: Outcome) void {
+    a.phase = .idle;
+    a.outcome = o;
+    a.deadline = std.math.maxInt(u64);
+    a.first_event_deadline = std.math.maxInt(u64);
+    a.n_exec = 0;
+    a.push(.{ .finished = o });
+}
+
+pub fn push(a: *Agent, c: Cmd) void {
+    if (a.cmd_len == cmd_cap) {
+        // Bounded: drop the oldest note first; commands that change state are never dropped silently.
+        var i: u8 = 0;
+        while (i < a.cmd_len) : (i += 1) {
+            const idx = (a.cmd_head + i) % cmd_cap;
+            if (a.cmds[idx] == .note) {
+                var j = i;
+                while (j + 1 < a.cmd_len) : (j += 1) a.cmds[(a.cmd_head + j) % cmd_cap] = a.cmds[(a.cmd_head + j + 1) % cmd_cap];
+                a.cmd_len -= 1;
+                break;
+            }
+        } else return; // full of state commands: impossible by construction (bounded per step)
+    }
+    a.cmds[(a.cmd_head + a.cmd_len) % cmd_cap] = c;
+    a.cmd_len += 1;
+}
+
+pub fn pushNote(a: *Agent, kind: NoteKind, text: []const u8) void {
+    // Notes borrow agent storage: copy into a rotating slot so a queued note is not overwritten by the next.
+    a.push(.{ .note = .{ .kind = kind, .text = a.stashNote(text) } });
+}
+
+pub fn stashNote(a: *Agent, text: []const u8) []const u8 {
+    const slot = &a.note_ring[a.note_slot];
+    a.note_slot = (a.note_slot + 1) % 8;
+    const n = @min(text.len, slot.len);
+    @memcpy(slot[0..n], text[0..n]);
+    return slot[0..n];
+}

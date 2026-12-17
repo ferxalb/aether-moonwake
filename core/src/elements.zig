@@ -4,7 +4,11 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const policy = @import("policy.zig");
-const Rect = abi.Rect;
+const elements_query = @import("elements_query.zig");
+const elements_test = @import("elements_test.zig");
+const TestStore = elements_test.TestStore;
+const up = elements_test.up;
+pub const Rect = abi.Rect;
 
 pub const label_cap = 64;
 pub const value_cap = 96;
@@ -98,7 +102,7 @@ pub const Store = struct {
         return null;
     }
 
-    fn insertIndex(s: *Store, id: u64, slot: u32) void {
+    pub fn insertIndex(s: *Store, id: u64, slot: u32) void {
         const mask = s.index.len - 1;
         var i = hashId(id) & mask;
         while (s.index[i] != empty and s.index[i] != tomb) i = (i + 1) & mask;
@@ -107,7 +111,7 @@ pub const Store = struct {
     }
 
     /// Rebuild the probe index from live slots (bounded O(capacity)); clears tombstones.
-    fn rebuildIndex(s: *Store) void {
+    pub fn rebuildIndex(s: *Store) void {
         @memset(s.index, empty);
         s.tombs = 0;
         for (s.live, 0..) |l, slot| if (l) s.insertIndex(s.elems[slot].id, @intCast(slot));
@@ -176,7 +180,7 @@ pub const Store = struct {
         return true;
     }
 
-    fn logRemoval(s: *Store, id: u64, ver: u64) void {
+    pub fn logRemoval(s: *Store, id: u64, ver: u64) void {
         if (s.removals.len == 0) {
             s.rem_overflow_ver = ver;
             return;
@@ -257,155 +261,14 @@ pub const Store = struct {
         return s.delta(from, &.{});
     }
 
-    pub const Match = extern struct {
-        id: u64 = 0,
-        frame: Rect = .{},
-        role: u32 = 0,
-        flags: u32 = 0,
-        score: u32 = 0,
-        risk: u32 = 0,
-        exact: u32 = 0,
-        _pad: u32 = 0,
-    };
 
-    fn isInteractiveRole(role: u32) bool {
-        // Matches AccessibilityPAL.roleCode: 2=Button, 3=TextField, 4=TextArea, 6=CheckBox,
-        // 7=RadioButton, 8=PopUpButton, 9=MenuItem, 10=Link, 13=Tab, 14=SecureTextField
-        return switch (role) {
-            2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 17, 18, 22 => true,
-            else => false,
-        };
-    }
-
-    pub fn roleName(role: u32) []const u8 {
-        return switch (role) {
-            1 => "window",
-            2 => "button",
-            3 => "textfield",
-            4 => "textarea",
-            5 => "statictext",
-            6 => "checkbox",
-            7 => "radiobutton",
-            8 => "popupbutton",
-            9 => "menuitem",
-            10 => "link",
-            11 => "scrollarea",
-            12 => "group",
-            13 => "tab",
-            14 => "securetextfield",
-            15 => "listitem",
-            16 => "cell",
-            17 => "slider",
-            18 => "spinbutton",
-            19 => "menu",
-            20 => "toolbar",
-            21 => "image",
-            22 => "treeitem",
-            23 => "dialog",
-            else => "",
-        };
-    }
-
-    /// Smallest live element whose frame contains (x, y), preferring interactive roles: the target a pixel action
-    /// lands on, used to bind model clicks to an element (risk classification, geometry staleness, secure fields).
-    pub fn hitTest(s: *const Store, x: i32, y: i32) ?u64 {
-        var best: ?u64 = null;
-        var best_area: i64 = std.math.maxInt(i64);
-        var best_interactive = false;
-        for (s.elems, s.live) |*e, l| {
-            if (!l) continue;
-            const f = e.frame;
-            if (f.w <= 0 or f.h <= 0 or x < f.x or y < f.y or x >= f.x + f.w or y >= f.y + f.h) continue;
-            const area = @as(i64, f.w) * @as(i64, f.h);
-            const inter = isInteractiveRole(e.role);
-            if ((inter and !best_interactive) or (inter == best_interactive and area < best_area)) {
-                best = e.id;
-                best_area = area;
-                best_interactive = inter;
-            }
-        }
-        return best;
-    }
-
-    pub fn isInteractive(role: u32) bool {
-        return isInteractiveRole(role);
-    }
-
-    /// Pure Zig semantic target matching over the bounded AX mirror.
-    /// Zero heap allocations: maintains a sorted top-K list directly in `out`.
-    pub fn matchQuery(s: *const Store, raw_query: []const u8, out: []Match) u32 {
-        if (out.len == 0 or raw_query.len == 0) return 0;
-        var q_start: usize = 0;
-        var q_end: usize = raw_query.len;
-        while (q_start < q_end and (raw_query[q_start] == ' ' or raw_query[q_start] == '\t')) q_start += 1;
-        while (q_end > q_start and (raw_query[q_end - 1] == ' ' or raw_query[q_end - 1] == '\t')) q_end -= 1;
-        if (q_end <= q_start) return 0;
-        const q = raw_query[q_start..q_end];
-
-        var count: u32 = 0;
-        for (s.elems, s.live) |*e, l| {
-            if (!l) continue;
-            if (e.frame.w < 4 or e.frame.h < 4) continue;
-            const secure = (e.flags & abi.AxFlag.secure) != 0;
-            const lbl = e.label[0..e.label_len];
-            const val = if (secure) &[_]u8{} else e.value[0..e.value_len];
-            const rname = roleName(e.role);
-
-            var score: u32 = 0;
-            var exact: u32 = 0;
-            if (lbl.len > 0 and policy.eqlIgnoreCase(lbl, q)) {
-                score = 100;
-                exact = 1;
-            } else if (lbl.len > 0 and policy.startsWithIgnoreCase(lbl, q)) {
-                score = 80;
-            } else if (lbl.len > 0 and policy.containsIgnoreCase(lbl, q)) {
-                score = 60;
-            } else if (val.len > 0 and policy.eqlIgnoreCase(val, q)) {
-                score = 50;
-            } else if (val.len > 0 and policy.containsIgnoreCase(val, q)) {
-                score = 35;
-            } else if (rname.len > 0 and policy.eqlIgnoreCase(rname, q)) {
-                score = 20;
-            }
-            if (score == 0) continue;
-
-            if (isInteractiveRole(e.role)) score += 15;
-            if ((e.flags & abi.AxFlag.enabled) != 0) score += 5;
-
-            const cand: Match = .{
-                .id = e.id,
-                .frame = e.frame,
-                .role = e.role,
-                .flags = e.flags,
-                .score = score,
-                .risk = policy.classifyRisk(lbl, abi.ActionKind.click, secure),
-                .exact = exact,
-            };
-
-            // Insertion sort into bounded `out` (highest score, then smallest area).
-            const cand_area: i64 = @as(i64, e.frame.w) * @as(i64, e.frame.h);
-            var insert_at: u32 = count;
-            var j: u32 = 0;
-            while (j < count) : (j += 1) {
-                const cur = out[j];
-                const cur_area: i64 = @as(i64, cur.frame.w) * @as(i64, cur.frame.h);
-                if (cand.score > cur.score or (cand.score == cur.score and cand_area < cur_area)) {
-                    insert_at = j;
-                    break;
-                }
-            }
-            if (insert_at < out.len) {
-                const limit: u32 = if (count < out.len) count else @intCast(out.len - 1);
-                var k: u32 = limit;
-                while (k > insert_at) : (k -= 1) {
-                    out[k] = out[k - 1];
-                }
-                out[insert_at] = cand;
-                if (count < out.len) count += 1;
-            }
-        }
-        return count;
-    }
+    // Members implemented in part files; call sites are unchanged.
+    pub const Match = elements_query.Match;
+    pub const isInteractiveRole = elements_query.isInteractiveRole;
+    pub const roleName = elements_query.roleName;
+    pub const hitTest = elements_query.hitTest;
+    pub const isInteractive = elements_query.isInteractive;
+    pub const matchQuery = elements_query.matchQuery;
 };
 
 fn rectEq(a: Rect, b: Rect) bool {
@@ -427,22 +290,22 @@ const Writer = struct {
     need: usize = 0,
     cur: usize = 0, // write cursor within the current line (absolute in buf)
     overflow: bool = false,
-    fn lineStart(w: *Writer) void {
+    pub fn lineStart(w: *Writer) void {
         w.cur = w.pos;
     }
-    fn lineEnd(w: *Writer) void {
+    pub fn lineEnd(w: *Writer) void {
         if (!w.overflow and w.cur <= w.buf.len) w.pos = w.cur else w.overflow = true;
     }
-    fn put(w: *Writer, c: u8) void {
+    pub fn put(w: *Writer, c: u8) void {
         w.need += 1;
         if (w.overflow) return;
         if (w.cur < w.buf.len) w.buf[w.cur] = c;
         w.cur += 1;
     }
-    fn str(w: *Writer, s: []const u8) void {
+    pub fn str(w: *Writer, s: []const u8) void {
         for (s) |c| w.put(c);
     }
-    fn int(w: *Writer, v: u64) void {
+    pub fn int(w: *Writer, v: u64) void {
         var tmp: [20]u8 = undefined;
         var i: usize = tmp.len;
         var x = v;
@@ -454,13 +317,13 @@ const Writer = struct {
         }
         w.str(tmp[i..]);
     }
-    fn sint(w: *Writer, v: i32) void {
+    pub fn sint(w: *Writer, v: i32) void {
         if (v < 0) {
             w.put('-');
             w.int(@intCast(-@as(i64, v)));
         } else w.int(@intCast(v));
     }
-    fn esc(w: *Writer, s: []const u8) void {
+    pub fn esc(w: *Writer, s: []const u8) void {
         for (s) |c| switch (c) {
             '"' => w.str("\\\""),
             '\\' => w.str("\\\\"),
@@ -472,99 +335,10 @@ const Writer = struct {
 };
 
 // ------------------------------------------------------------------ tests
-const testing = std.testing;
+pub const testing = std.testing;
 
-const TestStore = struct {
-    elems: [64]Element = undefined,
-    live: [64]bool = undefined,
-    index: [128]u32 = undefined,
-    free: [64]u32 = undefined,
-    rem: [8]Store.Removal = undefined,
-    s: Store = undefined,
-    fn init(t: *TestStore) *Store {
-        t.s.init(&t.elems, &t.live, &t.index, &t.free, &t.rem);
-        return &t.s;
-    }
-};
 
-fn up(id: u64, label: []const u8, value: []const u8, x: i32) abi.AxUpsert {
-    return .{ .id = id, .role = 1, .frame = .{ .x = x, .y = 0, .w = 10, .h = 10 }, .label = .{ .ptr = label.ptr, .len = @intCast(label.len) }, .value = .{ .ptr = value.ptr, .len = @intCast(value.len) } };
-}
-
-test "upsert/remove/find with churn beyond capacity stays consistent" {
-    var t: TestStore = .{};
-    const s = t.init();
-    var prng = std.Random.DefaultPrng.init(3);
-    const rnd = prng.random();
-    var shadow = std.AutoHashMap(u64, void).init(testing.allocator);
-    defer shadow.deinit();
-    var ver: u64 = 1;
-    for (0..20000) |_| {
-        ver += 1;
-        const id = rnd.intRangeAtMost(u64, 1, 200);
-        if (rnd.boolean()) {
-            const ch = s.upsert(up(id, "a", "b", 0), ver);
-            if (ch.full) {
-                try testing.expect(!shadow.contains(id));
-                try testing.expectEqual(@as(u32, 64), s.count);
-            } else try shadow.put(id, {});
-        } else {
-            const removed = s.remove(id, ver);
-            try testing.expectEqual(shadow.contains(id), removed);
-            _ = shadow.remove(id);
-        }
-        try testing.expectEqual(@as(u32, @intCast(shadow.count())), s.count);
-    }
-    var it = shadow.keyIterator();
-    while (it.next()) |k| try testing.expect(s.find(k.*) != null);
-}
-
-test "versions: geometry vs content, no-op upsert keeps version" {
-    var t: TestStore = .{};
-    const s = t.init();
-    _ = s.upsert(up(1, "Send", "", 0), 5);
-    try testing.expectEqual(@as(u64, 5), s.get(1).?.geom_ver);
-    const ch = s.upsert(up(1, "Send", "", 0), 6);
-    try testing.expect(!ch.geometry and !ch.content);
-    try testing.expectEqual(@as(u64, 5), s.get(1).?.ver);
-    _ = s.upsert(up(1, "Send", "x", 0), 7);
-    try testing.expectEqual(@as(u64, 5), s.get(1).?.geom_ver);
-    try testing.expectEqual(@as(u64, 7), s.get(1).?.ver);
-    _ = s.upsert(up(1, "Send", "x", 3), 8);
-    try testing.expectEqual(@as(u64, 8), s.get(1).?.geom_ver);
-}
-
-test "delta output: escaping, whole lines only, removals, resync after overflow" {
-    var t: TestStore = .{};
-    const s = t.init();
-    _ = s.upsert(up(1, "Say \"hi\"\n", "a\\b", 0), 2);
-    var buf: [256]u8 = undefined;
-    const n = s.delta(0, &buf);
-    try testing.expectEqualStrings("+1 1 0,0,10,10 \"Say \\\"hi\\\"\\n\" \"a\\\\b\"\n", buf[0..n]);
-    // too-small buffer: required size returned, no partial line written
-    var small: [10]u8 = @splat(0xAA);
-    try testing.expectEqual(n, s.delta(0, &small));
-    _ = s.remove(1, 3);
-    const n2 = s.delta(2, &buf);
-    try testing.expectEqualStrings("-1\n", buf[0..n2]);
-    for (0..20) |i| {
-        _ = s.upsert(up(100 + i, "x", "", 0), 10 + i);
-        _ = s.remove(100 + i, 10 + i);
-    }
-    const n3 = s.delta(2, &buf);
-    try testing.expect(std.mem.startsWith(u8, buf[0..n3], "!resync\n"));
-}
-
-test "secure values are never stored" {
-    var t: TestStore = .{};
-    const s = t.init();
-    var u = up(9, "Password", "hunter2", 0);
-    u.flags = abi.AxFlag.secure;
-    _ = s.upsert(u, 1);
-    const e = s.get(9).?;
-    try testing.expectEqual(@as(u8, 0), e.value_len);
-    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(e), "hunter2") == null);
-    var up2 = up(9, "Password", "hunter22", 0);
-    up2.flags = abi.AxFlag.secure;
-    try testing.expect(s.upsert(up2, 2).content); // length change still noticed
+test {
+    _ = elements_query;
+    _ = elements_test;
 }
