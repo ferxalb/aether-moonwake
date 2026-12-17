@@ -39,7 +39,7 @@ const observe = @import("runtime_observe.zig");
 const workers = @import("runtime_workers.zig");
 const link = @import("runtime_link.zig");
 
-pub const version = "0.0.1.rc-02";
+pub const version = "0.0.1.rc-03";
 
 pub const ConfirmMode = types.ConfirmMode;
 pub const Options = types.Options;

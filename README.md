@@ -4,7 +4,7 @@ AETHER Moonwake is a headless-first desktop automation engine written in Zig. It
 
 You can use it from the **CLI**, from any **MCP** client, or embed it through a **C ABI**. Local work needs no model and no API key. A model is contacted only for tasks that cannot be resolved locally, and only when you configure a key.
 
-> **Preview (`0.0.1.rc-02`).** Release builds target GitHub Releases for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, X11/XWayland). Native Wayland without XWayland is not supported for control. This release candidate is not production-ready. See [Limitations](#limitations).
+> **Preview (`0.0.1.rc-03`).** Release builds target GitHub Releases for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, X11/XWayland). Native Wayland without XWayland is not supported for control. This release candidate is not production-ready. See [Limitations](#limitations).
 
 Upgrading from OpenDive? Follow the [migration steps](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive) before switching your CLI or MCP client.
 
@@ -37,8 +37,8 @@ moonwake doctor
 ```sh
 # 1. Or install manually from the release archive:
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf aether-moonwake-0.0.1.rc-02-linux-x86_64.tar.gz
-./aether-moonwake-0.0.1.rc-02-linux-x86_64/install.sh            # installs into ~/.local; prints missing packages, if any
+tar -xzf aether-moonwake-0.0.1.rc-03-linux-x86_64.tar.gz
+./aether-moonwake-0.0.1.rc-03-linux-x86_64/install.sh            # installs into ~/.local; prints missing packages, if any
 export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Run the self-contained demo on a private virtual display (your own desktop is not touched)

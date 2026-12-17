@@ -1,6 +1,6 @@
 # Privacy and permissions
 
-AETHER Moonwake observes and controls your desktop. This page explains what it can access, what stays on your machine and what can leave it. The descriptions apply to version 0.0.1.rc-02 and are based on the source code in this repository.
+AETHER Moonwake observes and controls your desktop. This page explains what it can access, what stays on your machine and what can leave it. The descriptions apply to version 0.0.1.rc-03 and are based on the source code in this repository.
 
 ## Summary
 
@@ -10,7 +10,7 @@ AETHER Moonwake observes and controls your desktop. This page explains what it c
 | `run` / `chat` / MCP `moonwake_task` when the request resolves locally (simple intents, trusted procedures) | none | nothing; `"requests":0` in the statistics shows that no request was made |
 | `run` / `chat` / MCP `moonwake_task` when the request escalates to a model | HTTPS/WSS to the model provider | see [Model escalation](#model-escalation) |
 | MCP tools called by an MCP client | none from AETHER Moonwake | tool results go to **your MCP client**, which may forward them to its own model provider |
-| `chat --voice` (macOS only) | WSS to the transcription endpoint | microphone audio while speech is detected |
+| `chat --voice` and the voice mode of the floating HUD in `Moonwake.app` (macOS only) | WSS to the transcription endpoint | microphone audio while speech is detected |
 
 Without an API key (`OPENAI_API_KEY`, or the Keychain on macOS), AETHER Moonwake never contacts a model provider. Tasks that need a model then fail with an error. They do not fall back to anything else.
 

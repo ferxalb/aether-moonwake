@@ -4,6 +4,17 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+## [0.0.1.rc-03] — Preview
+
+### Added
+
+- `Moonwake.app` now has an icon, and the menu bar uses a template icon.
+- Native macOS menu bar app and floating HUD (`moonwake app`): voice mode with automatic fallback to a typed prompt, and an OpenAI settings panel for the API key, model and reasoning effort.
+
+### Fixed
+
+- `moonwake permissions` on macOS: when macOS does not list Moonwake.app under Screen & System Audio Recording, the app is revealed in Finder with instructions to add it by dragging it to the list or with +. Previously the command waited for an entry that never appeared.
+
 ## [0.0.1.rc-02] — Preview
 
 - Renamed the distribution to AETHER Moonwake. See the [migration guide](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive).
@@ -91,6 +102,7 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-02...HEAD
+[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-03...HEAD
+[0.0.1.rc-03]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-02...v0.0.1.rc-03
 [0.0.1.rc-02]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...v0.0.1.rc-02
 [0.0.1.rc-01]: https://github.com/ferxalb/aether-moonwake/releases/tag/v0.0.1.rc-01
