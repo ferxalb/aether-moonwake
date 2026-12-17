@@ -24,7 +24,7 @@ moonwake-update --check                 # exit 0 if current, 10 if update availa
 ~/.local/share/moonwake/uninstall.sh
 ```
 
-On macOS, AETHER Moonwake installs as `Moonwake.app` (in `~/.local/lib/moonwake`, with `moonwake` on your PATH linking into it), and macOS grants the permissions to **AETHER Moonwake**, not to your terminal. `moonwake permissions` opens the right System Settings pane, waits while you turn AETHER Moonwake on, and continues by itself. You do not need to restart the terminal:
+On macOS, AETHER Moonwake installs as `Moonwake.app` (in `~/Applications`, where Spotlight and Launchpad find it, with `moonwake` on your PATH linking into it; `--app-dir <dir>` picks another folder), and macOS grants the permissions to **AETHER Moonwake**, not to your terminal. `moonwake permissions` opens the right System Settings pane, waits while you turn AETHER Moonwake on, and continues by itself. You do not need to restart the terminal:
 
 ```sh
 moonwake permissions          # Accessibility, then Screen Recording
@@ -175,7 +175,7 @@ Open `Moonwake.app` (or run `moonwake app`) to launch the native macOS floating 
 
 ## Architecture
 
-On macOS, open `Moonwake.app` in Finder, run `open ~/.local/lib/moonwake/Moonwake.app`, or run `moonwake app` to launch the menu bar icon and floating HUD (`mac_menu.zig`, `mac_session.zig`, `mac_float_hud.zig`, `mac_float_bubble.zig`, `mac_settings_panel.zig`). The main thread runs the AppKit UI and polls runtime events on a lightweight timer; automation and capture run only while a floating session is active. CLI and MCP sessions run independently.
+On macOS, open Moonwake from Spotlight, Launchpad or `~/Applications`, or run `moonwake app` to launch the menu bar icon and floating HUD (`mac_menu.zig`, `mac_session.zig`, `mac_float_hud.zig`, `mac_float_bubble.zig`, `mac_settings_panel.zig`). The main thread runs the AppKit UI and polls runtime events on a lightweight timer; automation and capture run only while a floating session is active. CLI and MCP sessions run independently.
 
 The `aether-moonwake` project builds the `moonwake` CLI. C clients use `moonwake_core.h` and `moonwake_*` for the core, or `moonwake.h` and `odr_*` for the runtime. Recompile clients against the renamed core symbols. On macOS the new bundle identity requires fresh permissions and uses a separate Keychain service.
 

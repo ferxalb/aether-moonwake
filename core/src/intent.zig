@@ -71,9 +71,18 @@ fn stripPrefix(s: []const u8, start: usize, end: usize, prefixes: []const []cons
     return null;
 }
 
-/// Drops a leading article from an application name: "open the calculator" names "calculator".
+/// A request that chains steps ("open Safari and search", "abre Notas y escribe") needs the model.
+fn isCompound(payload: []const u8) bool {
+    for ([_][]const u8{ " and ", " then ", " y ", " luego ", " después ", " despues " }) |c| {
+        if (policy.containsIgnoreCase(payload, c)) return true;
+    }
+    return false;
+}
+
+/// Drops a leading article from an application name: "open the calculator" and "abre la calculadora" name
+/// "calculator" and "calculadora".
 fn skipArticle(s: []const u8, r: Range) Range {
-    for ([_][]const u8{ "the ", "a ", "an ", "my " }) |a| {
+    for ([_][]const u8{ "the ", "a ", "an ", "my ", "la ", "el ", "los ", "las ", "mi " }) |a| {
         if (policy.startsWithIgnoreCase(s[r.start..r.end], a)) {
             const rest = trimRange(s, r.start + a.len, r.end);
             if (rest.end > rest.start) return rest;
@@ -228,20 +237,20 @@ pub fn parse(input: []const u8) Intent {
         return .{ .kind = IntentKind.press_key, .arg = (1 << 16) | 0x1E }; // cmd+]
     }
 
-    if (stripPrefix(input, tr.start, tr.end, &.{ "open ", "launch " })) |r0| {
+    if (stripPrefix(input, tr.start, tr.end, &.{ "open ", "launch ", "abre ", "abrir ", "abra " })) |r0| {
         const r = skipArticle(input, r0);
         // Multi-word complex natural language like "open Safari and search for weather" goes to remote_nl!
         const payload = input[r.start..r.end];
-        if (policy.containsIgnoreCase(payload, " and ") or policy.containsIgnoreCase(payload, " then ")) {
+        if (isCompound(payload)) {
             return .{ .kind = IntentKind.remote_nl, .arg_off = @intCast(tr.start), .arg_len = @intCast(tr.end - tr.start) };
         }
         return .{ .kind = IntentKind.open_app, .arg_off = @intCast(r.start), .arg_len = @intCast(r.end - r.start) };
     }
 
-    if (stripPrefix(input, tr.start, tr.end, &.{ "focus ", "switch to ", "activate " })) |r0| {
+    if (stripPrefix(input, tr.start, tr.end, &.{ "focus ", "switch to ", "activate ", "cambia a ", "cambiar a " })) |r0| {
         const r = skipArticle(input, r0);
         const payload = input[r.start..r.end];
-        if (policy.containsIgnoreCase(payload, " and ") or policy.containsIgnoreCase(payload, " then ")) {
+        if (isCompound(payload)) {
             return .{ .kind = IntentKind.remote_nl, .arg_off = @intCast(tr.start), .arg_len = @intCast(tr.end - tr.start) };
         }
         return .{ .kind = IntentKind.focus, .arg_off = @intCast(r.start), .arg_len = @intCast(r.end - r.start) };
@@ -366,6 +375,16 @@ test "pure zig intent parser handles local commands and routes NL to remote_nl" 
     try testing.expectEqualStrings("Notes", "switch to My Notes"[c9.arg_off .. c9.arg_off + c9.arg_len]);
     const c10 = parse("open the");
     try testing.expectEqualStrings("the", "open the"[c10.arg_off .. c10.arg_off + c10.arg_len]);
+
+    const c11 = parse("abre la calculadora");
+    try testing.expectEqual(IntentKind.open_app, c11.kind);
+    try testing.expectEqualStrings("calculadora", "abre la calculadora"[c11.arg_off .. c11.arg_off + c11.arg_len]);
+    const c12 = parse("cambia a Safari");
+    try testing.expectEqual(IntentKind.focus, c12.kind);
+    try testing.expectEqualStrings("Safari", "cambia a Safari"[c12.arg_off .. c12.arg_off + c12.arg_len]);
+    try testing.expectEqual(IntentKind.remote_nl, parse("abre la calculadora y calcula 42x19").kind);
+    try testing.expectEqual(IntentKind.remote_nl, parse("open Notes luego escribe hola").kind);
+    try testing.expectEqual(IntentKind.click, parse("click Términos y condiciones").kind);
 
     const c7 = parse("#2");
     try testing.expectEqual(IntentKind.pick_candidate, c7.kind);

@@ -110,6 +110,40 @@ pub fn resolveAllowedDesktopApp(name: []const u8) ?[*:0]const u8 {
     return null;
 }
 
+/// Offers the launch allowlist's names to `best`, so "calculater" or "editr" still finds an allowed application.
+/// Only programs installed on PATH are offered: a missing galculator must not hide an installed gnome-calculator.
+pub fn listApps(best: *moonwake.app_name.Best) void {
+    const path = std.mem.sliceTo(std.c.getenv("PATH") orelse return, 0);
+    for (allowed_desktop_apps) |entry| {
+        if (onPath(path, std.mem.span(entry.prog))) best.consider(entry.alias);
+    }
+}
+
+/// PATH directories checked per program, so an absurd PATH cannot stall the aux worker.
+const max_path_dirs = 64;
+
+/// Whether `prog` is an executable file in one of `path`'s directories (relative entries are skipped).
+fn onPath(path: []const u8, prog: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, path, ':');
+    var n: usize = 0;
+    while (it.next()) |dir| : (n += 1) {
+        if (n == max_path_dirs) return false;
+        if (dir[0] != '/') continue;
+        const full = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, prog }, 0) catch continue;
+        if (std.c.access(full, std.c.X_OK) == 0) return true;
+    }
+    return false;
+}
+
+test "onPath finds executables and skips relative or missing entries" {
+    try std.testing.expect(onPath("relative:/nonexistent-dir:/bin", "sh"));
+    try std.testing.expect(!onPath("/nonexistent-dir", "sh"));
+    try std.testing.expect(!onPath("bin", "sh"));
+    try std.testing.expect(!onPath("/bin", "moonwake-no-such-program"));
+    try std.testing.expect(!onPath("", "sh"));
+}
+
 /// Applications launched by openApp, reaped with WNOHANG so exited ones never linger as zombies in a long-lived
 /// service. Only these PIDs are waited on (an embedder's own children are never touched). Bounded: when every slot
 /// holds a live application, further launches are refused rather than leaking untracked children.

@@ -45,6 +45,7 @@ pub const AuxJob = struct {
     fn_index: u8 = 0,
     local: bool = false,
     from_task: bool = false,
+    gen: u32 = 0, // engine generation when queued: open_app launches nothing after a bump (see app_launch)
     text: [256]u8 = undefined,
     len: u16 = 0,
 };
@@ -78,4 +79,5 @@ pub const LocalCmd = struct {
     /// The submitted request, kept so a failed open/focus can be handed to the model (see escalateLocal).
     request: [256]u8 = undefined,
     request_len: u16 = 0, // 0: no handoff (local-only mode, or the request did not fit)
+    gen: u32 = 0, // engine generation at start: a stop or takeover since then cancels the handoff
 };

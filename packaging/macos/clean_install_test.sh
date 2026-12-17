@@ -7,7 +7,7 @@ set -u
 ARCHIVE="$1"
 SUMS="${2:-}"
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-WORK=$(mktemp -d)
+WORK=$(cd "$(mktemp -d)" && pwd -P) # install.sh records physical paths: /var/folders is /private/var/folders
 trap 'rm -rf "$WORK"' EXIT INT TERM
 PREFIX="$WORK/prefix"
 NAME=$(basename -- "$ARCHIVE" .tar.gz)
@@ -23,7 +23,7 @@ check() {
 
 echo "=== macOS clean install test: $NAME ==="
 
-set -- --from-archive "$ARCHIVE" --prefix "$PREFIX" --quiet
+set -- --from-archive "$ARCHIVE" --prefix "$PREFIX" --app-dir "$WORK/Applications" --quiet
 [ -n "$SUMS" ] && set -- "$@" --sha256sums "$SUMS"
 sh "$REPO/install.sh" "$@"
 check "install.sh --from-archive succeeds" $?
@@ -39,7 +39,7 @@ out=$("$PREFIX/bin/moonwake" capabilities 2>&1 || true)
 printf '%s' "$out" | grep -q '"os":"macos"'
 check "moonwake capabilities returns macOS JSON" $? "$out"
 
-APP="$PREFIX/lib/moonwake/Moonwake.app"
+APP="$WORK/Applications/Moonwake.app"
 for icon in Moonwake.icns MoonwakeTemplate.png MoonwakeTemplate@2x.png; do
     [ -s "$APP/Contents/Resources/$icon" ]; check "bundle includes $icon" $?
 done
@@ -58,7 +58,7 @@ grep -qx "VERSION=$VERSION" "$PREFIX/share/moonwake/install-meta.env"
 check "install-meta.env records VERSION=$VERSION" $?
 [ -f "$PREFIX/lib/pkgconfig/moonwake.pc" ]; check "pkg-config file installed" $?
 
-# Reinstall once to populate rollback snapshot, then test --rollback.
+# Reinstall once to populate rollback snapshot, then test --rollback. Neither passes --app-dir: the recorded one holds.
 sh "$REPO/install.sh" --from-archive "$ARCHIVE" --prefix "$PREFIX" --quiet
 sh "$REPO/install.sh" --prefix "$PREFIX" --rollback --quiet
 check "install.sh --rollback succeeds" $?
@@ -66,6 +66,7 @@ out=$(codesign --verify --strict "$APP" 2>&1); check "Moonwake.app signature is 
 
 sh "$PREFIX/share/moonwake/uninstall.sh" >/dev/null
 check "uninstall.sh succeeds" $?
+[ ! -e "$APP" ]; check "uninstall removes Moonwake.app" $?
 
 left=$(find "$PREFIX" \( -type f -o -type l \) 2>/dev/null || true)
 [ -z "$left" ]; check "uninstall leaves zero files or links in prefix" $? "$left"

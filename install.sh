@@ -9,6 +9,7 @@
 #   --channel <preview|stable>  Release channel (default: preview)
 #   --version <ver>             Install exact version (e.g. v0.0.1.rc-01 or 0.0.1)
 #   --prefix <dir>              Install prefix (default: ~/.local or $MOONWAKE_PREFIX)
+#   --app-dir <dir>             macOS: folder for Moonwake.app (default: ~/Applications with the default prefix)
 #   --arch <arm64|x86_64>       Override detected CPU architecture
 #   --repo <owner/name>         GitHub repository (default: ferxalb/aether-moonwake)
 #   --from-archive <file>       Install offline from a local .tar.gz archive
@@ -42,6 +43,7 @@ while [ $# -gt 0 ]; do
         --channel)        [ $# -ge 2 ] || die "--channel requires a value"; CHANNEL="$2"; CHANNEL_SET=1; shift 2 ;;
         --version)        [ $# -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
         --prefix)         [ $# -ge 2 ] || die "--prefix requires a directory"; PREFIX="$2"; shift 2 ;;
+        --app-dir)        [ $# -ge 2 ] || die "--app-dir requires a directory"; MOONWAKE_APP_DIR="$2"; export MOONWAKE_APP_DIR; shift 2 ;;
         --arch)           [ $# -ge 2 ] || die "--arch requires a value"; ARCH_OVERRIDE="$2"; shift 2 ;;
         --repo)           [ $# -ge 2 ] || die "--repo requires owner/name"; REPO="$2"; REPO_SET=1; shift 2 ;;
         --from-archive)   [ $# -ge 2 ] || die "--from-archive requires a path"; FROM_ARCHIVE="$2"; shift 2 ;;
@@ -53,30 +55,34 @@ while [ $# -gt 0 ]; do
         --quiet|-q)       QUIET=1; shift ;;
         --yes|-y)         YES=1; shift ;;
         --_reexec)        REEXEC=1; shift ;;
-        -h|--help)        sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)        sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)                die "unknown argument: $1 (try --help)" ;;
     esac
 done
 
 case "$PREFIX" in /*) ;; *) die "--prefix must be an absolute path (got '$PREFIX')" ;; esac
 case "$CHANNEL" in preview|stable) ;; *) die "--channel must be 'preview' or 'stable'" ;; esac
+case "${MOONWAKE_APP_DIR:-/}" in /*) ;; *) die "--app-dir must be an absolute path (got '$MOONWAKE_APP_DIR')" ;; esac
 
 MANIFEST_DIR="$PREFIX/share/moonwake"
 MANIFEST="$MANIFEST_DIR/install-manifest.txt"
 META_FILE="$MANIFEST_DIR/install-meta.env"
 ROLLBACK_DIR="$MANIFEST_DIR/.rollback"
-APP_DIR="$PREFIX/lib/moonwake/Moonwake.app" # macOS: the binary lives in this bundle; bin/moonwake links to it
+LEGACY_APP_DIR="$PREFIX/lib/moonwake/Moonwake.app" # where earlier installers put the bundle (hidden from Spotlight)
 INSTALLED_SELF="$MANIFEST_DIR/install.sh"
 
-META_VERSION="" ; META_CHANNEL="" ; META_REPO=""
+META_VERSION="" ; META_CHANNEL="" ; META_REPO="" ; META_APP_DIR=""
 load_meta() {
-    [ -f "$META_FILE" ] || return 0
-    while IFS='=' read -r k v; do
-        case "$k" in VERSION) META_VERSION="$v" ;; CHANNEL) META_CHANNEL="$v" ;; REPO) META_REPO="$v" ;; esac
+    [ -f "$META_FILE" ] && while IFS='=' read -r k v; do
+        case "$k" in VERSION) META_VERSION="$v" ;; CHANNEL) META_CHANNEL="$v" ;; REPO) META_REPO="$v" ;; APP_DIR) META_APP_DIR="$v" ;; esac
     done < "$META_FILE"
     [ "$CHANNEL_SET" -eq 0 ] && [ -n "$META_CHANNEL" ] && CHANNEL="$META_CHANNEL"
     [ "$REPO_SET" -eq 0 ] && [ -n "$META_REPO" ] && REPO="$META_REPO"
-    return 0
+    # macOS: the binary lives in APP_DIR and bin/moonwake links to it. ~/Applications is indexed by Spotlight and Launchpad.
+    if [ -n "${MOONWAKE_APP_DIR:-}" ]; then APP_DIR="${MOONWAKE_APP_DIR%/}/Moonwake.app"
+    elif case "$META_APP_DIR" in /*/Moonwake.app) true ;; *) false ;; esac; then APP_DIR="$META_APP_DIR"
+    elif [ "$PREFIX" = "${HOME:-}/.local" ]; then APP_DIR="$HOME/Applications/Moonwake.app"
+    else APP_DIR="$LEGACY_APP_DIR"; fi
 }
 
 detect_target() {
@@ -141,11 +147,8 @@ parse_release_tag() { # parse_release_tag <json_file> <channel>
             }
             tag = s; draft = ""; pre = ""
         }
-        if (match($0, /"draft"[[:space:]]*:[[:space:]]*(true|false)/)) {
-            s = substr($0, RSTART, RLENGTH); sub(/^"draft"[[:space:]]*:[[:space:]]*/, "", s); draft = s
-        }
-        if (match($0, /"prerelease"[[:space:]]*:[[:space:]]*(true|false)/)) {
-            s = substr($0, RSTART, RLENGTH); sub(/^"prerelease"[[:space:]]*:[[:space:]]*/, "", s); pre = s
+        if (match($0, /"(draft|prerelease)"[[:space:]]*:[[:space:]]*(true|false)/)) {
+            s = substr($0, RSTART, RLENGTH); v = (s ~ /true$/) ? "true" : "false"; if (s ~ /^"draft"/) draft = v; else pre = v
         }
     }
     END { if (!found && tag != "" && draft != "true" && (ch == "preview" || pre != "true")) print tag }' "$1"
@@ -185,26 +188,40 @@ installed_version() {
     fi
 }
 
-# install_app <src.app>: swap the bundle whole (a partial copy breaks its signature); bin/moonwake links into it.
+# The bundle bin/moonwake links into now, wherever an earlier install put it (empty if none).
+linked_app() {
+    l=$(readlink "$PREFIX/bin/moonwake" 2>/dev/null || true)
+    case "$l" in /*/Moonwake.app/Contents/MacOS/moonwake) printf '%s\n' "${l%/Contents/MacOS/moonwake}" ;; esac
+}
+
+# atomic_copy <mode> <src> <dst>: replace dst in one rename, so a reader never sees a partial file.
+atomic_copy() { cp "$2" "$3.tmp.$$" && chmod "$1" "$3.tmp.$$" && mv -f "$3.tmp.$$" "$3"; }
+
+# install_app <src.app> [old.app]: swap the bundle whole (a partial copy breaks its signature), link it, drop old.app.
+# APP_DIR becomes a physical path first, and old.app is compared physically: "~/Applications/." is the same folder.
 install_app() {
-    mkdir -p "$(dirname -- "$APP_DIR")" "$PREFIX/bin" && rm -rf -- "$APP_DIR.tmp.$$" "$APP_DIR.old.$$"
-    cp -Rp "$1" "$APP_DIR.tmp.$$" && { xattr -dr com.apple.quarantine "$APP_DIR.tmp.$$" 2>/dev/null || true; }
+    mkdir -p "$(dirname -- "$APP_DIR")" "$PREFIX/bin" && APP_DIR="$(cd -- "$(dirname -- "$APP_DIR")" && pwd -P)/Moonwake.app" || return 1
+    rm -rf -- "$APP_DIR.tmp.$$" "$APP_DIR.old.$$" && cp -Rp "$1" "$APP_DIR.tmp.$$" || return 1; xattr -dr com.apple.quarantine "$APP_DIR.tmp.$$" 2>/dev/null || true
     if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "$APP_DIR.old.$$"; fi
     mv "$APP_DIR.tmp.$$" "$APP_DIR" && rm -rf -- "$APP_DIR.old.$$"
-    ln -sfn "$APP_DIR/Contents/MacOS/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake"
+    ln -sfn "$APP_DIR/Contents/MacOS/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake" || return 1
+    [ -d "${2:-}" ] && [ "$(cd -- "$2" && pwd -P)" != "$(cd -- "$APP_DIR" && pwd -P)" ] || return 0
+    case "$2" in /*/Moonwake.app) rm -rf -- "$2"; rmdir -- "$PREFIX/lib/moonwake" 2>/dev/null || true ;; esac
 }
 
 restore_rollback_files() {
     if [ -d "$ROLLBACK_DIR/Moonwake.app" ]; then
-        install_app "$ROLLBACK_DIR/Moonwake.app"
-    else
-        cp "$ROLLBACK_DIR/bin/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && chmod 755 "$PREFIX/bin/moonwake.tmp.$$"
-        mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake"
-        rm -rf -- "$APP_DIR" # the restored release predates the app bundle
+        install_app "$ROLLBACK_DIR/Moonwake.app" "$(linked_app)" || return 1
+    else # the restored release predates the app bundle: drop the bundle in use, wherever it is, once replaced
+        cur_app=$(linked_app); atomic_copy 755 "$ROLLBACK_DIR/bin/moonwake" "$PREFIX/bin/moonwake" || return 1
+        if [ -n "$cur_app" ]; then rm -rf -- "$cur_app"; fi
     fi
-    [ -f "$ROLLBACK_DIR/install-manifest.txt" ] && cp "$ROLLBACK_DIR/install-manifest.txt" "$MANIFEST"
-    [ -f "$ROLLBACK_DIR/install-meta.env" ] && cp "$ROLLBACK_DIR/install-meta.env" "$META_FILE"
-    return 0
+    if [ -f "$ROLLBACK_DIR/install-manifest.txt" ]; then # list the bundle where it is now, not where the snapshot had it
+        a=$(linked_app); { grep -v '/Moonwake\.app/' "$ROLLBACK_DIR/install-manifest.txt" || true; [ -z "$a" ] || find "$a" -type f | LC_ALL=C sort; } > "$MANIFEST"
+    fi
+    [ -f "$ROLLBACK_DIR/install-meta.env" ] || return 0
+    grep -v '^APP_DIR=' "$ROLLBACK_DIR/install-meta.env" > "$META_FILE" || true # the bundle stays where it is now
+    if [ "$(linked_app)" = "$APP_DIR" ]; then printf 'APP_DIR=%s\n' "$APP_DIR" >> "$META_FILE"; fi
 }
 
 do_rollback() {
@@ -219,7 +236,7 @@ save_rollback() {
     [ -x "$PREFIX/bin/moonwake" ] || return 0
     rm -rf "$ROLLBACK_DIR" && mkdir -p "$ROLLBACK_DIR/bin"
     cp "$PREFIX/bin/moonwake" "$ROLLBACK_DIR/bin/moonwake" && chmod 755 "$ROLLBACK_DIR/bin/moonwake"
-    if [ -d "$APP_DIR" ]; then cp -Rp "$APP_DIR" "$ROLLBACK_DIR/Moonwake.app"; fi
+    cur_app=$(linked_app); if [ -n "$cur_app" ] && [ -d "$cur_app" ]; then cp -Rp "$cur_app" "$ROLLBACK_DIR/Moonwake.app"; fi
     [ -f "$MANIFEST" ] && cp "$MANIFEST" "$ROLLBACK_DIR/install-manifest.txt"
     [ -f "$META_FILE" ] && cp "$META_FILE" "$ROLLBACK_DIR/install-meta.env"
     return 0
@@ -236,13 +253,10 @@ self_update_installer() { # self_update_installer <base_url> <sums_file>
     if http_get "$1/install.sh" "$new_inst"; then
         [ "$(sha256_file "$new_inst")" = "$remote_sum" ] || die "SHA-256 mismatch for remote install.sh"
         mkdir -p "$MANIFEST_DIR"
-        cp "$new_inst" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
-        mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
+        atomic_copy 755 "$new_inst" "$INSTALLED_SELF"
         info "Updated installer script; continuing upgrade..."
-        export MOONWAKE_INSTALLER_REEXEC=1
+        export MOONWAKE_INSTALLER_REEXEC=1 MOONWAKE_VERSION="$VERSION" MOONWAKE_ARCH="$ARCH_OVERRIDE"
         set -- --prefix "$PREFIX" --channel "$CHANNEL" --repo "$REPO" --update --_reexec
-        if [ -n "$VERSION" ]; then set -- "$@" --version "$VERSION"; fi
-        if [ -n "$ARCH_OVERRIDE" ]; then set -- "$@" --arch "$ARCH_OVERRIDE"; fi
         if [ "$FORCE" -eq 1 ]; then set -- "$@" --force; fi
         if [ "$QUIET" -eq 1 ]; then set -- "$@" --quiet; fi
         if [ "$YES" -eq 1 ]; then set -- "$@" --yes; fi
@@ -256,7 +270,6 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
 
     mkdir -p "$PREFIX/bin" "$PREFIX/lib/pkgconfig" "$PREFIX/include" \
         "$PREFIX/share/doc/moonwake" "$MANIFEST_DIR"
-
     prev_manifest="$WORK/prev-manifest.txt"
     if [ -f "$MANIFEST" ]; then cp "$MANIFEST" "$prev_manifest"; else : > "$prev_manifest"; fi
     save_rollback
@@ -266,11 +279,11 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
 
     put() {
         mkdir -p "$(dirname -- "$3")"
-        cp "$src/$2" "$3.tmp.$$" && chmod "$1" "$3.tmp.$$" && mv -f "$3.tmp.$$" "$3"
+        atomic_copy "$1" "$src/$2" "$3"
         printf '%s\n' "$3" >> "$tmp_manifest"
     }
 
-    if [ "$OS" = "macos" ] && [ -d "$src/Moonwake.app" ]; then install_app "$src/Moonwake.app"
+    if [ "$OS" = "macos" ] && [ -d "$src/Moonwake.app" ]; then install_app "$src/Moonwake.app" "$(linked_app)"
         { find "$APP_DIR" -type f | LC_ALL=C sort; printf '%s\n' "$PREFIX/bin/moonwake"; } >> "$tmp_manifest"
     else put 755 bin/moonwake "$PREFIX/bin/moonwake"; fi
     for f in lib/libmoonwake.a lib/libmoonwake_core.a include/moonwake.h include/moonwake_core.h; do
@@ -282,20 +295,17 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         mv -f "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$" "$PREFIX/lib/pkgconfig/moonwake.pc"
         printf '%s\n' "$PREFIX/lib/pkgconfig/moonwake.pc" >> "$tmp_manifest"
     fi
-
     if [ -d "$src/share" ]; then
         (cd "$src" && find share -type f | LC_ALL=C sort) | while IFS= read -r f; do
             case "$f" in *.sh) put 755 "$f" "$PREFIX/$f" ;; *) put 644 "$f" "$PREFIX/$f" ;; esac
         done
     fi
-
     [ -f "$src/uninstall.sh" ] && put 755 uninstall.sh "$MANIFEST_DIR/uninstall.sh"
 
     if [ -f "$src/install.sh" ]; then
         put 755 install.sh "$INSTALLED_SELF"
     elif [ -f "$0" ] && [ "$(cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")" != "$INSTALLED_SELF" ]; then
-        cp "$0" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
-        mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
+        atomic_copy 755 "$0" "$INSTALLED_SELF"
         printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
     elif [ -f "$INSTALLED_SELF" ]; then
         printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
@@ -311,11 +321,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     # Post-install smoke test; automatically roll back on upgrade if the new binary fails.
     got_ver=$("$PREFIX/bin/moonwake" version 2>/dev/null | awk '{print $2}' || true)
     if [ -z "$got_ver" ]; then
-        missing_libs=""
-        if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-            missing_libs=$(ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
-        fi
-        if [ -n "$missing_libs" ] && [ -f "$src/BUILDINFO" ]; then
+        if [ -n "$(missing_libs)" ] && [ -f "$src/BUILDINFO" ]; then
             got_ver=$(sed -n 's/^version=//p' "$src/BUILDINFO" | head -n 1)
         else
             rm -f "$tmp_manifest"
@@ -332,8 +338,9 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     done < "$prev_manifest"
 
     inst_sha="" ; [ -f "$INSTALLED_SELF" ] && inst_sha=$(sha256_file "$INSTALLED_SELF")
-    printf 'VERSION=%s\nCHANNEL=%s\nREPO=%s\nTARGET=%s\nPREFIX=%s\nARCHIVE_SHA256=%s\nINSTALLER_SHA256=%s\nINSTALLED_AT=%s\n' \
-        "$got_ver" "$CHANNEL" "$REPO" "$TARGET" "$PREFIX" "$arch_sha" "$inst_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    meta_app=$(linked_app)
+    printf 'VERSION=%s\nCHANNEL=%s\nREPO=%s\nTARGET=%s\nPREFIX=%s\nAPP_DIR=%s\nARCHIVE_SHA256=%s\nINSTALLER_SHA256=%s\nINSTALLED_AT=%s\n' \
+        "$got_ver" "$CHANNEL" "$REPO" "$TARGET" "$PREFIX" "$meta_app" "$arch_sha" "$inst_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         > "$META_FILE.tmp.$$"
     chmod 644 "$META_FILE.tmp.$$" && mv -f "$META_FILE.tmp.$$" "$META_FILE"
     printf '%s\n%s\n' "$META_FILE" "$MANIFEST" >> "$tmp_manifest"
@@ -343,32 +350,27 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     post_install_notes
 }
 
+# Shared libraries the installed Linux binary cannot find (empty elsewhere or without ldd).
+missing_libs() {
+    if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' '; fi
+}
+
 post_install_notes() {
-    if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-        missing=$(ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
-        if [ -n "$missing" ]; then
-            warn "Missing shared libraries: $missing"
-            log "  Ubuntu/Debian: sudo apt-get install libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
-        fi
+    missing=$(missing_libs)
+    if [ -n "$missing" ]; then
+        warn "Missing shared libraries: $missing"
+        log "  Ubuntu/Debian: sudo apt-get install libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
     fi
-    case ":${PATH:-}:" in
-        *":$PREFIX/bin:"*) ;;
-        *)
-            log ""
-            log "Add $PREFIX/bin to your PATH:"
-            if [ "$OS" = "macos" ]; then log "  echo 'export PATH=\"$PREFIX/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-            else log "  export PATH=\"$PREFIX/bin:\$PATH\""
-            fi ;;
-    esac
+    path_line="export PATH=\"$PREFIX/bin:\$PATH\""
+    [ "$OS" = "macos" ] && path_line="echo '$path_line' >> ~/.zshrc && source ~/.zshrc"
+    case ":${PATH:-}:" in *":$PREFIX/bin:"*) ;; *) log ""; log "Add $PREFIX/bin to your PATH:"; log "  $path_line" ;; esac
     log ""
     if [ "$OS" = "macos" ]; then
+        [ -n "$(linked_app)" ] && log "App: $(linked_app)    (Spotlight, Launchpad, or: moonwake app)"
         log "Next: moonwake permissions    (guides you through Accessibility & Screen Recording for \"AETHER Moonwake\")"
         log "      moonwake doctor         (verify display, capture and accessibility)"
-        log "      moonwake-update         (self-update on the $CHANNEL channel)"
-    else
-        log "Next: moonwake doctor"
-        log "      moonwake-update         (self-update on the $CHANNEL channel)"
-    fi
+    else log "Next: moonwake doctor"; fi
+    log "      moonwake-update         (self-update on the $CHANNEL channel)"
     log "Uninstall: $MANIFEST_DIR/uninstall.sh"
 }
 

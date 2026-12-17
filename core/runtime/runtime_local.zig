@@ -43,7 +43,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
     const payload = if (it.arg_len > 0) raw[it.arg_off .. it.arg_off + it.arg_len] else "";
     const K = intent.IntentKind;
     if (rt.local.active) rt.finishLocal(false, "Superseded.");
-    rt.local = .{ .active = true, .from_task = from_task, .kind = it.kind };
+    rt.local = .{ .active = true, .from_task = from_task, .kind = it.kind, .gen = moonwake.moonwake_current_gen(rt.engine) };
     const n = @min(payload.len, rt.local.query.len);
     @memcpy(rt.local.query[0..n], payload[0..n]);
     rt.local.query_len = @intCast(n);
@@ -54,7 +54,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
             \\scroll up|down [n], find <query>, elements, windows, stop, resume. Anything else goes to the model.
         ),
         K.open_app, K.focus => {
-            var j: AuxJob = .{ .kind = .open_app, .local = true };
+            var j: AuxJob = .{ .kind = .open_app, .local = true, .gen = rt.local.gen };
             @memcpy(j.text[0..n], payload[0..n]);
             j.len = @intCast(n);
             if (!rt.aux_q.push(j)) rt.finishLocal(false, "Busy; try again.");
@@ -160,6 +160,7 @@ pub fn escalateLocal(rt: *Runtime, reason: []const u8) bool {
     if (!rt.local.active or rt.local.request_len == 0) return false;
     if (rt.local.kind != K.open_app and rt.local.kind != K.focus) return false;
     if (rt.opts.simulate or !rt.hasApiKey()) return false;
+    if (moonwake.moonwake_current_gen(rt.engine) != rt.local.gen) return false; // the person stopped or took over
     var buf: [256]u8 = undefined;
     const n = rt.local.request_len;
     @memcpy(buf[0..n], rt.local.request[0..n]);

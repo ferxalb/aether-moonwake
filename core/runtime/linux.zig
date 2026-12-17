@@ -50,6 +50,7 @@ const max_launched = linux_system.max_launched;
 const reapLaunchedLocked = linux_system.reapLaunchedLocked;
 pub const reapLaunched = linux_system.reapLaunched;
 pub const openApp = linux_system.openApp;
+pub const listApps = linux_system.listApps;
 pub const Mic = linux_system.Mic;
 pub const Capabilities = pal_abi.Capabilities;
 

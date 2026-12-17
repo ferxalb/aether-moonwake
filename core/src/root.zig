@@ -9,6 +9,7 @@ pub const elements = @import("elements.zig");
 pub const press_policy = @import("press_policy.zig");
 pub const policy = @import("policy.zig");
 pub const intent = @import("intent.zig");
+pub const app_name = @import("app_name.zig");
 pub const context = @import("context.zig");
 pub const cursor = @import("cursor.zig");
 pub const json = @import("json.zig");
@@ -211,6 +212,7 @@ test {
     _ = @import("press_policy.zig");
     _ = @import("policy.zig");
     _ = @import("intent.zig");
+    _ = @import("app_name.zig");
     _ = @import("context.zig");
     _ = @import("cursor.zig");
     _ = @import("json.zig");
