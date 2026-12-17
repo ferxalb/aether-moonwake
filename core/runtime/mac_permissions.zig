@@ -3,6 +3,10 @@
 //! is on. macOS reports a new Screen Recording grant only to processes started after it, so progress is read from
 //! a fresh `moonwake permissions status` probe each poll, and a running service is restarted at the end so it
 //! picks the grants up. No terminal restart is needed.
+//!
+//! macOS may decline to show the Screen Recording prompt for an app that is not signed with an Apple Developer ID
+//! (tccd logs "does not allow prompting"), and it then does not list the app either: requesting is not enough. So
+//! the app is also revealed in Finder, and the user adds it to the list by dragging it there or with +.
 const std = @import("std");
 const c = std.c;
 const mac = @import("platform.zig");
@@ -54,11 +58,13 @@ pub fn request(interactive: bool) u8 {
     }
     var pb: [1024]u8 = undefined;
     const exe = identity.selfPath(&pb) orelse "moonwake";
-    const name = if (identity.bundleOf(exe)) |b| std.fs.path.basename(b) else exe;
+    const target = identity.bundleOf(exe) orelse exe; // what the user adds to the list
+    const name = std.fs.path.basename(target);
     if (!interactive) {
-        if (!s.sc) s.sc = mac.requestScreenRecording(); // registers AETHER Moonwake in the list; takes effect on restart
+        if (!s.sc) s.sc = mac.requestScreenRecording(); // shows the system prompt where macOS allows it
         printState(s);
         io.print(1, "turn on \"{s}\" in System Settings > Privacy & Security, then run: moonwake permissions status\n", .{name});
+        if (!s.sc) io.print(1, "if it is not listed under Screen & System Audio Recording, add it with +: {s}\n", .{target});
         return code(s);
     }
     io.print(1, "AETHER Moonwake needs two macOS permissions. They belong to \"{s}\", not to your terminal.\n", .{name});
@@ -68,7 +74,7 @@ pub fn request(interactive: bool) u8 {
         step("Accessibility", "Accessibility", name);
         openUrl(pane_ax);
     } else {
-        askScreen(name);
+        askScreen(target, name);
         asked_sc = true;
     }
     const deadline = sync.now() + wait_limit_ns;
@@ -79,7 +85,7 @@ pub fn request(interactive: bool) u8 {
         if (p.sc and !s.sc) io.print(1, "  screen recording: granted\n", .{});
         s = p;
         if (s.ax and !s.sc and !asked_sc) {
-            askScreen(name);
+            askScreen(target, name);
             asked_sc = true;
         }
         if (s.ax and s.sc) {
@@ -93,10 +99,24 @@ pub fn request(interactive: bool) u8 {
     return code(s);
 }
 
-fn askScreen(name: []const u8) void {
-    _ = mac.requestScreenRecording(); // adds AETHER Moonwake to the list (and shows the system prompt once)
+fn askScreen(target: []const u8, name: []const u8) void {
+    if (mac.requestScreenRecording()) return; // shows the system prompt where macOS allows it
     step("Screen Recording", "Screen & System Audio Recording", name);
+    io.print(1, "   If \"{s}\" is not in the list, drag it there from the Finder window that opens, or press + and choose\n", .{name});
+    io.print(1, "   {s}\n", .{target});
     openUrl(pane_sc);
+    reveal(target); // after the pane, so the Finder window is in front of it
+}
+
+/// Selects `path` in a Finder window.
+fn reveal(path: []const u8) void {
+    var buf: [1024:0]u8 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const argv = [_:null]?[*:0]const u8{ "/usr/bin/open", "-R", buf[0..path.len :0], null };
+    const pid = spawn("/usr/bin/open", &argv, true) orelse return;
+    _ = reap(pid, probe_timeout_ns);
 }
 
 fn step(what: []const u8, pane: []const u8, name: []const u8) void {

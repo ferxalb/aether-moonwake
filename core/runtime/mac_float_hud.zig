@@ -151,7 +151,7 @@ fn canBecomeKey(_: Id, _: Id) callconv(.c) u8 {
 fn registerClasses() bool {
     if (objc.cls("MoonwakeFloatPanel") == null) {
         const panel_cls = objc.objc_allocateClassPair(objc.cls("NSPanel"), "MoonwakeFloatPanel", 0) orelse return false;
-        const add_bool: *const fn (Id, Id, *const fn (Id, Id) callconv(.c) u8, Z) u8 = @ptrCast(&objc.class_addMethod);
+        const add_bool: *const fn (Id, Id, *const fn (Id, Id) callconv(.c) u8, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
         _ = add_bool(panel_cls, objc.sel("canBecomeKeyWindow"), canBecomeKey, "c@:");
         objc.objc_registerClassPair(panel_cls);
     }
