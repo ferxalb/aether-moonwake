@@ -93,7 +93,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
                     e.tiles.mark(r, e.seq);
                     e.noteRect(r);
                     if (v2) if (e.classifyRect(r)) |c| {
-                        cls = if (cls) |o| @enumFromInt(@max(@intFromEnum(o), @intFromEnum(c))) else c;
+                        cls = if (cls) |o| @fromBackingInt(@intCast(@max(@backingInt(o), @backingInt(c)))) else c;
                     };
                 }
             }
@@ -407,4 +407,3 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
 }
 
 // ------------------------------------------------------------ change classification
-

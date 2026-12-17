@@ -255,7 +255,6 @@ pub fn linkFailed(rt: *Runtime, l: *Link, e: anyerror) void {
     rt.post(m);
 }
 
-
 /// The agent writes WebSocket-mode bodies (`"type":"response.create"`, optional stream_id) unless told otherwise;
 /// when the runtime falls back to HTTP mid-session, strip that envelope in place and add `"stream":true`.
 fn rewriteForHttp(body: []u8) []u8 {
@@ -273,7 +272,6 @@ fn rewriteForHttp(body: []u8) []u8 {
     @memcpy(body[0..ins.len], ins);
     return body[0..out_len];
 }
-
 
 test "rewriteForHttp strips the WebSocket envelope" {
     var b1 = "{\"type\":\"response.create\",\"stream_id\":\"l3\",\"model\":\"m\"}".*;

@@ -211,7 +211,6 @@ pub fn clampI32(v: f64) i32 {
     return @intFromFloat(std.math.clamp(@round(v), -1e9, 1e9));
 }
 
-
 test "macOS role mapping covers the shared role vocabulary" {
     const r = roleCode;
     try std.testing.expectEqual(Role.secure_field, r("AXTextField", "AXSecureTextField"));
@@ -243,4 +242,3 @@ test "showing requires a non-empty frame inside the window" {
     try std.testing.expect(!visible(150, 150, 0, 20, wp, ws));
     try std.testing.expect(visible(150, 150, 20, 20, wp, .{ .width = 0, .height = 0 }));
 }
-

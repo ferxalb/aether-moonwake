@@ -92,7 +92,7 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
 }
 
 pub fn emitFinished(rt: *Runtime, o: moonwake.agent.Outcome, text: []const u8) void {
-    rt.emit(.finished, @intFromEnum(o), text);
+    rt.emit(.finished, @backingInt(o), text);
 }
 
 pub fn sendRequest(rt: *Runtime, req_id: u32) void {

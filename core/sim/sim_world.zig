@@ -62,7 +62,7 @@ pub fn axUpsertEv(s: *Sim, el: *const El) Delivery {
     const val = std.fmt.bufPrint(&d.value, "v{d}:{s}", .{ el.value, el.text[0..el.text_len] }) catch d.value[0..0];
     d.ev = .{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
         .id = el.id,
-        .role = @intFromEnum(el.kind),
+        .role = @backingInt(el.kind),
         .flags = flags,
         .frame = el.frame,
         .label = .{ .ptr = &d.label, .len = @intCast(lbl.len) },
@@ -348,4 +348,3 @@ pub fn oracleStale(s: *Sim, a: *const PendingAct, p: abi.Post) void {
 }
 
 // ------------------------------------------------------------- engine poll + host execution
-

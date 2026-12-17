@@ -4,13 +4,13 @@
 const abi = @import("abi.zig");
 
 const consequential_keywords = [_][]const u8{
-    "delete",     "remove",    "erase",      "trash",      "destroy",
-    "wipe",       "send",      "submit",     "post",       "publish",
-    "purchase",   "buy",       "pay",        "checkout",   "order",
-    "quit",       "shut down", "restart",    "log out",    "sign out",
-    "reset",      "format",    "allow",      "install",    "grant",
-    "authorize",  "password",  "credential", "passkey",    "keychain",
-    "system settings", "preferences", "transfer", "wire", "confirm payment",
+    "delete",          "remove",      "erase",      "trash",    "destroy",
+    "wipe",            "send",        "submit",     "post",     "publish",
+    "purchase",        "buy",         "pay",        "checkout", "order",
+    "quit",            "shut down",   "restart",    "log out",  "sign out",
+    "reset",           "format",      "allow",      "install",  "grant",
+    "authorize",       "password",    "credential", "passkey",  "keychain",
+    "system settings", "preferences", "transfer",   "wire",     "confirm payment",
 };
 
 pub fn toLowerAscii(c: u8) u8 {

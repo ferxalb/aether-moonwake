@@ -160,7 +160,6 @@ test overlayEnabled {
     try std.testing.expect(!overlayEnabled("0"));
 }
 
-
 test {
     _ = linux_capture;
     _ = linux_keys;

@@ -111,4 +111,3 @@ pub fn openApp(name: []const u8, timeout_ns: u64) bool {
         sync.sleepNs(5 * std.time.ns_per_ms);
     }
 }
-

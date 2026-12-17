@@ -170,7 +170,6 @@ pub fn worldFrame(s: *Sim) !void {
 
 pub const prompt: u64 = 1 << 40;
 
-
 // ------------------------------------------------------------- host: capture, feed, poll, execute
 
 pub fn feed(s: *Sim, evs: []abi.Event) void {
@@ -252,4 +251,3 @@ pub fn poll(s: *Sim) !void {
         if (dl > s.t) break;
     }
 }
-

@@ -258,7 +258,6 @@ pub const Sim = struct {
 
     // ------------------------------------------------------------- world construction
 
-
     // Members implemented in part files; call sites are unchanged.
     pub const add = workloads_world.add;
     pub const noiseRegion = workloads_world.noiseRegion;
@@ -329,7 +328,8 @@ fn report(s: *Sim, w: *std.Io.Writer, minutes: f64, profile: []const u8, seed: u
     });
     try w.print("\"obs_per_min\":{d:.1},\"inferences_per_min\":{d:.1},\"tokens_per_min\":{d:.0},\"frames_per_min\":{d:.0},\"steps\":{d},\"steps_per_min\":{d:.2},\"missed_facts\":{d},\"false_actions\":{d},\"gt_wrong_target\":{d},\"ax_belief_mismatch\":{d},", .{
         per(m.observations, minutes), per(m.inferences, minutes), per(m.tokens, minutes), per(m.frames_fed, minutes),
-        m.steps, per(m.steps, minutes), m.missed, m.false_actions, m.gt_wrong_target, m.ax_belief_mismatch,
+        m.steps,                      per(m.steps, minutes),      m.missed,               m.false_actions,
+        m.gt_wrong_target,            m.ax_belief_mismatch,
     });
     try w.print("\"proposed\":{d},\"posted\":{d},\"rej_stale\":{d},\"rej_no_effect\":{d},\"rej_other\":{d},\"effects_missing\":{d},\"c1\":{d},\"takeovers\":{d},\"model_requests\":{d},", .{
         m.proposed, m.posted, m.rej_stale, m.rej_no_effect, m.rej_other, m.effects_missing, m.c1, m.takeovers, m.requests,
@@ -387,11 +387,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--profile")) {
             i += 1;
             profile = args[i];
-            if (std.mem.eql(u8, profile, "p1a")) flags |= abi.ConfigFlag.trust_ax
-            else if (std.mem.eql(u8, profile, "untrusted")) {}
-            else if (std.mem.eql(u8, profile, "v2")) flags |= abi.ConfigFlag.sched_v2
-            else if (std.mem.eql(u8, profile, "v2trust")) flags |= abi.ConfigFlag.sched_v2 | abi.ConfigFlag.trust_ax
-            else return error.BadProfile;
+            if (std.mem.eql(u8, profile, "p1a")) flags |= abi.ConfigFlag.trust_ax else if (std.mem.eql(u8, profile, "untrusted")) {} else if (std.mem.eql(u8, profile, "v2")) flags |= abi.ConfigFlag.sched_v2 else if (std.mem.eql(u8, profile, "v2trust")) flags |= abi.ConfigFlag.sched_v2 | abi.ConfigFlag.trust_ax else return error.BadProfile;
         } else if (std.mem.eql(u8, a, "--flags")) {
             i += 1;
             flags |= try std.fmt.parseInt(u32, args[i], 0);

@@ -283,4 +283,3 @@ pub fn tokensFor(e: *const Engine, r: Rect) u32 {
 pub fn keyframeTokens(e: *const Engine) u32 {
     return @min(e.tokensFor(.{ .w = @intCast(e.cfg.display_w), .h = @intCast(e.cfg.display_h) }), e.cfg.keyframe_token_cap);
 }
-

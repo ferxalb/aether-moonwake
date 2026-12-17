@@ -150,7 +150,7 @@ pub fn upsertEv(id: u64, kind: Kind, auth: bool, frame: abi.Rect, value: u64) De
     const val = std.fmt.bufPrint(&d.value, "v{d}", .{value}) catch unreachable;
     d.ev = .{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
         .id = id,
-        .role = @intFromEnum(kind),
+        .role = @backingInt(kind),
         .flags = if (auth) abi.AxFlag.authoritative else 0,
         .frame = frame,
         .label = .{ .ptr = &d.label, .len = @intCast(lbl.len) },
@@ -268,4 +268,3 @@ pub fn startBuild(s: *Sim, at: u64) void {
     s.w.build_end = at + s.rnd().intRangeAtMost(u64, 5, 20) * sec;
     s.w.next_line = at;
 }
-

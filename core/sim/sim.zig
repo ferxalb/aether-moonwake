@@ -232,7 +232,6 @@ pub const Sim = struct {
         s.gpa.destroy(s);
     }
 
-
     // Members implemented in part files; call sites are unchanged.
     pub const addEl = sim_world.addEl;
     pub const buildWorld = sim_world.buildWorld;
@@ -277,9 +276,8 @@ fn report(s: *Sim, w: *std.Io.Writer, minutes: f64, label: []const u8) !void {
         \\"observations":{d},"superseded":{d},"inferences":{d},"vision_tokens":{d},"vision_tokens_per_min":{d:.0},
         \\"proposed":{d},"posted":{d},"rejected_stale":{d},"rejected_other":{d},"gt_wrong_target":{d},"host_dropped_old_gen":{d},
     , .{
-        label,                    @tagName(s.mode),     @tagName(s.ack), s.cfg.flags, s.cfg.flags & abi.ConfigFlag.no_ax_cover == 0, s.clock_period / ms, s.adversarial, s.lying_ax,     minutes,           m.events,          m.feeds,    m.polls, m.polls_empty,
-        m.observations_delivered, m.superseded, m.inferences,         m.vision_tokens,   @as(f64, @floatFromInt(m.vision_tokens)) / minutes,
-        m.proposed,               m.posted_actions,     m.rejected_stale,  m.rejected_other,  m.gt_wrong_target, m.host_dropped_old_gen,
+        label,                    @tagName(s.mode), @tagName(s.ack), s.cfg.flags,     s.cfg.flags & abi.ConfigFlag.no_ax_cover == 0,      s.clock_period / ms, s.adversarial,    s.lying_ax,       minutes,          m.events,          m.feeds,                m.polls, m.polls_empty,
+        m.observations_delivered, m.superseded,     m.inferences,    m.vision_tokens, @as(f64, @floatFromInt(m.vision_tokens)) / minutes, m.proposed,          m.posted_actions, m.rejected_stale, m.rejected_other, m.gt_wrong_target, m.host_dropped_old_gen,
     });
     try w.print(
         \\"takeovers":{d},"async_cancels":{d},
@@ -291,13 +289,19 @@ fn report(s: *Sim, w: *std.Io.Writer, minutes: f64, label: []const u8) !void {
         \\"hash":"{x:0>16}","commands":{d}}}
         \\
     , .{
-        m.takeovers,           m.async_cancels,
-        m.staleness.pct(0.5),  m.staleness.pct(0.95), m.staleness.pct(0.99), m.staleness.pct(1.0),
-        m.staleness_engine.pct(0.5), m.staleness_engine.pct(0.95), m.staleness_engine.pct(0.99),
-        m.action_age.pct(0.5), m.action_age.pct(0.95),
-        m.violations_c1,       m.violations_c3,       m.violations_c6,       m.violations_c7, st.memory_used, st.events_invalid, st.obs_subsumed_tiles,
-        st.observations,       st.obs_lost,           st.actions_stale,      st.rejects_dropped, st.ax_overflow,
-        s.hasher.final(),      s.hasher.count,
+        m.takeovers,                  m.async_cancels,
+        m.staleness.pct(0.5),         m.staleness.pct(0.95),
+        m.staleness.pct(0.99),        m.staleness.pct(1.0),
+        m.staleness_engine.pct(0.5),  m.staleness_engine.pct(0.95),
+        m.staleness_engine.pct(0.99), m.action_age.pct(0.5),
+        m.action_age.pct(0.95),       m.violations_c1,
+        m.violations_c3,              m.violations_c6,
+        m.violations_c7,              st.memory_used,
+        st.events_invalid,            st.obs_subsumed_tiles,
+        st.observations,              st.obs_lost,
+        st.actions_stale,             st.rejects_dropped,
+        st.ax_overflow,               s.hasher.final(),
+        s.hasher.count,
     });
 }
 
@@ -345,11 +349,7 @@ pub fn main(init: std.process.Init) !void {
             // v2: revision 2 scheduler + untrusted AX. v2trust: revision 2 scheduler + trusted AX.
             i += 1;
             const pr = args[i];
-            if (std.mem.eql(u8, pr, "p1a")) flags |= abi.ConfigFlag.trust_ax
-            else if (std.mem.eql(u8, pr, "untrusted")) {}
-            else if (std.mem.eql(u8, pr, "v2")) flags |= abi.ConfigFlag.sched_v2
-            else if (std.mem.eql(u8, pr, "v2trust")) flags |= abi.ConfigFlag.sched_v2 | abi.ConfigFlag.trust_ax
-            else return error.BadProfile;
+            if (std.mem.eql(u8, pr, "p1a")) flags |= abi.ConfigFlag.trust_ax else if (std.mem.eql(u8, pr, "untrusted")) {} else if (std.mem.eql(u8, pr, "v2")) flags |= abi.ConfigFlag.sched_v2 else if (std.mem.eql(u8, pr, "v2trust")) flags |= abi.ConfigFlag.sched_v2 | abi.ConfigFlag.trust_ax else return error.BadProfile;
         } else if (std.mem.eql(u8, a, "--flags")) {
             i += 1; // raw ConfigFlag bits (ablation)
             flags |= try std.fmt.parseInt(u32, args[i], 0);

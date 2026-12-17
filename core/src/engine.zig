@@ -296,7 +296,6 @@ pub const Engine = struct {
 
     // ------------------------------------------------------------ feed
 
-
     // Members implemented in part files; call sites are unchanged.
     pub const feed = engine_feed.feed;
     pub const noteChange = engine_feed.noteChange;

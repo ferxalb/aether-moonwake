@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuse a commit whose staged Zig files are not formatted by the pinned `zig fmt`.
+# Enable once per clone: git config core.hooksPath .githooks
+exec sh "$(git rev-parse --show-toplevel)/core/scripts/check_fmt.sh" --staged

@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
         const r = try trace.replay(gpa, data);
         const dt = std.Io.Timestamp.now(io, .awake).nanoseconds - t0;
         std.debug.print("{s}: hash={x:0>16} commands={d} feeds={d} polls={d} observations={d} posted={d} arch={s} mode={s} replay_ms={d}\n", .{
-            path,                   r.hash,                     r.commands, r.feeds, r.polls, r.stats.observations, r.stats.actions_posted,
+            path,                       r.hash,                 r.commands,               r.feeds, r.polls, r.stats.observations, r.stats.actions_posted,
             @tagName(builtin.cpu.arch), @tagName(builtin.mode), @divTrunc(dt, 1_000_000),
         });
     }

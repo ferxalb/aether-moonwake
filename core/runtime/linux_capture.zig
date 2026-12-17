@@ -294,4 +294,3 @@ pub const Input = struct {
         }
     }
 };
-

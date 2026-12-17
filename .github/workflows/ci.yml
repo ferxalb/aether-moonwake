@@ -1,5 +1,5 @@
 # Continuous integration for every pushed branch commit (pull requests show these checks on their head commit).
-# Validates only: file size limit, core symbols, unit/runtime/E2E suites and the installer tests.
+# Validates only: formatting, file size limit, core symbols, unit/runtime/E2E suites and the installer tests.
 # It never builds release archives, signs, uploads artifacts or publishes; that is release.yml, run only by a
 # version tag push or by hand.
 name: ci
@@ -23,7 +23,27 @@ env:
   ZIG_SHA256_MACOS_ARM64: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
 
 jobs:
+  # Cheap gate first: unformatted or oversized sources fail in about a minute, before the long suites start.
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
+        run: |
+          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256_LINUX_X86_64}  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Zig formatting (every file)
+        run: sh core/scripts/check_fmt.sh
+      - name: Source file size limit
+        run: sh core/scripts/check_file_lines.sh
+
   installer:
+    needs: format
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -33,6 +53,7 @@ jobs:
       - run: sh packaging/test_installer.sh
 
   linux-x86_64:
+    needs: format
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -59,6 +80,7 @@ jobs:
         run: sh scripts/validate_linux.sh
 
   macos-arm64:
+    needs: format
     runs-on: macos-15
     timeout-minutes: 30
     steps:

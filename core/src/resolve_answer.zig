@@ -247,9 +247,8 @@ pub fn contextText(d: *Desk, o: CtxOpts, w: *BufWriter) void {
         w.print("w{d} ", .{wi});
         w.quoted(wn.title[0..wn.title_len]);
         w.print(" app={s} {d},{d},{d},{d} z{d} vis{d}%{s} stable{d}ms\n", .{
-            wn.app[0..wn.app_len], wn.bounds.x, wn.bounds.y, wn.bounds.w, wn.bounds.h, wn.z,
-            wn.vis_pm / 10,        if (d.focus_win == wi) " focus" else "",
-            if (o.now > 0) @min(99999, d.windowStableMs(@intCast(wi), o.now)) else 0,
+            wn.app[0..wn.app_len], wn.bounds.x,                             wn.bounds.y,                                                              wn.bounds.w, wn.bounds.h, wn.z,
+            wn.vis_pm / 10,        if (d.focus_win == wi) " focus" else "", if (o.now > 0) @min(99999, d.windowStableMs(@intCast(wi), o.now)) else 0,
         });
         if (wn.vis_pm == 0 and o.only_win == desk_mod.no_win) {
             w.raw("  (fully covered; ask for it explicitly)\n");
@@ -296,4 +295,3 @@ pub fn countWins(d: *const Desk) u32 {
 }
 
 // ------------------------------------------------------------------------------------------------ tests
-

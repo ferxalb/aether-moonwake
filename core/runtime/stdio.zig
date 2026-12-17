@@ -7,7 +7,7 @@ pub fn writeAll(fd: c.fd_t, data: []const u8) void {
     while (off < data.len) {
         const n = c.write(fd, data.ptr + off, data.len - off);
         if (n <= 0) {
-            if (n < 0 and std.c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            if (n < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;
             return;
         }
         off += @intCast(n);
@@ -69,7 +69,7 @@ pub const LineReader = struct {
                 r.end = 0;
             }
             const n = c.read(r.fd, r.buf.ptr + r.end, r.buf.len - r.end);
-            if (n < 0 and std.c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            if (n < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;
             if (n <= 0) {
                 r.eof = true;
                 continue;

@@ -323,7 +323,6 @@ pub const TRect = struct {
 
 pub const testing = std.testing;
 
-
 test {
     _ = damage_test;
 }

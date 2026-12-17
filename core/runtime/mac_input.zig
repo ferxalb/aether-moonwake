@@ -245,4 +245,3 @@ test "background keyboard input only targets a process's frontmost window" {
     try std.testing.expectEqual(@as(?i32, null), backgroundTarget(l.slice(), 7)); // not the front window of pid 50
     try std.testing.expectEqual(@as(?i32, null), backgroundTarget(l.slice(), 8));
 }
-

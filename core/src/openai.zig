@@ -232,7 +232,6 @@ pub const audio_clear = "{\"type\":\"input_audio_buffer.clear\"}";
 
 pub const testing = std.testing;
 
-
 test {
     _ = openai_decode;
     _ = openai_test;

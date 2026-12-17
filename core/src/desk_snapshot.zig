@@ -219,4 +219,3 @@ pub fn elem(d: *const Desk, slot: u32) ?*const elements.Element {
 }
 
 // ------------------------------------------------------------------------------------------------ damage and pixels
-

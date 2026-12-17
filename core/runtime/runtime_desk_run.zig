@@ -36,7 +36,6 @@ const LabelTarget = Runtime.LabelTarget;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-
 extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn fclose(f: *anyopaque) c_int;
 extern "c" fn fread(p: [*]u8, sz: usize, n: usize, f: *anyopaque) usize;

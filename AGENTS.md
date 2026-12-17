@@ -77,7 +77,10 @@ Read README.md before editing. Review the affected interfaces and tests first.
 
 ## Process
 
-- **CI validates, release releases.** Branch pushes run `ci.yml` only (size limit, symbols, Linux and macOS suites,
+- **Formatted or not delivered.** Every Zig file must pass the pinned `zig fmt` before it is committed, pushed, reviewed or
+  released (`sh core/scripts/check_fmt.sh`). Enable the hook once per clone: `git config core.hooksPath .githooks`.
+  Never commit with `--no-verify`. If the pinned `zig fmt` rewrites code (not only whitespace), build and test the result.
+- **CI validates, release releases.** Branch pushes run `ci.yml` only (format, size limit, symbols, Linux and macOS suites,
   installer tests). `release.yml` runs only on a version tag push or a manual dispatch; never trigger it from commits.
 - Keep changes small. No speculative abstractions: add a trait or interface only when there is a second real implementation.
 - New dependencies need a written reason, a license check (no AGPL in the default build), and a size/latency cost estimate.

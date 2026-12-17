@@ -34,7 +34,6 @@ const LinkJob = Runtime.LinkJob;
 const LocalCmd = Runtime.LocalCmd;
 const LabelTarget = Runtime.LabelTarget;
 
-
 pub const DeskKind = enum(u8) { press, click, set_value, key, scroll };
 
 /// Decision thread: attempt to match a natural-language or structured request against the local desktop map
@@ -161,8 +160,8 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
     if (rt.local.active) rt.finishLocal(false, "Superseded.");
     rt.local = .{ .active = true, .from_task = false, .kind = intent.IntentKind.click };
     const kb: u8 = @truncate(m.b);
-    if (kb > @intFromEnum(DeskKind.scroll)) return rt.finishLocal(false, "Bad step.");
-    const kind: DeskKind = @enumFromInt(kb);
+    if (kb > @backingInt(DeskKind.scroll)) return rt.finishLocal(false, "Bad step.");
+    const kind: DeskKind = @fromBackingInt(@intCast(kb));
     const risk: u32 = if (m.b & 0x100 != 0) 100 else 0; // a cached step can only raise the risk
     if (kind == .key) return rt.localPropose(.{ .kind = abi.ActionKind.key, .arg = @intCast(m.a), .risk = risk });
     if (kind == .scroll) {
@@ -222,7 +221,7 @@ pub const StepOutcome = enum { done, unverified, not_executed };
 pub fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) StepOutcome {
     if (label.len > 255 or 1 + label.len + value.len > text_cap) return .not_executed;
     const extra: u64 = if (kind == .scroll) (@as(u64, key) << 16) else 0;
-    var m: Msg = .{ .kind = .desk_act, .a = if (kind == .key) key else id, .b = @as(u64, @intFromEnum(kind)) | (if (force) @as(u64, 0x100) else 0) | extra };
+    var m: Msg = .{ .kind = .desk_act, .a = if (kind == .key) key else id, .b = @as(u64, @backingInt(kind)) | (if (force) @as(u64, 0x100) else 0) | extra };
     m.text[0] = @intCast(label.len);
     @memcpy(m.text[1..][0..label.len], label);
     @memcpy(m.text[1 + label.len ..][0..value.len], value);

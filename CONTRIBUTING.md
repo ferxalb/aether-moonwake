@@ -38,7 +38,7 @@ docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_t
     ubuntu:24.04 sh /t.sh /dist/aether-moonwake-VERSION-linux-x86_64.tar.gz
 ```
 
-Every branch push runs `ci.yml`: the file size limit, core symbols, the Linux and macOS validation suites and the installer tests. It never packages, signs or publishes.
+Every branch push runs `ci.yml`: formatting of every Zig file, the file size limit, core symbols, the Linux and macOS validation suites and the installer tests. It never packages, signs or publishes. Unformatted Zig is refused locally too once the hook is enabled (`git config core.hooksPath .githooks`); check by hand with `sh core/scripts/check_fmt.sh`.
 
 The release workflow runs only on a version tag push or by hand. To rehearse a signed build, run `gh workflow run release.yml --ref BRANCH -f version=VERSION` with the version from `core/runtime/runtime.zig`. Inspect the release-bundle artifact. Only a matching tag push can publish. Preview tags such as `v0.0.1.rc-02` publish immediately. Stable tags such as `v0.0.1` create a draft for manual publication. Public verification downloads every asset and checks installation on Linux.
 

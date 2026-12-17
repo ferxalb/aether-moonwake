@@ -205,4 +205,3 @@ pub fn buildInstructions(rt: *Runtime) void {
     }
     rt.instructions_len = if (w.ok()) w.len else 0;
 }
-

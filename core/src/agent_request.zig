@@ -307,4 +307,3 @@ pub fn onFailure(a: *Agent, f: *const provider.Failure) void {
     a.deadline = a.now +| (a.cfg.retry_base_ns << shift);
     a.first_event_deadline = std.math.maxInt(u64);
 }
-

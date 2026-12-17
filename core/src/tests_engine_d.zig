@@ -146,20 +146,30 @@ test "live correction bumps generation, marks obsolete turns, and requests keyfr
 test "pure zig semantic element matcher ranks interactive exact match first" {
     var h = try H.init(cfgDefault());
     defer h.deinit();
-    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
-        .id = 1,
-        .role = 12, // group
-        .flags = abi.AxFlag.enabled,
-        .frame = .{ .x = 0, .y = 0, .w = 400, .h = 300 },
-        .label = .{ .ptr = "Save Panel".ptr, .len = 10 },
-    } } });
-    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
-        .id = 2,
-        .role = 2, // button
-        .flags = abi.AxFlag.enabled,
-        .frame = .{ .x = 20, .y = 20, .w = 80, .h = 28 },
-        .label = .{ .ptr = "Save".ptr, .len = 4 },
-    } } });
+    _ = h.feed(.{
+        .kind = abi.Ev.ax_upsert,
+        .u = .{
+            .ax = .{
+                .id = 1,
+                .role = 12, // group
+                .flags = abi.AxFlag.enabled,
+                .frame = .{ .x = 0, .y = 0, .w = 400, .h = 300 },
+                .label = .{ .ptr = "Save Panel".ptr, .len = 10 },
+            },
+        },
+    });
+    _ = h.feed(.{
+        .kind = abi.Ev.ax_upsert,
+        .u = .{
+            .ax = .{
+                .id = 2,
+                .role = 2, // button
+                .flags = abi.AxFlag.enabled,
+                .frame = .{ .x = 20, .y = 20, .w = 80, .h = 28 },
+                .label = .{ .ptr = "Save".ptr, .len = 4 },
+            },
+        },
+    });
     var matches: [4]@import("elements.zig").Store.Match = undefined;
     const n = h.e.store.matchQuery("save", &matches);
     try testing.expectEqual(@as(u32, 2), n);
@@ -186,13 +196,18 @@ test "background_first: unrelated human input does not interrupt background sema
         .flags = abi.WindowFlag.visible,
         .bounds = .{ .x = 700, .y = 0, .w = 600, .h = 500 },
     } } });
-    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
-        .id = 55,
-        .role = 2, // button
-        .flags = abi.AxFlag.enabled | abi.AxFlag.authoritative,
-        .frame = .{ .x = 50, .y = 60, .w = 100, .h = 30 },
-        .label = .{ .ptr = "Increment".ptr, .len = 9 },
-    } } });
+    _ = h.feed(.{
+        .kind = abi.Ev.ax_upsert,
+        .u = .{
+            .ax = .{
+                .id = 55,
+                .role = 2, // button
+                .flags = abi.AxFlag.enabled | abi.AxFlag.authoritative,
+                .frame = .{ .x = 50, .y = 60, .w = 100, .h = 30 },
+                .label = .{ .ptr = "Increment".ptr, .len = 9 },
+            },
+        },
+    });
     const o0 = try h.session();
 
     // Propose background semantic action on Window A
@@ -327,13 +342,18 @@ test "background_first: contradictory AX metadata is rejected conservatively" {
         .label = .{ .ptr = "Ghost".ptr, .len = 5 },
     } } });
     // Disabled element
-    _ = h.feed(.{ .kind = abi.Ev.ax_upsert, .u = .{ .ax = .{
-        .id = 78,
-        .role = 2,
-        .flags = 0, // disabled
-        .frame = .{ .x = 50, .y = 50, .w = 80, .h = 28 },
-        .label = .{ .ptr = "Disabled".ptr, .len = 8 },
-    } } });
+    _ = h.feed(.{
+        .kind = abi.Ev.ax_upsert,
+        .u = .{
+            .ax = .{
+                .id = 78,
+                .role = 2,
+                .flags = 0, // disabled
+                .frame = .{ .x = 50, .y = 50, .w = 80, .h = 28 },
+                .label = .{ .ptr = "Disabled".ptr, .len = 8 },
+            },
+        },
+    });
     const o0 = try h.session();
 
     _ = h.feed(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = .{
@@ -360,4 +380,3 @@ test "background_first: contradictory AX metadata is rejected conservatively" {
     const r2 = H.find(c2, abi.Cmd.reject) orelse return error.MissingReject;
     try testing.expectEqual(abi.RejectReason.ax_contradiction, r2.u.reject.reason);
 }
-
