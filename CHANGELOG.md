@@ -4,6 +4,12 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+### Fixed
+
+- `open <app>` and `focus <app>` took the typed words literally, so "open the calculator" failed. They now ignore articles and a trailing "app", accept Spanish ("abre la calculadora", "cambia a Safari"), map common translated and everyday names ("calculadora", "ajustes", "task manager") and, when nothing matches exactly, open the closest installed application ("calculater", "calc", "chrome"). The result names what was opened: `Calculator opened (for "calculadora")`. This works without a model or an API key. On Linux, matching stays within the launch allowlist.
+- When no installed application matches and an API key is set, the request goes to the model instead of failing. Without a key, or with `moonwake do`, the local error stands.
+- Requests that chain steps with "y", "luego" or "después" ("abre Notas y escribe hola") go to the model, like "and" and "then".
+
 ## [0.0.1.rc-03] — Preview
 
 ### Added

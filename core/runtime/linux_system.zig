@@ -110,6 +110,11 @@ pub fn resolveAllowedDesktopApp(name: []const u8) ?[*:0]const u8 {
     return null;
 }
 
+/// Offers the launch allowlist's names to `best`, so "calculater" or "editr" still finds an allowed application.
+pub fn listApps(best: *moonwake.app_name.Best) void {
+    for (allowed_desktop_apps) |entry| best.consider(entry.alias);
+}
+
 /// Applications launched by openApp, reaped with WNOHANG so exited ones never linger as zombies in a long-lived
 /// service. Only these PIDs are waited on (an embedder's own children are never touched). Bounded: when every slot
 /// holds a live application, further launches are refused rather than leaking untracked children.

@@ -42,6 +42,7 @@ pub const keychainDelete = system.keychainDelete;
 pub const screenRecordingGranted = system.screenRecordingGranted;
 pub const requestScreenRecording = system.requestScreenRecording;
 pub const openApp = system.openApp;
+pub const listApps = system.listApps;
 
 pub const Mic = mic.Mic;
 pub const hasInputDevice = mic.hasInputDevice;

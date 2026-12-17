@@ -25,6 +25,7 @@ pub const keychainDelete = impl.keychainDelete;
 pub const screenRecordingGranted = impl.screenRecordingGranted;
 pub const requestScreenRecording = impl.requestScreenRecording;
 pub const openApp = impl.openApp;
+pub const listApps = impl.listApps;
 pub const Monitor = impl.Monitor;
 pub const OdlRect = impl.OdlRect;
 pub const OdlWinInfo = impl.OdlWinInfo;

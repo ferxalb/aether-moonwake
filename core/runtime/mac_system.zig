@@ -2,6 +2,7 @@
 const std = @import("std");
 const cf = @import("cf.zig");
 const sync = @import("sync.zig");
+const app_name = @import("moonwake").app_name;
 
 // ------------------------------------------------------------------------------------------------ confirmation
 
@@ -109,5 +110,32 @@ pub fn openApp(name: []const u8, timeout_ns: u64) bool {
         if (r == pid) return (status & 0x7f) == 0 and ((status >> 8) & 0xff) == 0;
         if (sync.now() > deadline) return true; // still running: LaunchServices is slow, the launch is under way
         sync.sleepNs(5 * std.time.ns_per_ms);
+    }
+}
+
+/// Folders whose top-level bundles LaunchServices knows by name; ~/Applications is added from $HOME.
+const app_dirs = [_][:0]const u8{ "/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities" };
+/// Directory entries read per listApps call across all folders, so a huge folder cannot stall the worker.
+const max_app_entries = 4096;
+
+/// Offers every installed application's name ("Calculator" for Calculator.app) to `best`. Reads directory
+/// entries only (no bundle is opened) and stops after `max_app_entries`.
+pub fn listApps(best: *app_name.Best) void {
+    var budget: usize = max_app_entries;
+    for (app_dirs) |d| scanApps(d, best, &budget);
+    const home = std.c.getenv("HOME") orelse return;
+    var buf: [512]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&buf, "{s}/Applications", .{std.mem.sliceTo(home, 0)}, 0) catch return;
+    scanApps(p, best, &budget);
+}
+
+fn scanApps(dir: [*:0]const u8, best: *app_name.Best, budget: *usize) void {
+    const d = std.c.opendir(dir) orelse return;
+    defer _ = std.c.closedir(d);
+    while (budget.* > 0) {
+        const ent = std.c.readdir(d) orelse return;
+        budget.* -= 1;
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (name.len > 4 and name[0] != '.' and std.mem.endsWith(u8, name, ".app")) best.consider(name[0 .. name.len - 4]);
     }
 }

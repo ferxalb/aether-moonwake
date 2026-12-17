@@ -5,6 +5,7 @@ const sync = @import("sync.zig");
 const mac = @import("platform.zig");
 const net = @import("net.zig");
 const press_seq = @import("press_seq.zig");
+const app_launch = @import("app_launch.zig");
 const runtime = @import("runtime.zig");
 
 const abi = moonwake.abi;
@@ -329,18 +330,27 @@ pub fn inputLoop(rt: *Runtime) void {
     }
 }
 
+/// What open_app reports: the app opened, and the request when it named the app differently.
+fn openedText(b: []u8, opened: ?[]const u8, name: []const u8) []const u8 {
+    const o = opened orelse return std.fmt.bufPrint(b, "no application named \"{s}\"", .{name}) catch "not found";
+    if (std.mem.eql(u8, o, name)) return std.fmt.bufPrint(b, "{s} opened", .{o}) catch "opened";
+    return std.fmt.bufPrint(b, "{s} opened (for \"{s}\")", .{ o, name }) catch "opened";
+}
+
 pub fn auxLoop(rt: *Runtime) void {
     while (rt.aux_q.pop(std.math.maxInt(u64))) |job| {
         switch (job.kind) {
             .quit => return,
             .open_app => {
                 const name = job.text[0..job.len];
-                const ok = rt.opts.simulate or mac.openApp(name, 3 * std.time.ns_per_s);
+                var rb: [moonwake.app_name.max_name]u8 = undefined;
+                const opened: ?[]const u8 = if (rt.opts.simulate) name else app_launch.open(name, 3 * std.time.ns_per_s, &rb);
+                const ok = opened != null;
                 // Give the app a moment to take focus before the next observation.
                 if (ok) sync.sleepNs(250 * std.time.ns_per_ms);
                 var m: Msg = .{ .kind = .function_done, .a = job.fn_index, .b = @intFromBool(job.local), .flag = ok };
                 var b: [300]u8 = undefined;
-                m.setText(if (ok) (std.fmt.bufPrint(&b, "{s} opened", .{name}) catch "opened") else (std.fmt.bufPrint(&b, "no application named \"{s}\"", .{name}) catch "not found"));
+                m.setText(openedText(&b, opened, name));
                 rt.post(m);
             },
             .desk_proc_run => {
