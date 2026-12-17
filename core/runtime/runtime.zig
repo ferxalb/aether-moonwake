@@ -39,7 +39,7 @@ const observe = @import("runtime_observe.zig");
 const workers = @import("runtime_workers.zig");
 const link = @import("runtime_link.zig");
 
-pub const version = "0.0.1.rc-01";
+pub const version = "0.0.1.rc-02";
 
 pub const ConfirmMode = types.ConfirmMode;
 pub const Options = types.Options;
@@ -182,7 +182,6 @@ pub const Runtime = struct {
     voice: ?*@import("voice.zig").Voice = null,
     sim_version: std.atomic.Value(u32) = .init(0),
 
-
     // Shared records and the methods implemented in the runtime_*.zig modules (internal unless documented).
     pub const AuxJob = jobs.AuxJob;
     pub const AxCopy = jobs.AxCopy;
@@ -280,7 +279,7 @@ pub const Runtime = struct {
     // ============================================================================================ public API
 
     pub fn submit(rt: *Runtime, text: []const u8, mode: SubmitMode) void {
-        var m: Msg = .{ .kind = .submit, .a = @intFromEnum(mode) };
+        var m: Msg = .{ .kind = .submit, .a = @backingInt(mode) };
         m.setText(text);
         rt.post(m);
     }
@@ -419,7 +418,6 @@ pub const Runtime = struct {
         @field(rt.stats, field) = v;
         rt.stats_mutex.unlock();
     }
-
 };
 
 test {

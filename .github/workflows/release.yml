@@ -1,17 +1,19 @@
 # Release build for macOS (arm64, x86_64) and Linux (x86_64).
-# Triggers on version tags (v0.0.1.rc-01, v0.0.1, ...) or manual workflow_dispatch.
+# Triggers on version tags (v0.0.1.rc-02, v0.0.1, ...) or manual workflow_dispatch.
 # The tag version (without leading 'v') must match `pub const version` in core/runtime/runtime.zig.
 # Prerelease tags (containing rc/alpha/beta/-) publish as GitHub Pre-releases so `install.sh` can fetch them immediately.
 # Stable tags (vMAJOR.MINOR.PATCH) create a Draft release for maintainer review.
 name: release
 
 on:
+  pull_request:
   push:
+    branches: [main]
     tags: ["v[0-9]*.[0-9]*.[0-9]*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build (e.g. 0.0.1.rc-01); must match core/runtime/runtime.zig"
+        description: "Version to build (e.g. 0.0.1.rc-02); must match core/runtime/runtime.zig"
         required: true
 
 permissions:
@@ -23,7 +25,27 @@ env:
   ZIG_SHA256_MACOS_ARM64: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
 
 jobs:
-  macos-arm64:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          REQUEST: ${{ inputs.version }}
+        run: |
+          v=$(sh packaging/release_version.sh)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - run: sh packaging/test_installer.sh
+
+  macos:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -31,34 +53,27 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Resolve version
-        id: version
-        run: |
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
-          v="${v#v}"
-          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' core/runtime/runtime.zig)
-          if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-
       - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
         run: |
-          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
           echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
       - name: Native macOS validation suite
+        if: matrix.arch == 'arm64'
         working-directory: core
         run: sh scripts/validate_macos.sh
 
-      - name: Import code-signing identity (self-signed; ad hoc without secrets)
+      - name: Import code-signing identity
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         env:
           P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
         run: |
-          if [ -z "$P12_BASE64" ]; then
-            echo "::warning::MACOS_SIGN_P12_BASE64 is not set: ad-hoc signature, users grant permissions again after each update"
-            exit 0
+          if [ -z "$P12_BASE64" ] || [ -z "$P12_PASSWORD" ]; then
+            echo "::error::Both macOS signing secrets are required"
+            exit 1
           fi
           umask 077
           printf "%s" "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
@@ -69,93 +84,34 @@ jobs:
           echo "MOONWAKE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
           echo "MOONWAKE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
-      - name: Build macOS arm64 release archive
-        run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist arm64
+      - name: Build macOS ${{ matrix.arch }} release archive
+        run: sh packaging/macos/dist.sh "${{ needs.prepare.outputs.version }}" dist ${{ matrix.arch }}
 
       - name: Clean-prefix install, rollback and uninstall test
-        run: sh packaging/macos/clean_install_test.sh "dist/aether-moonwake-${{ steps.version.outputs.version }}-macos-arm64.tar.gz" dist/SHA256SUMS
+        if: matrix.arch == 'arm64'
+        run: sh packaging/macos/clean_install_test.sh "dist/aether-moonwake-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.tar.gz" dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
-          name: aether-moonwake-${{ steps.version.outputs.version }}-macos-arm64
+          name: aether-moonwake-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}
           path: |
             dist/aether-moonwake-*.tar.gz
-            dist/DEPENDENCIES-macos-arm64.txt
-          if-no-files-found: error
-
-  macos-x86_64:
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Resolve version
-        id: version
-        run: |
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
-          v="${v#v}"
-          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' core/runtime/runtime.zig)
-          if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-
-      - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
-        run: |
-          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
-          echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-
-      - name: Import code-signing identity (self-signed; ad hoc without secrets)
-        env:
-          P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
-        run: |
-          if [ -z "$P12_BASE64" ]; then
-            echo "::warning::MACOS_SIGN_P12_BASE64 is not set: ad-hoc signature, users grant permissions again after each update"
-            exit 0
-          fi
-          umask 077
-          printf "%s" "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
-          printf "%s" "$P12_PASSWORD" > "$RUNNER_TEMP/sign.pass"
-          kc="$RUNNER_TEMP/moonwake-sign.keychain-db"
-          id=$(sh packaging/macos/signing.sh import "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass" "$kc")
-          rm -f "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass"
-          echo "MOONWAKE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
-          echo "MOONWAKE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
-
-      - name: Build macOS x86_64 release archive (universal macOS SDK)
-        run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist x86_64
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aether-moonwake-${{ steps.version.outputs.version }}-macos-x86_64
-          path: |
-            dist/aether-moonwake-*.tar.gz
-            dist/DEPENDENCIES-macos-x86_64.txt
+            dist/DEPENDENCIES-macos-${{ matrix.arch }}.txt
           if-no-files-found: error
 
   linux-x86_64:
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-
-      - name: Resolve version
-        id: version
-        run: |
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
-          v="${v#v}"
-          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' core/runtime/runtime.zig)
-          if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
+          fetch-depth: 0
 
       - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
         run: |
-          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
           echo "${ZIG_SHA256_LINUX_X86_64}  zig.tar.xz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
@@ -165,7 +121,17 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             libx11-dev libxdamage-dev libxcomposite-dev libxtst-dev libxfixes-dev libatspi2.0-dev zlib1g-dev \
-            libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
+            llvm libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
+
+      - name: Check Zig formatting on changed files
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git diff --relative --name-only -z --diff-filter=ACMR "$BASE" HEAD -- '*.zig' | sed -z 's|^|./|' | xargs -0 -r zig fmt --check
+      - name: Check core symbols
+        working-directory: core
+        run: sh scripts/check_symbols.sh zig .zig-cache/symcheck
 
       - name: Full Linux validation suite
         working-directory: core
@@ -173,7 +139,7 @@ jobs:
 
       - name: Build Linux x86_64 release archive
         run: |
-          sh packaging/linux/dist.sh "${{ steps.version.outputs.version }}" dist
+          sh packaging/linux/dist.sh "${{ needs.prepare.outputs.version }}" dist
           mv dist/DEPENDENCIES.txt dist/DEPENDENCIES-linux-x86_64.txt
 
       - name: Check reproducibility (two independent builds)
@@ -182,38 +148,53 @@ jobs:
       - name: Install from the archive in a clean container and run the keyless demo
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_test.sh:/t.sh:ro" \
-            ubuntu:24.04 sh /t.sh "/dist/aether-moonwake-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
+            ubuntu:24.04 sh /t.sh "/dist/aether-moonwake-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz"
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
-          name: aether-moonwake-${{ steps.version.outputs.version }}-linux-x86_64
+          name: aether-moonwake-${{ needs.prepare.outputs.version }}-linux-x86_64
           path: |
             dist/aether-moonwake-*.tar.gz
             dist/DEPENDENCIES-linux-x86_64.txt
           if-no-files-found: error
 
-  publish-release:
-    needs: [macos-arm64, macos-x86_64, linux-x86_64]
-    if: github.event_name == 'push'
+  assemble:
+    needs: [prepare, macos, linux-x86_64]
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - run: sh packaging/assemble.sh "${{ needs.prepare.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/
 
-      - name: Assemble unified SHA256SUMS and publish GitHub Release
+  publish-release:
+    needs: assemble
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="${GITHUB_REF_NAME#v}"
-          install -m 755 install.sh dist/install.sh
-          (cd dist && sha256sum aether-moonwake-*.tar.gz install.sh DEPENDENCIES-*.txt > SHA256SUMS)
-          cat dist/SHA256SUMS
-
+          (cd dist && sha256sum -c SHA256SUMS)
           is_pre=0
           case "$v" in *rc*|*alpha*|*beta*|*-*) is_pre=1 ;; esac
 
@@ -230,3 +211,10 @@ jobs:
           fi
 
           gh release create "$@" dist/aether-moonwake-*.tar.gz dist/install.sh dist/SHA256SUMS dist/DEPENDENCIES-*.txt
+
+  verify-preview:
+    needs: publish-release
+    if: contains(github.ref_name, '-')
+    uses: ./.github/workflows/verify.yml
+    with:
+      tag: ${{ github.ref_name }}

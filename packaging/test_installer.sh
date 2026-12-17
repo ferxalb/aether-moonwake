@@ -119,32 +119,37 @@ cat > "$MOCK_JSON" <<'EOF'
   {"tag_name": "v0.0.1", "draft": false, "prerelease": false}
 ]
 EOF
-# Extract parse_release_tag from install.sh and test both channels.
-awk_test() {
-    awk -v ch="$1" '
-    BEGIN { RS = ","; tag = ""; draft = ""; pre = ""; found = 0 }
-    {
-        if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
-            s = substr($0, RSTART, RLENGTH)
-            sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
-            if (tag != "" && draft != "true" && (ch == "preview" || pre != "true")) {
-                print tag; found = 1; exit 0
-            }
-            tag = s; draft = ""; pre = ""
-        }
-        if (match($0, /"draft"[[:space:]]*:[[:space:]]*(true|false)/)) {
-            s = substr($0, RSTART, RLENGTH); sub(/^"draft"[[:space:]]*:[[:space:]]*/, "", s); draft = s
-        }
-        if (match($0, /"prerelease"[[:space:]]*:[[:space:]]*(true|false)/)) {
-            s = substr($0, RSTART, RLENGTH); sub(/^"prerelease"[[:space:]]*:[[:space:]]*/, "", s); pre = s
-        }
-    }
-    END { if (!found && tag != "" && draft != "true" && (ch == "preview" || pre != "true")) print tag }' "$MOCK_JSON"
-}
-t_pre=$(awk_test preview)
-t_stb=$(awk_test stable)
-check "JSON parser skips draft and picks v0.0.1.rc-02 on preview" $([ "$t_pre" = "v0.0.1.rc-02" ]; echo $?) "$t_pre"
-check "JSON parser picks v0.0.1 on stable" $([ "$t_stb" = "v0.0.1" ]; echo $?) "$t_stb"
+# Exercise the actual installer through the release API and archive URL boundary.
+mkdir "$WORK/mock"
+cat > "$WORK/mock/uname" <<'EOF'
+#!/bin/sh
+echo "$TEST_OS"
+EOF
+cat > "$WORK/mock/curl" <<'EOF'
+#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+out=$2
+for url do :; done
+case "$url" in
+    https://api.github.com/repos/*/releases*) cp "$FIXTURES/releases.json" "$out" ;;
+    */SHA256SUMS) cp "$FIXTURES/SHA256SUMS" "$out" ;;
+    *) echo "$url" > "$FIXTURES/request"; exit 22 ;;
+esac
+EOF
+chmod +x "$WORK/mock/"*
+for target in macos-arm64 macos-x86_64 linux-x86_64; do
+    case "$target" in macos-*) os=Darwin ;; *) os=Linux ;; esac
+    for channel in preview stable; do
+        case "$channel" in preview) version=0.0.1.rc-02 ;; stable) version=0.0.1 ;; esac
+        : > "$WORK/request"
+        if TEST_OS="$os" FIXTURES="$WORK" PATH="$WORK/mock:$PATH" MOONWAKE_VERSION='' \
+            sh "$REPO/install.sh" --repo test/project --channel "$channel" --arch "${target#*-}" \
+            --prefix "$WORK/new" --quiet 2>/dev/null; then exit 1; fi
+        expected="https://github.com/test/project/releases/download/v$version/aether-moonwake-$version-$target.tar.gz"
+        check "$target $channel release URL" "$([ "$(cat "$WORK/request")" = "$expected" ]; echo $?)"
+    done
+done
 
 # 10. Uninstall leaves zero files behind
 sh "$PREFIX/share/moonwake/uninstall.sh" >/dev/null
