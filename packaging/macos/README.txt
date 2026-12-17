@@ -1,6 +1,7 @@
 AETHER Moonwake — macOS Preview Release
 
-  ./install.sh                       installs into ~/.local (use --prefix /usr/local with sudo for system-wide)
+  ./install.sh                       installs into ~/.local, and Moonwake.app into ~/Applications (Spotlight, Launchpad)
+                                     --app-dir <dir> picks another folder; --prefix /usr/local with sudo for system-wide
   moonwake permissions               grant Accessibility and Screen Recording to AETHER Moonwake (guided, waits for you)
   moonwake permissions status        check the permissions without prompting
   moonwake doctor                    verify permissions, display, capture and accessibility

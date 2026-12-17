@@ -157,5 +157,60 @@ check "uninstall.sh succeeds" $?
 left=$(find "$PREFIX" -type f 2>/dev/null || true)
 check "uninstall leaves zero files in prefix" $([ -z "$left" ]; echo $?) "$left"
 
+# 11. macOS: Moonwake.app moves from the hidden prefix to ~/Applications, survives rollback and is uninstalled whole
+make_mock_app_archive() { # make_mock_app_archive <ver> <out_tar_gz>: release layout, bin/moonwake links into the bundle
+    ver="$1"; out="$2"; top="aether-moonwake-$ver-macos-x86_64"; stage="$WORK/app-stage-$ver"
+    rm -rf "$stage" && mkdir -p "$stage/$top/bin" "$stage/$top/Moonwake.app/Contents/MacOS"
+    printf '#!/bin/sh\n[ "${1:-}" = "version" ] && echo "moonwake %s" && exit 0\necho ok\n' "$ver" \
+        > "$stage/$top/Moonwake.app/Contents/MacOS/moonwake"
+    chmod 755 "$stage/$top/Moonwake.app/Contents/MacOS/moonwake"
+    printf 'plist\n' > "$stage/$top/Moonwake.app/Contents/Info.plist"
+    ln -s ../Moonwake.app/Contents/MacOS/moonwake "$stage/$top/bin/moonwake"
+    cp "$REPO/install.sh" "$REPO/packaging/linux/uninstall.sh" "$stage/$top/"
+    COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out" "$top"
+}
+M1="$WORK/aether-moonwake-0.0.1.rc-01-macos-x86_64.app.tar.gz"
+M2="$WORK/aether-moonwake-0.0.1.rc-02-macos-x86_64.app.tar.gz"
+make_mock_app_archive "0.0.1.rc-01" "$M1"
+make_mock_app_archive "0.0.1.rc-02" "$M2"
+H="$WORK/home"; mkdir -p "$H"
+APPS_APP="$H/Applications/Moonwake.app"; LEGACY="$H/.local/lib/moonwake/Moonwake.app"; META="$H/.local/share/moonwake/install-meta.env"
+mac_install() {
+    HOME="$H" TEST_OS=Darwin PATH="$WORK/mock:$PATH" MOONWAKE_PREFIX='' MOONWAKE_APP_DIR='' \
+        sh "$REPO/install.sh" --arch x86_64 --quiet "$@"
+}
+
+# An install made before APP_DIR existed: bundle in the hidden prefix, nothing recorded.
+mac_install --from-archive "$M1" --app-dir "$H/.local/lib/moonwake"
+grep -v '^APP_DIR=' "$META" > "$META.tmp" && mv "$META.tmp" "$META"
+check "legacy layout: bundle in ~/.local/lib/moonwake" $([ -x "$LEGACY/Contents/MacOS/moonwake" ]; echo $?)
+
+mac_install --from-archive "$M2"
+check "upgrade with the default prefix succeeds" $?
+check "upgrade moves Moonwake.app to ~/Applications" $([ -x "$APPS_APP/Contents/MacOS/moonwake" ]; echo $?)
+got=$(readlink "$H/.local/bin/moonwake")
+check "bin/moonwake links into ~/Applications" $([ "$got" = "$APPS_APP/Contents/MacOS/moonwake" ]; echo $?) "$got"
+check "upgrade removes the legacy bundle and its folder" $([ ! -e "$H/.local/lib/moonwake" ]; echo $?)
+check "install-meta.env records APP_DIR" $(grep -qxF "APP_DIR=$APPS_APP" "$META"; echo $?)
+got=$("$H/.local/bin/moonwake" version)
+check "moved bundle runs 0.0.1.rc-02" $([ "$got" = "moonwake 0.0.1.rc-02" ]; echo $?) "$got"
+
+mac_install --rollback
+got=$("$H/.local/bin/moonwake" version)
+check "--rollback restores 0.0.1.rc-01 into ~/Applications" $([ "$got" = "moonwake 0.0.1.rc-01" ] && [ -d "$APPS_APP" ]; echo $?) "$got"
+check "--rollback does not recreate the legacy bundle" $([ ! -e "$LEGACY" ]; echo $?)
+check "--rollback keeps APP_DIR in install-meta.env" $(grep -qxF "APP_DIR=$APPS_APP" "$META"; echo $?)
+
+HOME="$H" sh "$H/.local/share/moonwake/uninstall.sh" >/dev/null
+check "uninstall removes Moonwake.app from ~/Applications" $([ ! -e "$APPS_APP" ]; echo $?)
+left=$(find "$H/.local" \( -type f -o -type l \) 2>/dev/null || true)
+check "uninstall leaves zero files or links in ~/.local" $([ -z "$left" ]; echo $?) "$left"
+
+mac_install --from-archive "$M2" --prefix "$WORK/custom"
+check "a custom prefix keeps the bundle inside the prefix" \
+    $([ -d "$WORK/custom/lib/moonwake/Moonwake.app" ] && [ ! -e "$APPS_APP" ]; echo $?)
+rc=0; mac_install --from-archive "$M2" --app-dir relative/dir 2>/dev/null || rc=$?
+check "a relative --app-dir is rejected" $([ "$rc" -ne 0 ]; echo $?)
+
 echo "=== installer test suite: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

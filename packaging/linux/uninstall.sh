@@ -1,7 +1,7 @@
 #!/bin/sh
 # Remove an AETHER Moonwake installation made by install.sh. Only the files listed in install-manifest.txt (next to this
-# script) are removed, then any directories they leave empty. User data is never touched: procedure files you saved
-# with `desk proc save <path>` stay where you put them.
+# script) and, on macOS, the Moonwake.app bundle are removed, then any directories they leave empty. User data is never
+# touched: procedure files you saved with `desk proc save <path>` stay where you put them.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -10,6 +10,11 @@ PREFIX=$(CDPATH= cd -- "$HERE/../.." && pwd) # this script lives in <prefix>/sha
 [ -f "$MANIFEST" ] || { echo "uninstall.sh: no install manifest at $MANIFEST" >&2; exit 1; }
 
 dirs=""
+# macOS: remove Moonwake.app whole, wherever install.sh put it (~/Applications by default; see APP_DIR).
+app=$(sed -n 's/^APP_DIR=//p' "$HERE/install-meta.env" 2>/dev/null | head -n 1)
+case "$app" in
+    /*/Moonwake.app) rm -rf -- "$app"; case "$app" in "$PREFIX"/*) dirs=$(dirname -- "$app") ;; esac ;;
+esac
 while IFS= read -r f; do
     case "$f" in
         /*) ;;

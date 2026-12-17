@@ -4,6 +4,10 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+### Changed
+
+- macOS: the installer puts `Moonwake.app` in `~/Applications`, so Spotlight, Launchpad and Finder's Applications list find it. Earlier releases hid it in `~/.local/lib/moonwake`. An upgrade moves the existing bundle there and removes the old copy. `--app-dir <dir>` (or `MOONWAKE_APP_DIR`) picks another folder. A custom `--prefix` without `--app-dir` keeps the bundle inside the prefix, as before. The location is recorded in `install-meta.env` (`APP_DIR`), which updates, `--rollback` and `uninstall.sh` follow. `uninstall.sh` removes the bundle whole.
+
 ### Fixed
 
 - `open <app>` and `focus <app>` took the typed words literally, so "open the calculator" failed. They now ignore articles and a trailing "app", accept Spanish ("abre la calculadora", "cambia a Safari"), map common translated and everyday names ("calculadora", "ajustes", "task manager") and, when nothing matches exactly, open the closest installed application ("calculater", "calc", "chrome"). The result names what was opened: `Calculator opened (for "calculadora")`. This works without a model or an API key. On Linux, matching stays within the launch allowlist.
