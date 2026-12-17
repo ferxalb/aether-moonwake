@@ -63,6 +63,18 @@ fi
 sleep 0.8
 
 dk() { timeout 15 "$BIN" desk "$1" 2>&1; }
+# wait_ui <title> <needle>: target <title> and poll `observe` until it shows <needle>, for at most 20 s.
+# Apps start at different speeds on shared runners; a fixed sleep races the first window map.
+wait_ui() {
+    end=$(( $(date +%s) + 20 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        dk "target $1" >/dev/null
+        ui=$(timeout 5 "$BIN" observe 2>&1)
+        has "$ui" "$2" && return 0
+        sleep 0.25
+    done
+    return 1
+}
 st() { grep "^$1=" "$WORK/gtk4_state.txt" 2>/dev/null | head -1 | cut -d= -f2-; }
 
 echo "=== real-app Linux e2e ==="
@@ -84,8 +96,7 @@ check "mcp exposes moonwake_capabilities and compressed image/png screenshot" \
 
 # 3. GTK4 app: observe, find, verified click, unverified no-op refusal, toggle + state_changed procedure, scroll, modal dialog
 spawn "$WORK/gtk4_app" "$WORK/gtk4_state.txt"
-sleep 1.2
-dk "target GTK4 Test App" >/dev/null
+wait_ui "GTK4 Test App" "Increment"
 obs=$(timeout 15 "$BIN" observe 2>&1)
 check "CLI observe shows live GTK4 desktop map" $(has "$obs" "Increment"; echo $?) "$obs"
 fnd=$(timeout 15 "$BIN" find "button Increment" 2>&1)
