@@ -1,0 +1,163 @@
+//! Public runtime types (options, events, stats) and the decision-thread inbox message.
+const std = @import("std");
+const moonwake = @import("moonwake");
+const mac = @import("platform.zig");
+
+const abi = moonwake.abi;
+const provider = moonwake.provider;
+
+// ================================================================================================ public types
+
+pub const ConfirmMode = enum {
+    /// system alert (works headless; default)
+    dialog,
+    /// an attached UI answers via `confirm` (the app)
+    ui,
+    /// deny every confirmation (unattended runs that must never act consequentially)
+    deny,
+};
+
+pub const Options = struct {
+    model: []const u8 = "gpt-6.2-sol",
+    reasoning_effort: ?[]const u8 = "low",
+    /// screenshot / model space width (aspect follows the display)
+    max_width: u32 = 1280,
+    jpeg_quality: f32 = 0.8,
+    api_key: ?[]const u8 = null,
+    responses_ws_url: []const u8 = "wss://api.openai.com/v1/responses",
+    responses_http_url: []const u8 = "https://api.openai.com/v1/responses",
+    realtime_url: []const u8 = "wss://api.openai.com/v1/realtime?intent=transcription",
+    transcribe_model: []const u8 = "gpt-live-transcribe",
+    force_http: bool = false,
+    confirm: ConfirmMode = .dialog,
+    confirm_timeout_s: f64 = 30,
+    max_steps: u32 = 60,
+    /// minimum quiet time before an observation is taken
+    settle_ns: u64 = 150 * std.time.ns_per_ms,
+    /// upper bound on waiting for the screen to settle
+    settle_max_ns: u64 = 3 * std.time.ns_per_s,
+    /// instructions appended to the built-in system prompt
+    extra_instructions: []const u8 = "",
+    takeover: bool = true,
+    /// Prefer background semantic/window execution with conflict-aware interruption and explicit foreground auth.
+    background_first: bool = true,
+    /// Optional target process id or window title substring for background targeting.
+    target_pid: i32 = 0,
+    target_title: []const u8 = "",
+    /// Test mode: synthetic screen, no input posted, no accessibility, apps "open" instantly. Exercises the provider
+    /// link, agent and engine end to end without permissions (malformed-response and connection-failure tests).
+    simulate: bool = false,
+    environ: std.process.Environ = .empty,
+    env_map: ?*const std.process.Environ.Map = null,
+};
+
+pub const EventKind = enum(u32) {
+    status = 1,
+    assistant = 2,
+    assistant_delta = 3,
+    action = 4,
+    warning = 5,
+    usage = 6,
+    confirm_request = 7,
+    finished = 8,
+    transcript = 9,
+    local_result = 10,
+    takeover = 11,
+    error_ = 12,
+    transcript_partial = 13,
+    speech = 14,
+};
+
+pub const Event = struct {
+    kind: EventKind,
+    /// confirm_request: action id; finished: outcome (1 done, 2 failed, 3 stopped)
+    id: u64 = 0,
+    t_ns: u64 = 0,
+    text: [1024]u8 = undefined,
+    len: u16 = 0,
+
+    pub fn textSlice(e: *const Event) []const u8 {
+        return e.text[0..e.len];
+    }
+};
+
+pub const SubmitMode = enum(u8) {
+    /// local command if it parses as one, else a model task (or a correction of the running task)
+    auto,
+    /// always a new model task
+    task,
+    /// deterministic local command only
+    local,
+};
+
+pub const Stats = struct {
+    tasks: u64 = 0,
+    requests: u64 = 0,
+    steps: u64 = 0,
+    actions_posted: u64 = 0,
+    actions_rejected: u64 = 0,
+    actions_stale: u64 = 0,
+    takeovers: u64 = 0,
+    captures: u64 = 0,
+    observations: u64 = 0,
+    tokens_in: u64 = 0,
+    tokens_out: u64 = 0,
+    tokens_cached: u64 = 0,
+    /// last request: send → first provider event, and → first action proposal (ns)
+    last_ttfe_ns: u64 = 0,
+    last_ttfa_ns: u64 = 0,
+    last_obs_ns: u64 = 0,
+    last_obs_bytes: u64 = 0,
+    ws_connects: u64 = 0,
+    transport: u8 = 0, // 0 none, 1 websocket, 2 http
+};
+
+// ================================================================================================ inbox
+
+pub const text_cap = 2048;
+
+pub const Msg = struct {
+    kind: Kind,
+    a: u64 = 0,
+    b: u64 = 0,
+    flag: bool = false,
+    n_rects: u8 = 0,
+    rects: [16]abi.Rect = undefined,
+    ev: provider.Event = .ignored,
+    scratch: ?*provider.Scratch = null,
+    tap_ev: mac.TapEvent = .{},
+    text: [text_cap]u8 = undefined,
+    len: u16 = 0,
+
+    const Kind = enum {
+        submit,
+        desk_act,
+        cancel,
+        resume_task,
+        stop,
+        confirm,
+        safety_answer,
+        frame,
+        ax_ready,
+        input_done,
+        function_done,
+        provider_event,
+        transport_error,
+        user_input,
+        speech_onset,
+        transcript,
+        window_sync,
+        shutdown,
+        wake,
+    };
+
+    pub fn setText(m: *Msg, s: []const u8) void {
+        const n = @min(s.len, text_cap);
+        @memcpy(m.text[0..n], s[0..n]);
+        m.len = @intCast(n);
+    }
+    pub fn textSlice(m: *const Msg) []const u8 {
+        return m.text[0..m.len];
+    }
+};
+

@@ -1,0 +1,16 @@
+# Source files that predate the 450-line limit, with their ceilings. Shrink them; never raise a ceiling.
+549 core/bench/bench.zig
+988 core/runtime/linux.zig
+1036 core/sim/sim.zig
+1399 core/sim/workloads.zig
+596 core/src/abi.zig
+1302 core/src/agent.zig
+462 core/src/damage.zig
+1038 core/src/desk.zig
+570 core/src/elements.zig
+1777 core/src/engine.zig
+600 core/src/openai.zig
+1222 core/src/procedure.zig
+1301 core/src/resolve.zig
+1331 core/src/tests.zig
+674 core/src/vision.zig

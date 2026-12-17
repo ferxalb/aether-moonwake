@@ -1,4 +1,4 @@
-//! Linux platform adapter in Zig over runtime/linux_pal.c (X11/XDamage/XComposite/XTest/XShape + AT-SPI 2 + Portals).
+//! Linux platform adapter in Zig over the runtime/linux_pal_*.c shims (X11/XDamage/XComposite/XTest/XShape + AT-SPI 2 + Portals).
 //! Provides the exact same runtime interface as mac.zig so the CLI, MCP, service and tests
 //! share one production Zig runtime.
 const std = @import("std");
@@ -11,86 +11,12 @@ const OdlX11 = opaque {};
 const OdlAx = opaque {};
 const OdlX11Mon = opaque {};
 
-pub const OdlRect = extern struct {
-    x: i32 = 0,
-    y: i32 = 0,
-    w: i32 = 0,
-    h: i32 = 0,
-};
-
-pub const OdlWinInfo = extern struct {
-    window_id: u64 = 0,
-    pid: i32 = 0,
-    flags: u32 = 0,
-    x: i32 = 0,
-    y: i32 = 0,
-    w: i32 = 0,
-    h: i32 = 0,
-    z: u16 = 0,
-    title_len: u8 = 0,
-    app_len: u8 = 0,
-    title: [128]u8 = undefined,
-    app: [64]u8 = undefined,
-};
-
-const OdlAxNode = extern struct {
-    id: u64,
-    parent: u64,
-    role: u32,
-    flags: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    label: [64]u8,
-    label_len: u8,
-    value: [96]u8,
-    value_len: u8,
-    actionable: u8,
-    win_idx: u8,
-};
-
-pub const OdlAxWin = extern struct {
-    window_id: u64 = 0,
-    pid: i32 = 0,
-    x: i32 = 0,
-    y: i32 = 0,
-    w: i32 = 0,
-    h: i32 = 0,
-    node_start: u32 = 0,
-    node_count: u32 = 0,
-    active: u8 = 0,
-    app_len: u8 = 0,
-    title_len: u8 = 0,
-    app: [64]u8 = undefined,
-    title: [128]u8 = undefined,
-};
-
-pub const Capabilities = extern struct {
-    /// 0=headless, 1=x11, 2=xwayland, 3=wayland
-    session_type: u32 = 0,
-    x11_available: u8 = 0,
-    xdamage: u8 = 0,
-    xcomposite: u8 = 0,
-    xtest: u8 = 0,
-    xshape: u8 = 0,
-    atspi_bus: u8 = 0,
-    atspi_events: u8 = 0,
-    portal_desktop: u8 = 0,
-    portal_screencast: u8 = 0,
-    portal_remote_desktop: u8 = 0,
-    portal_screenshot: u8 = 0,
-    pipewire_runtime: u8 = 0,
-
-    pub fn sessionName(c: Capabilities) []const u8 {
-        return switch (c.session_type) {
-            1 => "x11",
-            2 => "xwayland",
-            3 => "wayland",
-            else => "headless",
-        };
-    }
-};
+const pal_abi = @import("pal_abi.zig");
+pub const OdlRect = pal_abi.OdlRect;
+pub const OdlWinInfo = pal_abi.OdlWinInfo;
+const OdlAxNode = pal_abi.OdlAxNode;
+pub const OdlAxWin = pal_abi.OdlAxWin;
+pub const Capabilities = pal_abi.Capabilities;
 
 extern fn odl_x11_open(enable_overlay: c_int) ?*OdlX11;
 extern fn odl_x11_close(c: ?*OdlX11) void;

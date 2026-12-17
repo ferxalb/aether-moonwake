@@ -1,0 +1,78 @@
+//! Records passed between the decision thread and the runtime's bounded worker queues.
+const std = @import("std");
+const moonwake = @import("moonwake");
+const mac = @import("platform.zig");
+
+const abi = moonwake.abi;
+
+pub const PendingProp = struct { p: abi.Propose, text: [256]u8 };
+
+pub const AxJob = union(enum) {
+    snapshot,
+    press: struct { id: u64, action_id: u64, gen: u32 },
+    set_value: struct { id: u64, action_id: u64, gen: u32, text: [256]u8, len: u16 },
+    quit,
+};
+
+pub const AxCopy = struct {
+    nodes: []Node,
+    n: usize = 0,
+    wins: [8]mac.OdlAxWin = @splat(.{}),
+    n_wins: usize = 0,
+    pid: i32 = 0,
+    window_id: u64 = 0,
+    app: [64]u8 = undefined,
+    app_len: u8 = 0,
+    title: [128]u8 = undefined,
+    title_len: u8 = 0,
+    /// where keyboard focus really is (the PAL reports it apart from the snapshotted target when it can)
+    focus_pid: i32 = 0,
+    focus_window_id: u64 = 0,
+
+    pub const Node = struct { id: u64, parent: u64, role: u32, flags: u32, rect: abi.Rect, label: [64]u8, label_len: u8, value: [96]u8, value_len: u8, win_idx: u8 = 0 };
+};
+
+pub const PostJob = struct {
+    gen: u32,
+    id: u64,
+    post: abi.Post,
+    text: [256]u8,
+    quit: bool = false,
+};
+
+pub const AuxJob = struct {
+    kind: enum { open_app, desk_proc_run, quit },
+    fn_index: u8 = 0,
+    local: bool = false,
+    from_task: bool = false,
+    text: [256]u8 = undefined,
+    len: u16 = 0,
+};
+
+pub const ConfirmJob = struct {
+    kind: enum { action, safety, quit },
+    id: u64 = 0,
+    text: [512]u8 = undefined,
+    len: u16 = 0,
+};
+
+pub const LinkJob = struct {
+    kind: enum { send, steer, abandon, prewarm, quit },
+    req_id: u32 = 0,
+    buf: u8 = 0,
+    len: usize = 0,
+};
+
+pub const LocalCmd = struct {
+    active: bool = false,
+    from_task: bool = false,
+    kind: u32 = 0,
+    arg: u32 = 0,
+    query: [256]u8 = undefined,
+    query_len: u16 = 0,
+    waiting_ax: bool = false,
+    unverified: bool = false, // set just before finishLocal when the action was dispatched but not confirmed
+    action_id: u64 = 0,
+    candidates: [9]u64 = undefined,
+    n_candidates: u8 = 0,
+};

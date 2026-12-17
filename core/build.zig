@@ -1,5 +1,19 @@
 const std = @import("std");
 
+/// Linux platform shims, one cohesive unit per file (see runtime/linux_pal_types.h for the shared records).
+const linux_c_sources = [_][]const u8{
+    "runtime/linux_pal_x11.c",
+    "runtime/linux_pal_capture.c",
+    "runtime/linux_pal_png.c",
+    "runtime/linux_pal_mon.c",
+    "runtime/linux_pal_input.c",
+    "runtime/linux_pal_ax.c",
+    "runtime/linux_pal_ax_walk.c",
+    "runtime/linux_pal_ax_snapshot.c",
+    "runtime/linux_pal_caps.c",
+    "runtime/linux_overlay.c",
+};
+
 // Pinned toolchain: Zig 0.17.1 (see AGENTS.md). Steps:
 //   zig build                 static libmoonwake_core.a + include/moonwake_core.h into zig-out/
 //   zig build test            unit, adversarial and ABI tests
@@ -8,6 +22,8 @@ const std = @import("std");
 //   zig build workloads -- [args]   task-driven workload simulator (revision 2 scheduler evaluation)
 //   zig build replay -- f     replay a trace and print the command-stream hash
 //   zig build bench -- [args] latency/throughput benchmarks (always ReleaseFast)
+//   zig build test-pal        Linux PAL record layouts (C vs Zig) and PNG encoder, on any host
+//   zig build check-linux     type-check the Linux runtime's Zig code from any host (no C headers needed)
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -50,6 +66,42 @@ pub fn build(b: *std.Build) void {
     c_step.dependOn(&b.addRunArtifact(c_exe).step);
     test_step.dependOn(&b.addRunArtifact(c_exe).step);
 
+    // Linux PAL seam on every host: C/Zig record layouts and the zlib PNG encoder (no X11 needed).
+    const pal_mod = b.createModule(.{
+        .root_source_file = b.path("tests/pal_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "pal_abi", .module = b.createModule(.{ .root_source_file = b.path("runtime/pal_abi.zig") }) }},
+    });
+    for ([_][]const u8{ "tests/c_pal_layout.c", "runtime/linux_pal_png.c" }) |src| {
+        pal_mod.addCSourceFile(.{ .file = b.path(src), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    }
+    pal_mod.linkSystemLibrary("z", .{});
+    const pal_test = b.addTest(.{ .root_module = pal_mod, .use_llvm = true });
+    const pal_step = b.step("test-pal", "Run Linux PAL layout and PNG encoder tests (any host)");
+    pal_step.dependOn(&b.addRunArtifact(pal_test).step);
+    test_step.dependOn(&b.addRunArtifact(pal_test).step);
+
+    // Type-checks the Linux runtime's Zig code from any host: Linux-only branches are otherwise never analyzed off
+    // Linux. Compiles Zig only (no C shims, no linking), so no X11, AT-SPI or D-Bus headers are needed.
+    const linux_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    const check_linux = b.addObject(.{
+        .name = "check_linux",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("runtime/main.zig"),
+            .target = linux_target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "moonwake", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = linux_target,
+                .optimize = optimize,
+            }) }},
+        }),
+    });
+    b.step("check-linux", "Type-check the Linux runtime's Zig code from any host").dependOn(&check_linux.step);
+
     // runtime (I/O allowed; never part of libmoonwake_core.a): the `moonwake` executable and libmoonwake.a for embedders.
     // Built on macOS (CoreGraphics/Accessibility/ImageIO/Security/AudioToolbox) and Linux (X11/XTest/XDamage/XShape/AT-SPI2).
     if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
@@ -84,8 +136,8 @@ pub fn build(b: *std.Build) void {
             }
         } else if (target.result.os.tag == .linux) {
             for ([_]*std.Build.Module{ rt_mod, capi_mod }) |m| {
-                for ([_][]const u8{ "runtime/linux_pal.c", "runtime/linux_overlay.c" }) |src| {
-                    m.addCSourceFile(.{ .file = b.path(src), .flags = &.{ "-std=c11", "-Wall", "-Wextra" } });
+                for (linux_c_sources) |src| {
+                    m.addCSourceFile(.{ .file = b.path(src), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
                 }
                 for ([_][]const u8{ "x11", "xtst", "xdamage", "xfixes", "xext", "xcomposite", "atspi-2", "dbus-1", "gobject-2.0", "glib-2.0", "z" }) |syslib| {
                     m.linkSystemLibrary(syslib, .{});

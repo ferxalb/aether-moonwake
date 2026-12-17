@@ -17,6 +17,9 @@ if [ -z "${CHROMIUM:-}" ]; then
     done
 fi
 
+echo "=== [0/6] Source file size limit ==="
+sh scripts/check_file_lines.sh
+
 echo "=== [1/6] Build (ReleaseSafe) ==="
 zig build -Doptimize=ReleaseSafe
 
