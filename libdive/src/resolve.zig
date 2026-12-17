@@ -1012,6 +1012,10 @@ pub fn contextText(d: *Desk, o: CtxOpts, w: *BufWriter) void {
             const inter = n.nflags & desk_mod.NodeFlag.interactive != 0;
             if (!inter and !(o.text and e.role == 5 and e.label_len > 0)) continue;
             if (e.frame.w <= 0 or e.frame.h <= 0) continue;
+            // Hidden controls (closed menus report a sentinel position far off screen) cannot be acted on by
+            // position and would crowd the bounded map out of the visible ones.
+            if (e.flags & abi.AxFlag.offscreen != 0) continue;
+            if (wn.bounds.w > 0 and wn.bounds.h > 0 and !desk_mod.intersects(e.frame, wn.bounds)) continue;
             if (shown >= o.per_window) {
                 w.raw("  ...\n");
                 break;
@@ -1247,6 +1251,9 @@ test "context text is compact, bounded, snapshot-bound and hides secure values" 
     d.beginSnapshot(f.w);
     _ = d.upsert(11, f.w, testUp(1, 0, 1, abi.AxFlag.enabled, .{ .x = 100, .y = 50, .w = 600, .h = 400 }, "Contacts", ""));
     _ = d.upsert(11, f.w, testUp(9000, 1, 14, abi.AxFlag.enabled | abi.AxFlag.secure, .{ .x = 120, .y = 300, .w = 200, .h = 24 }, "Password", "hunter2"));
+    // Closed-menu items: AT-SPI reports a sentinel position far off screen, or the offscreen state.
+    _ = d.upsert(11, f.w, testUp(9001, 1, 9, abi.AxFlag.enabled | abi.AxFlag.has_action, .{ .x = -2147483171, .y = -2147483453, .w = 1, .h = 1 }, "Quit", ""));
+    _ = d.upsert(11, f.w, testUp(9002, 1, 9, abi.AxFlag.enabled | abi.AxFlag.offscreen, .{ .x = 120, .y = 340, .w = 80, .h = 20 }, "Preferences", ""));
     d.endSnapshot(11, f.w);
     var buf: [4096]u8 = undefined;
     var w: BufWriter = .{ .buf = &buf };
@@ -1255,6 +1262,8 @@ test "context text is compact, bounded, snapshot-bound and hides secure values" 
     try testing.expect(std.mem.indexOf(u8, w.slice(), "hunter2") == null);
     try testing.expect(std.mem.indexOf(u8, w.slice(), "\"Password\"") != null);
     try testing.expect(std.mem.indexOf(u8, w.slice(), " secure") != null);
+    try testing.expect(std.mem.indexOf(u8, w.slice(), "Quit") == null);
+    try testing.expect(std.mem.indexOf(u8, w.slice(), "Preferences") == null);
     // a tiny buffer overflows safely
     var tiny: [64]u8 = undefined;
     var tw: BufWriter = .{ .buf = &tiny };

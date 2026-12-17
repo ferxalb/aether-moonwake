@@ -5,6 +5,7 @@ const std = @import("std");
 const dive = @import("dive");
 const sync = @import("sync.zig");
 const overlay_x11 = @import("linux_overlay.zig");
+const echo = @import("linux_echo.zig");
 
 const OdlX11 = opaque {};
 const OdlAx = opaque {};
@@ -186,6 +187,18 @@ pub const Display = struct {
 
 // ------------------------------------------------------------------------------------------------ capture + compressed PNG
 
+/// The agent cursor overlay is on unless OPENDIVE_CURSOR_OVERLAY=0: the person sees where the agent acts.
+fn overlayEnabled(v: ?[*:0]const u8) bool {
+    const s = std.mem.span(v orelse return true);
+    return !std.mem.eql(u8, s, "0");
+}
+
+test overlayEnabled {
+    try std.testing.expect(overlayEnabled(null));
+    try std.testing.expect(overlayEnabled("1"));
+    try std.testing.expect(!overlayEnabled("0"));
+}
+
 pub const Capturer = struct {
     display: Display,
     x11: ?*OdlX11 = null,
@@ -200,7 +213,7 @@ pub const Capturer = struct {
 
     pub fn init(gpa: std.mem.Allocator, display: Display) !Capturer {
         const stride = display.model_w * 4;
-        const enable_overlay: c_int = if (std.c.getenv("OPENDIVE_CURSOR_OVERLAY") != null) 1 else 0;
+        const enable_overlay: c_int = @intFromBool(overlayEnabled(std.c.getenv("OPENDIVE_CURSOR_OVERLAY")));
         const scratch_len = (1 + @as(usize, display.model_w) * 3) * @as(usize, display.model_h);
         // Allocate first, open the display last, so a failed allocation releases everything already acquired.
         const png_scratch = try gpa.alloc(u8, scratch_len);
@@ -378,10 +391,12 @@ pub const Input = struct {
     }
 
     pub fn move(in: *const Input, p: Point, _: i64) void {
+        noteEcho(p);
         odl_fg_move(in.x11, @intFromFloat(p.x), @intFromFloat(p.y));
     }
 
     pub fn click(in: *const Input, p: Point, button: u32, count: u32, _: u32, _: i64) void {
+        noteEcho(p);
         odl_fg_click(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), button, count);
     }
 
@@ -410,27 +425,40 @@ pub const Input = struct {
     }
 
     pub fn drag(in: *const Input, from: Point, to: Point, _: i64, alive: anytype) bool {
+        noteEcho(from);
         odl_fg_move(in.x11, @intFromFloat(from.x), @intFromFloat(from.y));
         if (!alive.ok()) return false;
+        noteEcho(to);
         odl_fg_move(in.x11, @intFromFloat(to.x), @intFromFloat(to.y));
         return true;
     }
 
     pub fn scroll(in: *const Input, p: Point, dx: i32, dy: i32, _: i64) void {
+        noteEcho(p);
         odl_fg_scroll(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy);
     }
 
     pub fn key(in: *const Input, code: u16, mods: u32, _: i64) void {
         const ks = macCodeToKeysym(code);
-        if (ks != 0) odl_fg_key(in.x11, ks, mods);
+        if (ks == 0) return;
+        echo.global.noteKey(sync.now());
+        odl_fg_key(in.x11, ks, mods);
     }
 
     pub fn typeText(in: *const Input, text: []const u8, _: i64) void {
         // Nothing is typed when any character has no keysym; verification then reports the step as unverified.
         if (!textTypeable(text)) return;
-        for (text) |ch| odl_fg_key(in.x11, asciiToKeysym(ch), 0);
+        for (text) |ch| {
+            echo.global.noteKey(sync.now());
+            odl_fg_key(in.x11, asciiToKeysym(ch), 0);
+        }
     }
 };
+
+/// Record a synthetic pointer post so the takeover monitor does not mistake it for the user.
+fn noteEcho(p: Point) void {
+    echo.global.notePointer(@intFromFloat(p.x), @intFromFloat(p.y), sync.now());
+}
 
 /// True when every byte of `text` maps to an X11 keysym (printable ASCII, Return, Tab, BackSpace, Escape).
 pub fn textTypeable(text: []const u8) bool {
@@ -789,6 +817,8 @@ pub const Tap = struct {
                 prev_x = rx;
                 prev_y = ry;
                 prev_mask = mask;
+                // The agent's own XTest post landing where it put the pointer is not the user.
+                if (flags != 0 and echo.global.isPointerEcho(rx, ry, sync.now())) flags = 0;
                 if (flags != 0) {
                     t.last_pid.store(pid, .release);
                     t.last_type.store(if (clicked) 1 else 5, .release);
@@ -802,12 +832,14 @@ pub const Tap = struct {
                     for (0..32) |i| {
                         if ((keys[i] & ~prev_keys[i]) != 0) new_press = true;
                     }
-                    if (new_press) {
+                    // Escape always reaches the engine; other keys inside the agent's own typing window are its echo.
+                    const escape = new_press and odl_escape_pressed(x11, &keys) != 0;
+                    if (new_press and (escape or !echo.global.isKeyEcho(sync.now()))) {
                         var awin: u64 = 0;
                         var apid: i32 = 0;
                         _ = odl_active_window(x11, &awin, &apid);
                         var kflags: u32 = dive.abi.UserInputFlag.keyboard;
-                        if (odl_escape_pressed(x11, &keys) != 0) kflags |= dive.abi.UserInputFlag.emergency;
+                        if (escape) kflags |= dive.abi.UserInputFlag.emergency;
                         t.last_pid.store(apid, .release);
                         t.last_type.store(10, .release);
                         t.on_input(t.ctx, .{ .x = rx, .y = ry, .pid = apid, .window_id = awin, .flags = kflags });
@@ -1026,4 +1058,5 @@ test "zlib PNG encoder compresses UI frame far smaller than raw pixels" {
 
 test {
     _ = overlay_x11;
+    _ = echo;
 }

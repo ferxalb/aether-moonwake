@@ -62,7 +62,7 @@ const usage =
     \\  --no-takeover        do not stop on human input (not recommended)
     \\  --simulate           test mode: synthetic screen, nothing is clicked or typed
     \\
-    \\environment: OPENAI_API_KEY (model escalation only), OPENDIVE_MODEL, OPENDIVE_CURSOR_OVERLAY (draw cursor),
+    \\environment: OPENAI_API_KEY (model escalation only), OPENDIVE_MODEL, OPENDIVE_CURSOR_OVERLAY=0 (hide cursor),
     \\  OPENDIVE_RESPONSES_WS_URL, OPENDIVE_RESPONSES_URL, OPENDIVE_REALTIME_URL (endpoint overrides)
     \\
     \\Only escalated model requests leave the machine; see PRIVACY.md. Give MCP access only to trusted clients.
@@ -446,5 +446,5 @@ test {
     // Platform adapter tests (pure helpers such as the launch allowlist and text mapping) run with the runtime tests.
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = @import("mac.zig");
-    _ = .{ rtm, identity, permissions, diag };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig") };
 }

@@ -501,17 +501,23 @@ pub const Agent = struct {
         detail_original: bool = true,
         local_tools: bool = true,
         screenshot: openai.ImageRef,
+        /// Per-turn context (e.g. the live desktop map). Sent as input, not instructions, so the cached prompt prefix
+        /// (instructions and tools) stays identical across turns.
+        context: []const u8 = "",
     };
 
     /// Writes the request for the current `send` command into `w`.
     pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
-        var inputs: [3 + max_fn]openai.Input = undefined;
+        var inputs: [4 + max_fn]openai.Input = undefined;
         var n: usize = 0;
         var lane_buf: [16]u8 = undefined;
         const lane: ?[]const u8 = if (a.lane == 0) null else std.fmt.bufPrint(&lane_buf, "l{d}", .{a.lane % 30}) catch null;
-        var intro: [goal_cap + 1600]u8 = undefined;
-        if (a.head_len == 0) {
-            // Fresh chain (first turn, or the provider lost the conversation): goal + bounded summary + screen.
+        var intro: [goal_cap + 1600 + notes_cap + max_fn * (512 + 96)]u8 = undefined;
+        // HTTP requests run with store=false, so the provider keeps no response to chain from: every HTTP turn is a
+        // fresh, self-contained chain. WebSocket mode chains through the connection-local cache.
+        const chained = a.head_len > 0 and o.transport == .websocket;
+        if (!chained) {
+            // Fresh chain (first turn, HTTP, or the provider lost the conversation): goal + bounded summary + screen.
             var iw = json.Writer.init(&intro);
             iw.raw("Task: ");
             iw.raw(a.goal[0..a.goal_len]);
@@ -521,12 +527,31 @@ pub const Agent = struct {
                 const sn = a.ctx.formatSummary(-1, 0, a.obs_seq, a.gen, &sb);
                 iw.raw(sb[0..@min(sn, sb.len)]);
             }
+            for (0..if (a.head_len > 0) a.n_fn else 0) |i| {
+                iw.raw("\n\nResult of ");
+                iw.raw(a.fns[i].nameSlice());
+                iw.raw(": ");
+                iw.raw(a.fn_out[i][0..a.fn_out_len[i]]);
+            }
+            if (a.head_len > 0 and a.n_acked > 0) {
+                // No computer call to acknowledge on a fresh chain: tell the model what the user approved.
+                iw.raw("\n\nThe user approved these safety checks for the next step:");
+                for (a.acked[0..a.n_acked]) |*c| {
+                    iw.raw(" ");
+                    iw.raw(c.message[0..c.message_len]);
+                }
+            }
+            if (a.step > 1) iw.raw("\n\nThe screenshot shows the screen now, after the steps above. If the task is done, reply with a short final answer instead of acting again.");
             if (a.notes_len > 0) {
                 iw.raw("\n\n");
                 iw.raw(a.notes[0..a.notes_len]);
             }
             inputs[n] = .{ .user_text = iw.slice() };
             n += 1;
+            if (o.context.len > 0) {
+                inputs[n] = .{ .user_text = o.context };
+                n += 1;
+            }
             inputs[n] = .{ .user_image = o.screenshot };
             n += 1;
         } else {
@@ -543,8 +568,14 @@ pub const Agent = struct {
                 inputs[n] = .{ .user_text = a.notes[0..a.notes_len] };
                 n += 1;
             }
+            if (o.context.len > 0) {
+                inputs[n] = .{ .user_text = o.context };
+                n += 1;
+            }
             if (!has_call) {
-                inputs[n] = .{ .user_image = o.screenshot };
+                // A chained request may carry a screenshot only inside a computer_call_output: the provider rejects
+                // a user image with previous_response_id. Point the model at the screenshot action instead.
+                inputs[n] = .{ .user_text = "No screenshot is attached to function results. Any desktop map in this turn is current; take a screenshot action if you need to see the screen." };
                 n += 1;
             }
         }
@@ -552,7 +583,7 @@ pub const Agent = struct {
             .transport = o.transport,
             .model = o.model,
             .instructions = o.instructions,
-            .previous_response_id = if (a.head_len > 0) a.head[0..a.head_len] else null,
+            .previous_response_id = if (chained) a.head[0..a.head_len] else null,
             .stream_id = lane,
             .reasoning_effort = o.reasoning_effort,
             .detail_original = o.detail_original,
@@ -1045,6 +1076,12 @@ test "agent: full turn with streaming overlap, rejection feedback and completion
     _ = try expectCmd(&a, .capture);
     a.observed(20, 9);
     const send2 = try expectCmd(&a, .send);
+    // HTTP runs with store=false: the same turn is a self-contained chain (goal, local summary, fresh screen).
+    w.reset();
+    a.writeRequest(&w, .{ .transport = .http, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/jpeg", .bytes = "K" } });
+    try testing.expect(json.get(w.slice(), "previous_response_id") == null);
+    try testing.expect(std.mem.indexOf(u8, w.slice(), "Progress so far") != null);
+    try testing.expect(std.mem.indexOf(u8, w.slice(), "computer_call_output") == null);
     w.reset();
     a.writeRequest(&w, .{ .transport = .websocket, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/jpeg", .bytes = "K" } });
     try testing.expectEqualStrings("resp_1", json.rawStr(w.slice(), "previous_response_id").?);
@@ -1142,6 +1179,9 @@ test "agent: safety checks require acknowledgement and are echoed" {
     var buf: [4096]u8 = undefined;
     var w = json.Writer.init(&buf);
     a.writeRequest(&w, .{ .transport = .http, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/png", .bytes = "P" } });
+    try testing.expect(std.mem.find(u8, w.slice(), "approved these safety checks") != null);
+    w.reset();
+    a.writeRequest(&w, .{ .transport = .websocket, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/png", .bytes = "P" } });
     try testing.expect(std.mem.find(u8, w.slice(), "acknowledged_safety_checks") != null);
 }
 
@@ -1169,7 +1209,8 @@ test "agent: function tools run locally and their outputs are returned" {
     var w = json.Writer.init(&buf);
     a.writeRequest(&w, .{ .transport = .websocket, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/png", .bytes = "P" } });
     try testing.expect(std.mem.find(u8, w.slice(), "function_call_output") != null);
-    try testing.expect(std.mem.find(u8, w.slice(), "input_image") != null);
+    try testing.expect(std.mem.find(u8, w.slice(), "input_image") == null); // chained: no user image
+    try testing.expect(std.mem.find(u8, w.slice(), "take a screenshot action") != null);
 }
 
 test "agent: mid-turn response.steer succeeds and handles incomplete_steered" {
@@ -1247,3 +1288,15 @@ test "agent: prolonged pause disconnect stays paused and reconciles uncertain po
     try testing.expect(std.mem.find(u8, w.slice(), "reconnecting with a fresh screenshot") != null);
 }
 
+test "agent: per-turn context goes in the input so the instructions stay a cacheable prefix" {
+    var a: Agent = .{};
+    a.start(0, 1, "press 7");
+    _ = try expectCmd(&a, .capture);
+    a.observed(1, 1);
+    _ = try expectCmd(&a, .send);
+    var buf: [4096]u8 = undefined;
+    var w = json.Writer.init(&buf);
+    a.writeRequest(&w, .{ .transport = .websocket, .model = "m", .instructions = "fixed", .context = "MAP button 7", .screenshot = .{ .mime = "image/png", .bytes = "P" } });
+    try testing.expectEqualStrings("fixed", json.rawStr(w.slice(), "instructions").?);
+    try testing.expect(std.mem.indexOf(u8, json.get(w.slice(), "input").?, "MAP button 7") != null);
+}
