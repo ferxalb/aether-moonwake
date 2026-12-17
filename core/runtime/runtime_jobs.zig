@@ -75,4 +75,7 @@ pub const LocalCmd = struct {
     action_id: u64 = 0,
     candidates: [9]u64 = undefined,
     n_candidates: u8 = 0,
+    /// The submitted request, kept so a failed open/focus can be handed to the model (see escalateLocal).
+    request: [256]u8 = undefined,
+    request_len: u16 = 0, // 0: no handoff (local-only mode, or the request did not fit)
 };

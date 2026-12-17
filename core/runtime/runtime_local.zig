@@ -145,6 +145,31 @@ pub fn finishLocal(rt: *Runtime, ok: bool, text: []const u8) void {
     if (!rt.agent.active()) rt.tap.arm(false);
 }
 
+/// Keeps the submitted request for escalateLocal. Called right after startLocal, before its result comes back.
+pub fn keepLocalRequest(rt: *Runtime, text: []const u8) void {
+    if (!rt.local.active or text.len > rt.local.request.len) return;
+    @memcpy(rt.local.request[0..text.len], text);
+    rt.local.request_len = @intCast(text.len);
+}
+
+/// A local open/focus that found no application ("open the calculadora", a nickname, another language) hands
+/// the original request to the model, which can resolve the name. Returns false, leaving the local failure to
+/// stand, in local-only mode, without an API key, or in simulation.
+pub fn escalateLocal(rt: *Runtime, reason: []const u8) bool {
+    const K = intent.IntentKind;
+    if (!rt.local.active or rt.local.request_len == 0) return false;
+    if (rt.local.kind != K.open_app and rt.local.kind != K.focus) return false;
+    if (rt.opts.simulate or !rt.hasApiKey()) return false;
+    var buf: [256]u8 = undefined;
+    const n = rt.local.request_len;
+    @memcpy(buf[0..n], rt.local.request[0..n]);
+    rt.local.active = false;
+    rt.local.from_task = false;
+    rt.emitf(.status, 0, "{s}; asking the model", .{reason});
+    rt.startModel(buf[0..n], .task);
+    return true;
+}
+
 pub fn resolveLocal(rt: *Runtime) void {
     const K = intent.IntentKind;
     rt.local.waiting_ax = false;

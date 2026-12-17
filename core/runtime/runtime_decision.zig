@@ -118,6 +118,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
         .input_done => rt.feedOne(.{ .kind = abi.Ev.action_result, .u = .{ .result = .{ .action_id = m.a, .ok = @intFromBool(m.flag) } } }),
         .function_done => {
             if (m.b == 1) {
+                if (!m.flag and rt.escalateLocal(m.textSlice())) return;
                 rt.finishLocal(m.flag, m.textSlice());
             } else if (m.b == 2) {
                 rt.emit(.local_result, if (m.flag) 0 else 1, m.textSlice());
@@ -170,7 +171,6 @@ pub fn onProviderEvent(rt: *Runtime, req_id: u32, ev: provider.Event, s: *const 
 // ---------------------------------------------------------------------------------------- submit / local
 
 pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode) void {
-    const now = sync.now();
     const text = std.mem.trim(u8, text_in, " \t\r\n");
     if (text.len == 0) return;
     const it = intent.parse(text);
@@ -198,16 +198,26 @@ pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode) void {
             rt.emit(.local_result, 1, "Not a local command. Try: help");
             return;
         }
-        return rt.startLocal(text, it, false);
+        rt.startLocal(text, it, false);
+        if (mode != .local) rt.keepLocalRequest(text);
+        return;
     }
     // Production agent loop integration: before escalating to the remote model, attempt unambiguous
     // local resolution (spatial desk query, deterministic command, or compatible trusted procedure).
     if (!rt.agent.active() and !rt.opts.simulate) {
         if (local) {
-            return rt.startLocal(text, it, true);
+            rt.startLocal(text, it, true);
+            rt.keepLocalRequest(text);
+            return;
         }
         if (rt.tryStartLocalSpatialOrProc(text, true)) return;
     }
+    rt.startModel(text, mode);
+}
+
+/// The model path of onSubmit: a new task, a follow-up, or a correction of the running task.
+pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode) void {
+    const now = sync.now();
     if (!rt.hasApiKey()) {
         rt.emit(.error_, 0, if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: moonwake key set). Nothing was sent. Local commands still work; type help.");
         rt.emitFinished(.failed, "no API key");

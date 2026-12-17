@@ -71,6 +71,17 @@ fn stripPrefix(s: []const u8, start: usize, end: usize, prefixes: []const []cons
     return null;
 }
 
+/// Drops a leading article from an application name: "open the calculator" names "calculator".
+fn skipArticle(s: []const u8, r: Range) Range {
+    for ([_][]const u8{ "the ", "a ", "an ", "my " }) |a| {
+        if (policy.startsWithIgnoreCase(s[r.start..r.end], a)) {
+            const rest = trimRange(s, r.start + a.len, r.end);
+            if (rest.end > rest.start) return rest;
+        }
+    }
+    return r;
+}
+
 // macOS Carbon virtual key codes (HIToolbox/Events.h) — portable constants, no OS headers needed.
 const KeyEntry = struct { name: []const u8, code: u16 };
 const key_table = [_]KeyEntry{
@@ -217,7 +228,8 @@ pub fn parse(input: []const u8) Intent {
         return .{ .kind = IntentKind.press_key, .arg = (1 << 16) | 0x1E }; // cmd+]
     }
 
-    if (stripPrefix(input, tr.start, tr.end, &.{ "open ", "launch " })) |r| {
+    if (stripPrefix(input, tr.start, tr.end, &.{ "open ", "launch " })) |r0| {
+        const r = skipArticle(input, r0);
         // Multi-word complex natural language like "open Safari and search for weather" goes to remote_nl!
         const payload = input[r.start..r.end];
         if (policy.containsIgnoreCase(payload, " and ") or policy.containsIgnoreCase(payload, " then ")) {
@@ -226,7 +238,8 @@ pub fn parse(input: []const u8) Intent {
         return .{ .kind = IntentKind.open_app, .arg_off = @intCast(r.start), .arg_len = @intCast(r.end - r.start) };
     }
 
-    if (stripPrefix(input, tr.start, tr.end, &.{ "focus ", "switch to ", "activate " })) |r| {
+    if (stripPrefix(input, tr.start, tr.end, &.{ "focus ", "switch to ", "activate " })) |r0| {
+        const r = skipArticle(input, r0);
         const payload = input[r.start..r.end];
         if (policy.containsIgnoreCase(payload, " and ") or policy.containsIgnoreCase(payload, " then ")) {
             return .{ .kind = IntentKind.remote_nl, .arg_off = @intCast(tr.start), .arg_len = @intCast(tr.end - tr.start) };
@@ -345,6 +358,14 @@ test "pure zig intent parser handles local commands and routes NL to remote_nl" 
 
     const c6 = parse("please summarize the open document");
     try testing.expectEqual(IntentKind.remote_nl, c6.kind);
+
+    const c8 = parse("open the calculator");
+    try testing.expectEqual(IntentKind.open_app, c8.kind);
+    try testing.expectEqualStrings("calculator", "open the calculator"[c8.arg_off .. c8.arg_off + c8.arg_len]);
+    const c9 = parse("switch to My Notes");
+    try testing.expectEqualStrings("Notes", "switch to My Notes"[c9.arg_off .. c9.arg_off + c9.arg_len]);
+    const c10 = parse("open the");
+    try testing.expectEqualStrings("the", "open the"[c10.arg_off .. c10.arg_off + c10.arg_len]);
 
     const c7 = parse("#2");
     try testing.expectEqual(IntentKind.pick_candidate, c7.kind);
