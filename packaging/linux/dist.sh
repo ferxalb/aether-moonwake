@@ -83,6 +83,8 @@ chmod 644 "$STAGE/lib/libmoonwake.a" "$STAGE/lib/libmoonwake_core.a"
 install -m 644 "$PREFIX/include/moonwake.h" "$PREFIX/include/moonwake_core.h" "$STAGE/include/"
 sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/linux/moonwake.pc.in" > "$STAGE/lib/pkgconfig/moonwake.pc.in"
 install -m 755 "$REPO/install.sh" "$REPO/packaging/linux/uninstall.sh" "$STAGE/"
+mkdir -p "$STAGE/share/doc/moonwake/assets"
+install -m 644 "$REPO/assets/moonwake-banner-lunar.png" "$STAGE/share/doc/moonwake/assets/"
 for f in README.md LICENSE CHANGELOG.md SECURITY.md PRIVACY.md CONTRIBUTING.md; do
     install -m 644 "$REPO/$f" "$STAGE/share/doc/moonwake/$f"
 done

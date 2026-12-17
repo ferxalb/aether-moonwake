@@ -61,6 +61,7 @@ mkdir -p "$STAGE/bin" "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/share/doc/
 # bin/moonwake is a relative link into the bundle.
 APP="$STAGE/Moonwake.app"
 mkdir -p "$APP/Contents/MacOS"
+sh "$REPO/packaging/macos/icons.sh" "$REPO/assets" "$APP/Contents/Resources" "$WORK"
 install -m 755 "$PREFIX/bin/moonwake" "$APP/Contents/MacOS/moonwake"
 sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/macos/Info.plist.in" > "$APP/Contents/Info.plist"
 chmod 644 "$APP/Contents/Info.plist"
@@ -105,6 +106,8 @@ sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/macos/moonwake.pc.in" > "$STAGE/li
 install -m 755 "$REPO/install.sh" "$STAGE/install.sh"
 install -m 755 "$REPO/packaging/linux/uninstall.sh" "$STAGE/uninstall.sh"
 
+mkdir -p "$STAGE/share/doc/moonwake/assets"
+install -m 644 "$REPO/assets/moonwake-banner-lunar.png" "$STAGE/share/doc/moonwake/assets/"
 for f in README.md LICENSE CHANGELOG.md SECURITY.md PRIVACY.md CONTRIBUTING.md; do
     install -m 644 "$REPO/$f" "$STAGE/share/doc/moonwake/$f"
 done

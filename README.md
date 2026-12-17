@@ -1,4 +1,4 @@
-<h1 align="center">AETHER Moonwake</h1>
+![AETHER Moonwake](assets/moonwake-banner-lunar.png)
 
 AETHER Moonwake is a headless-first desktop automation engine written in Zig. It keeps a live map of the windows and controls on your desktop. It resolves requests like `button Open right of "Golf"` to exactly one control, or refuses if more than one matches. It acts through accessibility in the background, without moving your pointer or stealing focus, and reports an action as done only after it sees the effect.
 
@@ -166,6 +166,8 @@ cc desk_query.c -o desk_query $(pkg-config --cflags --libs moonwake)
 The core engine alone (`libmoonwake_core.a`, [`moonwake_core.h`](core/include/moonwake_core.h)) is sans-I/O. You allocate `moonwake_memory_size()` bytes, call `moonwake_create`, then alternate `moonwake_feed` and `moonwake_poll`. See [`core/tests/c_abi_test.c`](core/tests/c_abi_test.c).
 
 ## Architecture
+
+On macOS, open `Moonwake.app` in Finder or run `open ~/.local/lib/moonwake/Moonwake.app` after installation to show the menu bar icon. This opens an AppKit menu on the main thread with a Quit action. It starts no automation or capture. CLI and MCP sessions run independently.
 
 The `aether-moonwake` project builds the `moonwake` CLI. C clients use `moonwake_core.h` and `moonwake_*` for the core, or `moonwake.h` and `odr_*` for the runtime. Recompile clients against the renamed core symbols. On macOS the new bundle identity requires fresh permissions and uses a separate Keychain service.
 

@@ -8,6 +8,8 @@
 	<string>AETHER Moonwake</string>
 	<key>CFBundleDisplayName</key>
 	<string>AETHER Moonwake</string>
+	<key>CFBundleIconFile</key>
+	<string>Moonwake.icns</string>
 	<key>CFBundleExecutable</key>
 	<string>moonwake</string>
 	<key>CFBundlePackageType</key>

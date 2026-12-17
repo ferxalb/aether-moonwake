@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 554 554" role="img" aria-labelledby="title">
+  <title id="title">Moonwake</title>
+  <defs>
+    <linearGradient id="edge" x2=".32" y2="1">
+      <stop stop-color="#878e98"/>
+      <stop offset=".23" stop-color="#343941"/>
+      <stop offset=".72" stop-color="#1b1d21"/>
+      <stop offset="1" stop-color="#565b63"/>
+    </linearGradient>
+    <linearGradient id="silver" x1=".84" y1=".14" x2=".29" y2=".94">
+      <stop stop-color="#fcfdff"/>
+      <stop offset=".56" stop-color="#e4eaf1"/>
+      <stop offset="1" stop-color="#b9c3cf"/>
+    </linearGradient>
+    <linearGradient id="reflection">
+      <stop stop-color="#c5d5e5" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#eef5ff"/>
+      <stop offset="1" stop-color="#c5d5e5" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#c4deff" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#c4deff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft"><feGaussianBlur stdDeviation="5"/></filter>
+  </defs>
+  <rect x="37" y="37" width="480" height="480" rx="139" fill="#020203" stroke="url(#edge)" stroke-width="1.7"/>
+  <path d="M301 96C368 112 416 172 416 242" fill="none" stroke="#cee6ff" stroke-width="4" opacity=".22" filter="url(#soft)"/>
+  <path fill="url(#silver)" d="M273 91C355 97 416 162 416 242C416 326 348 394 264 394C197 394 140 348 121 283C146 325 190 352 236 352C312 352 371 291 371 216C371 158 331 107 273 91Z"/>
+  <g fill="url(#glow)">
+    <ellipse cx="277" cy="424" rx="85" ry="5"/>
+    <ellipse cx="277" cy="445" rx="51" ry="3"/>
+  </g>
+  <g fill="url(#reflection)">
+    <path d="M149 424Q277 421 405 424Q277 427 149 424Z"/>
+    <path d="M197 445Q277 442.8 357 445Q277 447.2 197 445Z" opacity=".72"/>
+  </g>
+</svg>

@@ -90,11 +90,11 @@ const Flags = struct {
 };
 
 pub fn main(init: std.process.Init) u8 {
-    // Runtime memory is allocated once at start-up and lives until exit (no steady-state allocation), so the
-    // process allocator is the C heap rather than a leak-checking debug allocator.
+    // Runtime storage is allocated once at startup and lives until exit.
     const gpa = std.heap.c_allocator;
     const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 3;
     if (args.len < 2) {
+        if (builtin.os.tag == .macos and args.len == 1 and identity.bundleOf(args[0]) != null and std.c.isatty(0) == 0) return @import("mac_menu.zig").run();
         io.print(2, usage, .{rtm.version});
         return 3;
     }

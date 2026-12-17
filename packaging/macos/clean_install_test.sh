@@ -40,6 +40,9 @@ printf '%s' "$out" | grep -q '"os":"macos"'
 check "moonwake capabilities returns macOS JSON" $? "$out"
 
 APP="$PREFIX/lib/moonwake/Moonwake.app"
+for icon in Moonwake.icns MoonwakeTemplate.png MoonwakeTemplate@2x.png; do
+    [ -s "$APP/Contents/Resources/$icon" ]; check "bundle includes $icon" $?
+done
 [ -L "$PREFIX/bin/moonwake" ] && [ "$(readlink "$PREFIX/bin/moonwake")" = "$APP/Contents/MacOS/moonwake" ]
 check "bin/moonwake links into Moonwake.app" $? "$(readlink "$PREFIX/bin/moonwake" 2>&1)"
 out=$(codesign --verify --strict "$APP" 2>&1); check "Moonwake.app signature is valid after install" $? "$out"
