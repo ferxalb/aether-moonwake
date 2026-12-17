@@ -80,6 +80,9 @@ Read README.md before editing. Review the affected interfaces and tests first.
 - **Formatted or not delivered.** Every Zig file must pass the pinned `zig fmt` before it is committed, pushed, reviewed or
   released (`sh core/scripts/check_fmt.sh`). Enable the hook once per clone: `git config core.hooksPath .githooks`.
   Never commit with `--no-verify`. If the pinned `zig fmt` rewrites code (not only whitespace), build and test the result.
+- **Branches: at most 3, only when asked, none orphaned.** The repository (local and remote) never holds more than 3
+  branches, `main` included. Create, rename, stack or push a branch only when the user asks for it. Every branch
+  other than `main` has an open pull request; delete it locally and remotely as soon as it is merged or abandoned.
 - **CI validates, release releases.** Branch pushes run `ci.yml` only (format, size limit, symbols, Linux and macOS suites,
   installer tests). `release.yml` runs only on a version tag push or a manual dispatch; never trigger it from commits.
 - Keep changes small. No speculative abstractions: add a trait or interface only when there is a second real implementation.
