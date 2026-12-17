@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>dev.opendive.agent</string>
+	<string>dev.moonwake.agent</string>
 	<key>CFBundleName</key>
-	<string>OpenDive</string>
+	<string>AETHER Moonwake</string>
 	<key>CFBundleDisplayName</key>
-	<string>OpenDive</string>
+	<string>AETHER Moonwake</string>
 	<key>CFBundleExecutable</key>
-	<string>opendive</string>
+	<string>moonwake</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -23,8 +23,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>OpenDive listens only while voice chat is on, to turn your speech into tasks.</string>
+	<string>AETHER Moonwake listens only while voice chat is on, to turn your speech into tasks.</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>OpenDive controls applications only to carry out the tasks you give it.</string>
+	<string>AETHER Moonwake controls applications only to carry out the tasks you give it.</string>
 </dict>
 </plist>

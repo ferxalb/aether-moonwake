@@ -1,4 +1,4 @@
-# AGENTS.md — Engineering principles for OpenDive
+# AGENTS.md — Engineering principles for AETHER Moonwake
 
 Read README.md before editing. Review the affected interfaces and tests first.
 
@@ -25,17 +25,17 @@ Read README.md before editing. Review the affected interfaces and tests first.
    control, and SIMD; C11 for stable ABI headers and thin shims over macro- or header-heavy OS libraries. Keep the Zig/C seam narrow,
    zero-overhead, UB-free, and machine-verified on both sides.
 
-## Code rules (libdive, Zig)
+## Code rules (libmoonwake_core, Zig)
 
 - The core is **sans‑I/O**: no syscalls, threads, sockets, files, clocks or `std.Io`. Time and events come in as arguments; commands go out.
-- **No hidden allocation.** The caller provides memory at `dive_create`. Use fixed arenas sized at comptime or at create. 0 heap
+- **No hidden allocation.** The caller provides memory at `moonwake_create`. Use fixed arenas sized at comptime or at create. 0 heap
   allocations in steady state (enforced by test).
 - **Explicit ownership.** Pointers that cross the ABI are borrowed for the duration of the call; copy what you keep. Never hold an
   IOSurface or a platform object in the core.
 - **One writer.** Only the engine thread mutates engine state. Cross-thread communication uses SPSC rings with fixed capacity.
 - Write SIMD explicitly with `@Vector`; LLVM loop vectorization is disabled in Zig 0.16/0.17.
 - **Pin and verify the Zig version (currently 0.17.1).** Zig changes syntax, builtins, and stdlib APIs across every minor release—never
-  assume idioms from older or unreleased versions. Always verify against the pinned compiler and existing `libdive/` patterns. In 0.17.1:
+  assume idioms from older or unreleased versions. Always verify against the pinned compiler and existing `core/` patterns. In 0.17.1:
   no `@cImport` (removed) and no `translate-c`; use `@splat` instead of removed array `**`; do not `@bitCast` `extern struct`/`extern union`
   (use `@ptrCast`/`@alignCast` or `std.mem.bytesToValue`/`bytesAsSlice`); use `callconv(.c)` and explicit type builtins (`@Struct`, `@Int`,
   etc.) instead of removed `@Type`; keep `.strip` uniform across modules in one executable and set `use_llvm = true` for stack protection.
@@ -53,7 +53,7 @@ Read README.md before editing. Review the affected interfaces and tests first.
   and no callbacks that re-enter the engine.
 - **Machine-verified agreement.** Compile C sources and C ABI tests strictly (`-std=c11 -Wall -Wextra -Werror`). Assert matching sizes
   and field offsets on both sides (`_Static_assert`/`offsetof` in C and `@sizeOf`/`@offsetOf` in Zig) for every public and internal
-  Zig/C struct, and keep `libdive.a` free of unintended libc/compiler-rt symbols (`scripts/check_symbols.sh`).
+  Zig/C struct, and keep `libmoonwake_core.a` free of unintended libc/compiler-rt symbols (`scripts/check_symbols.sh`).
 
 ## Code rules (host / PAL, Zig)
 

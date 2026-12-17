@@ -9,9 +9,9 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT INT TERM
 SOURCE_DATE_EPOCH=$(git -C "$REPO" log -1 --format=%ct)
 export SOURCE_DATE_EPOCH
-OPENDIVE_COMMIT=$(git -C "$REPO" rev-parse --short=12 HEAD)
-[ -z "$(git -C "$REPO" status --porcelain)" ] || OPENDIVE_COMMIT="$OPENDIVE_COMMIT-dirty"
-export OPENDIVE_COMMIT
+MOONWAKE_COMMIT=$(git -C "$REPO" rev-parse --short=12 HEAD)
+[ -z "$(git -C "$REPO" status --porcelain)" ] || MOONWAKE_COMMIT="$MOONWAKE_COMMIT-dirty"
+export MOONWAKE_COMMIT
 for n in a b; do
     mkdir -p "$WORK/$n/src-$n"
     # The working tree (tracked and new, non-ignored files) so uncommitted release changes are included.

@@ -1,6 +1,6 @@
 # Release build for macOS (arm64, x86_64) and Linux (x86_64).
 # Triggers on version tags (v0.0.1.rc-01, v0.0.1, ...) or manual workflow_dispatch.
-# The tag version (without leading 'v') must match `pub const version` in libdive/runtime/runtime.zig.
+# The tag version (without leading 'v') must match `pub const version` in core/runtime/runtime.zig.
 # Prerelease tags (containing rc/alpha/beta/-) publish as GitHub Pre-releases so `install.sh` can fetch them immediately.
 # Stable tags (vMAJOR.MINOR.PATCH) create a Draft release for maintainer review.
 name: release
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build (e.g. 0.0.1.rc-01); must match libdive/runtime/runtime.zig"
+        description: "Version to build (e.g. 0.0.1.rc-01); must match core/runtime/runtime.zig"
         required: true
 
 permissions:
@@ -36,7 +36,7 @@ jobs:
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
           v="${v#v}"
-          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
+          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' core/runtime/runtime.zig)
           if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -48,7 +48,7 @@ jobs:
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
       - name: Native macOS validation suite
-        working-directory: libdive
+        working-directory: core
         run: sh scripts/validate_macos.sh
 
       - name: Import code-signing identity (self-signed; ad hoc without secrets)
@@ -63,23 +63,23 @@ jobs:
           umask 077
           printf "%s" "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
           printf "%s" "$P12_PASSWORD" > "$RUNNER_TEMP/sign.pass"
-          kc="$RUNNER_TEMP/opendive-sign.keychain-db"
+          kc="$RUNNER_TEMP/moonwake-sign.keychain-db"
           id=$(sh packaging/macos/signing.sh import "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass" "$kc")
           rm -f "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass"
-          echo "OPENDIVE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
-          echo "OPENDIVE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          echo "MOONWAKE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "MOONWAKE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
       - name: Build macOS arm64 release archive
         run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist arm64
 
       - name: Clean-prefix install, rollback and uninstall test
-        run: sh packaging/macos/clean_install_test.sh "dist/opendive-${{ steps.version.outputs.version }}-macos-arm64.tar.gz" dist/SHA256SUMS
+        run: sh packaging/macos/clean_install_test.sh "dist/aether-moonwake-${{ steps.version.outputs.version }}-macos-arm64.tar.gz" dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opendive-${{ steps.version.outputs.version }}-macos-arm64
+          name: aether-moonwake-${{ steps.version.outputs.version }}-macos-arm64
           path: |
-            dist/opendive-*.tar.gz
+            dist/aether-moonwake-*.tar.gz
             dist/DEPENDENCIES-macos-arm64.txt
           if-no-files-found: error
 
@@ -96,7 +96,7 @@ jobs:
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
           v="${v#v}"
-          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
+          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' core/runtime/runtime.zig)
           if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -119,20 +119,20 @@ jobs:
           umask 077
           printf "%s" "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
           printf "%s" "$P12_PASSWORD" > "$RUNNER_TEMP/sign.pass"
-          kc="$RUNNER_TEMP/opendive-sign.keychain-db"
+          kc="$RUNNER_TEMP/moonwake-sign.keychain-db"
           id=$(sh packaging/macos/signing.sh import "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass" "$kc")
           rm -f "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/sign.pass"
-          echo "OPENDIVE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
-          echo "OPENDIVE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          echo "MOONWAKE_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "MOONWAKE_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
       - name: Build macOS x86_64 release archive (universal macOS SDK)
         run: sh packaging/macos/dist.sh "${{ steps.version.outputs.version }}" dist x86_64
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opendive-${{ steps.version.outputs.version }}-macos-x86_64
+          name: aether-moonwake-${{ steps.version.outputs.version }}-macos-x86_64
           path: |
-            dist/opendive-*.tar.gz
+            dist/aether-moonwake-*.tar.gz
             dist/DEPENDENCIES-macos-x86_64.txt
           if-no-files-found: error
 
@@ -149,7 +149,7 @@ jobs:
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then v="${{ inputs.version }}"; else v="${GITHUB_REF_NAME#v}"; fi
           v="${v#v}"
-          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' libdive/runtime/runtime.zig)
+          code=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' core/runtime/runtime.zig)
           if [ "$v" != "$code" ]; then echo "::error::version $v does not match runtime version $code"; exit 1; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -168,7 +168,7 @@ jobs:
             libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
 
       - name: Full Linux validation suite
-        working-directory: libdive
+        working-directory: core
         run: sh scripts/validate_linux.sh
 
       - name: Build Linux x86_64 release archive
@@ -182,13 +182,13 @@ jobs:
       - name: Install from the archive in a clean container and run the keyless demo
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_test.sh:/t.sh:ro" \
-            ubuntu:24.04 sh /t.sh "/dist/opendive-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
+            ubuntu:24.04 sh /t.sh "/dist/aether-moonwake-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opendive-${{ steps.version.outputs.version }}-linux-x86_64
+          name: aether-moonwake-${{ steps.version.outputs.version }}-linux-x86_64
           path: |
-            dist/opendive-*.tar.gz
+            dist/aether-moonwake-*.tar.gz
             dist/DEPENDENCIES-linux-x86_64.txt
           if-no-files-found: error
 
@@ -211,7 +211,7 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           install -m 755 install.sh dist/install.sh
-          (cd dist && sha256sum opendive-*.tar.gz install.sh DEPENDENCIES-*.txt > SHA256SUMS)
+          (cd dist && sha256sum aether-moonwake-*.tar.gz install.sh DEPENDENCIES-*.txt > SHA256SUMS)
           cat dist/SHA256SUMS
 
           is_pre=0
@@ -219,9 +219,9 @@ jobs:
 
           set -- "$GITHUB_REF_NAME" --verify-tag
           if [ "$is_pre" -eq 1 ]; then
-            set -- "$@" --prerelease --title "OpenDive $v (Preview)"
+            set -- "$@" --prerelease --title "AETHER Moonwake $v (Preview)"
           else
-            set -- "$@" --draft --title "OpenDive $v"
+            set -- "$@" --draft --title "AETHER Moonwake $v"
           fi
           if [ -f "docs/releases/v$v.md" ]; then
             set -- "$@" --notes-file "docs/releases/v$v.md"
@@ -229,4 +229,4 @@ jobs:
             set -- "$@" --generate-notes
           fi
 
-          gh release create "$@" dist/opendive-*.tar.gz dist/install.sh dist/SHA256SUMS dist/DEPENDENCIES-*.txt
+          gh release create "$@" dist/aether-moonwake-*.tar.gz dist/install.sh dist/SHA256SUMS dist/DEPENDENCIES-*.txt

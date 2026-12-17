@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: moonwake
+Description: AETHER Moonwake headless desktop automation runtime (static library; its system dependencies are shared)
+Version: @VERSION@
+Requires: x11 xtst xdamage xfixes xext xcomposite atspi-2 dbus-1 gobject-2.0 glib-2.0 zlib
+Cflags: -I${includedir}
+Libs: -L${libdir} -lmoonwake -lpthread -lm

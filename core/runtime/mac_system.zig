@@ -1,0 +1,114 @@
+//! macOS system services: confirmation alert, Keychain, Screen Recording permission and app launching.
+const std = @import("std");
+const cf = @import("cf.zig");
+const sync = @import("sync.zig");
+
+// ------------------------------------------------------------------------------------------------ confirmation
+
+/// System alert with Allow/Deny, blocking the calling (worker) thread up to `timeout_s`. Works without a window
+/// server connection of our own, so headless runs keep human authorization. Timeout or error = deny.
+pub fn confirmAlert(title: []const u8, message: []const u8, timeout_s: f64) bool {
+    const h = cf.str(title) orelse return false;
+    defer cf.CFRelease(h);
+    const m = cf.str(message) orelse return false;
+    defer cf.CFRelease(m);
+    const allow = cf.str("Allow") orelse return false;
+    defer cf.CFRelease(allow);
+    const deny = cf.str("Deny") orelse return false;
+    defer cf.CFRelease(deny);
+    var resp: cf.CFOptionFlags = 0;
+    const rc = cf.CFUserNotificationDisplayAlert(timeout_s, cf.kCFUserNotificationCautionAlertLevel, null, null, null, h, m, deny, allow, null, &resp);
+    // Default (safe) button is Deny; Allow is the alternate button.
+    return rc == 0 and (resp & 3) == cf.kCFUserNotificationAlternateResponse;
+}
+
+// ------------------------------------------------------------------------------------------------ keychain
+
+pub const keychain_service = "dev.moonwake.credentials";
+
+pub fn keychainLoad(account: []const u8, out: []u8) ?[]const u8 {
+    const svc = cf.str(keychain_service) orelse return null;
+    defer cf.CFRelease(svc);
+    const acc = cf.str(account) orelse return null;
+    defer cf.CFRelease(acc);
+    const q = cf.dict(
+        &.{ cf.kSecClass, cf.kSecAttrService, cf.kSecAttrAccount, cf.kSecReturnData, cf.kSecMatchLimit },
+        &.{ cf.kSecClassGenericPassword, svc, acc, cf.kCFBooleanTrue, cf.kSecMatchLimitOne },
+    ) orelse return null;
+    defer cf.CFRelease(q);
+    var res: ?cf.CFTypeRef = null;
+    if (cf.SecItemCopyMatching(q, &res) != cf.errSecSuccess) return null;
+    const data = res orelse return null;
+    defer cf.CFRelease(data);
+    const n: usize = @intCast(cf.CFDataGetLength(data));
+    if (n > out.len) return null;
+    @memcpy(out[0..n], cf.CFDataGetBytePtr(data)[0..n]);
+    return out[0..n];
+}
+
+pub fn keychainSave(account: []const u8, secret: []const u8) bool {
+    const svc = cf.str(keychain_service) orelse return false;
+    defer cf.CFRelease(svc);
+    const acc = cf.str(account) orelse return false;
+    defer cf.CFRelease(acc);
+    const data = cf.CFDataCreate(null, secret.ptr, @intCast(secret.len)) orelse return false;
+    defer cf.CFRelease(data);
+    const q = cf.dict(&.{ cf.kSecClass, cf.kSecAttrService, cf.kSecAttrAccount }, &.{ cf.kSecClassGenericPassword, svc, acc }) orelse return false;
+    defer cf.CFRelease(q);
+    const upd = cf.dict(&.{ cf.kSecValueData, cf.kSecAttrAccessible }, &.{ data, cf.kSecAttrAccessibleWhenUnlocked }) orelse return false;
+    defer cf.CFRelease(upd);
+    const st = cf.SecItemUpdate(q, upd);
+    if (st == cf.errSecSuccess) return true;
+    if (st != cf.errSecItemNotFound) return false;
+    const add = cf.dict(
+        &.{ cf.kSecClass, cf.kSecAttrService, cf.kSecAttrAccount, cf.kSecValueData, cf.kSecAttrAccessible },
+        &.{ cf.kSecClassGenericPassword, svc, acc, data, cf.kSecAttrAccessibleWhenUnlocked },
+    ) orelse return false;
+    defer cf.CFRelease(add);
+    return cf.SecItemAdd(add, null) == cf.errSecSuccess;
+}
+
+pub fn keychainDelete(account: []const u8) bool {
+    const svc = cf.str(keychain_service) orelse return false;
+    defer cf.CFRelease(svc);
+    const acc = cf.str(account) orelse return false;
+    defer cf.CFRelease(acc);
+    const q = cf.dict(&.{ cf.kSecClass, cf.kSecAttrService, cf.kSecAttrAccount }, &.{ cf.kSecClassGenericPassword, svc, acc }) orelse return false;
+    defer cf.CFRelease(q);
+    const st = cf.SecItemDelete(q);
+    return st == cf.errSecSuccess or st == cf.errSecItemNotFound;
+}
+
+// ------------------------------------------------------------------------------------------------ permissions, apps
+
+pub fn screenRecordingGranted() bool {
+    return cf.CGPreflightScreenCaptureAccess();
+}
+
+pub fn requestScreenRecording() bool {
+    return cf.CGRequestScreenCaptureAccess();
+}
+
+extern "c" var environ: [*:null]?[*:0]u8;
+
+/// Launches or activates an application by name with /usr/bin/open (LaunchServices resolves the name). Waits up
+/// to `timeout_ns` for open(1) to exit. Returns false if the app does not exist.
+pub fn openApp(name: []const u8, timeout_ns: u64) bool {
+    if (name.len == 0 or name.len > 200) return false;
+    for (name) |ch| if (ch == 0) return false;
+    var nbuf: [256]u8 = undefined;
+    @memcpy(nbuf[0..name.len], name);
+    nbuf[name.len] = 0;
+    const argv = [_:null]?[*:0]const u8{ "/usr/bin/open", "-a", @ptrCast(&nbuf), null };
+    var pid: std.c.pid_t = 0;
+    if (std.c.posix_spawn(&pid, "/usr/bin/open", null, null, @ptrCast(&argv), @ptrCast(environ)) != 0) return false;
+    const deadline = sync.now() + timeout_ns;
+    while (true) {
+        var status: c_int = 0;
+        const r = std.c.waitpid(pid, &status, 1); // WNOHANG
+        if (r == pid) return (status & 0x7f) == 0 and ((status >> 8) & 0xff) == 0;
+        if (sync.now() > deadline) return true; // still running: LaunchServices is slow, the launch is under way
+        sync.sleepNs(5 * std.time.ns_per_ms);
+    }
+}
+

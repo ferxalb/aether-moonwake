@@ -1,19 +1,19 @@
 # Changelog
 
-All notable changes to OpenDive are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may contain breaking changes. ABI changes stay additive within C ABI 1.
+All notable changes to AETHER Moonwake are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may contain breaking changes. ABI changes stay additive within C ABI 1.
 
 ## [Unreleased]
 
 ### Added
 
-- macOS: OpenDive now has its own permission identity. Release archives ship a signed `OpenDive.app` (installed to `<prefix>/lib/opendive`, with `bin/opendive` linking into it), and every command re-executes itself as its own responsible process. Accessibility and Screen Recording are granted to **OpenDive** instead of the terminal or MCP client that launches it. Releases signed with one self-signed certificate keep the grants across updates (`packaging/macos/signing.sh`, CI secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`).
-- macOS: `opendive permissions` asks for Accessibility, then Screen Recording. It opens the matching System Settings pane, waits up to 10 minutes while you turn OpenDive on and restarts a running service, so no terminal restart is needed. `opendive permissions status` reports without prompting (exit 0 when both are granted, bit 0 Accessibility missing, bit 1 Screen Recording missing). `opendive doctor` shows which identity holds the permissions.
-- macOS window monitor over the window-server list. `observe`, `desk windows` and MCP `opendive_desk` show on-screen application windows, owners, geometry and stacking without any permission. Polling backs off from 250 ms to 2 s while the desktop is stable and lists at once on a map query or an action.
+- macOS: AETHER Moonwake now has its own permission identity. Release archives ship a signed `Moonwake.app` (installed to `<prefix>/lib/moonwake`, with `bin/moonwake` linking into it), and every command re-executes itself as its own responsible process. Accessibility and Screen Recording are granted to **AETHER Moonwake** instead of the terminal or MCP client that launches it. Releases signed with one self-signed certificate keep the grants across updates (`packaging/macos/signing.sh`, CI secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`).
+- macOS: `moonwake permissions` asks for Accessibility, then Screen Recording. It opens the matching System Settings pane, waits up to 10 minutes while you turn AETHER Moonwake on and restarts a running service, so no terminal restart is needed. `moonwake permissions status` reports without prompting (exit 0 when both are granted, bit 0 Accessibility missing, bit 1 Screen Recording missing). `moonwake doctor` shows which identity holds the permissions.
+- macOS window monitor over the window-server list. `observe`, `desk windows` and MCP `moonwake_desk` show on-screen application windows, owners, geometry and stacking without any permission. Polling backs off from 250 ms to 2 s while the desktop is stable and lists at once on a map query or an action.
 - macOS accessibility snapshots cover up to 8 windows of the target application, including sheets and dialogs, with one batched attribute read per element. `target <text>` and `--target-title` now select the application whose window title or application name contains the text.
 - macOS element roles and states match Linux: list items, cells, tree items, sliders, spin buttons, menus, toolbars, images and dialogs, plus the showing, checked, selected, expanded, editable, has-action and modal states that the resolver uses to choose actions.
 - macOS background keys and text, posted to the owning process (`CGEventPostToPid`) only when the target is that process's front window.
 - macOS takeover tap attributes pointer input to the window under the pointer, so human activity in other windows no longer interrupts a background task.
-- `opendive capabilities` on macOS reports the window list, the number of application windows, window title availability and background input support. `opendive bench` reports the window-list cost.
+- `moonwake capabilities` on macOS reports the window list, the number of application windows, window title availability and background input support. `moonwake bench` reports the window-list cost.
 - `scripts/validate_macos.sh` checks the live desktop map and MCP against a private service socket.
 - `press_elements` function tool: presses several controls by label in one turn. Every label is resolved before anything runs; presses then run one at a time, each planned against the screen the previous one produced, and the result names what was pressed. Measured on a calculator task, Linux x86_64 container under Xvfb, Zig 0.17.1 ReleaseSafe, 3 runs: 2 model turns and 6.1–6.9 s end to end over WebSocket.
 - The desktop map is sent as per-turn input instead of in the instructions, so instructions and tools form a stable, cacheable prefix.
@@ -35,12 +35,12 @@ All notable changes to OpenDive are documented here. The format follows [Keep a 
 
 ### Changed
 
-- Linux: the agent cursor overlay is on by default; `OPENDIVE_CURSOR_OVERLAY=0` hides it.
+- Linux: the agent cursor overlay is on by default; `MOONWAKE_CURSOR_OVERLAY=0` hides it.
 - The macOS platform adapter is split into modules of at most 450 lines each (`runtime/mac_*.zig`). `runtime/mac.zig` keeps the same interface.
 
 ## [0.0.1.rc-01] — 2026-12-15 — first public Preview Release Candidate
 
-First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm64`, `x86_64`) and Linux (`x86_64`) archives via GitHub Releases, plus a self-updating POSIX `sh` installer (`install.sh` and `opendive-update`) with SHA-256 verification and automatic rollback.
+First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm64`, `x86_64`) and Linux (`x86_64`) archives via GitHub Releases, plus a self-updating POSIX `sh` installer (`install.sh` and `moonwake-update`) with SHA-256 verification and automatic rollback.
 
 ### Platform status
 
@@ -50,10 +50,10 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 ### Included
 
-- Headless desktop automation engine written in Zig: a sans-I/O core (`libdive`, C ABI 1, caller-owned memory, no steady-state heap allocation) and a runtime with bounded worker threads.
+- Headless desktop automation engine written in Zig: a sans-I/O core (`libmoonwake_core`, C ABI 1, caller-owned memory, no steady-state heap allocation) and a runtime with bounded worker threads.
 - CLI: `doctor`, `capabilities`, `observe`, `find`, `desk`, `do`, `run`, `chat`, `mcp`, `serve`, `call`, `permissions`, `bench`, `key`, `version`.
-- MCP server over stdio and a per-user Unix socket service. Tools: `opendive_desk`, `opendive_local`, `opendive_task`, `opendive_capabilities`, `opendive_screenshot`, `opendive_status`, `opendive_cancel` and `opendive_resume`.
-- C SDK: `libopendive.a` with `opendive.h` (`odr_*`), and the core `libdive.a` with `dive.h` (`dive_*`).
+- MCP server over stdio and a per-user Unix socket service. Tools: `moonwake_desk`, `moonwake_local`, `moonwake_task`, `moonwake_capabilities`, `moonwake_screenshot`, `moonwake_status`, `moonwake_cancel` and `moonwake_resume`.
+- C SDK: `libmoonwake.a` with `moonwake.h` (`odr_*`), and the core `libmoonwake_core.a` with `moonwake_core.h` (`moonwake_*`).
 - Local desktop map with a bounded spatial index, snapshot-bound element references, a resolver that refuses ambiguous matches, and learned parameterized procedures with verified replay.
 - Independent virtual cursor and background-first execution: AT-SPI actions and window-targeted input preserve the user's pointer, focus and clipboard. Conflicting human input on the target bumps the cancellation generation.
 - Event-driven Linux observation (XDamage, window lifecycle events, AT-SPI 2 subscriptions across up to 8 windows) and honest verification: an action with no observed effect is reported as unverified and never as done.
@@ -62,21 +62,21 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 ### Fixed during release preparation
 
 - Linux legacy (`--legacy-takeover`) mode: a local `type`, `press` or `scroll` issued before the first accessibility snapshot raced the first focus event and could be refused as "focus changed". The command now waits for the snapshot, as background-first mode already did.
-- `opendive do` exited 0 for some failed commands, for example `Unsupported key.`, because its exit code was inferred from the result text. The runtime now reports an explicit status: the `ODR_EV_LOCAL_RESULT` event id is 0 for success and 1 for failure. The CLI exit code and MCP `isError` for `opendive_local` use this status.
+- `moonwake do` exited 0 for some failed commands, for example `Unsupported key.`, because its exit code was inferred from the result text. The runtime now reports an explicit status: the `ODR_EV_LOCAL_RESULT` event id is 0 for success and 1 for failure. The CLI exit code and MCP `isError` for `moonwake_local` use this status.
 - `desk act` (CLI, MCP and `odr_desk_exec`) reported a dispatched but unconfirmed action as "Not executed". It now reports `Unverified: dispatched, but no observable effect was confirmed`.
 - Scroll steps during `desk proc record` were executed but silently left out of the recorded procedure. They are now refused while recording.
 - Background and foreground typing on Linux typed the supported part of a string that contained unsupported characters. The whole string is now refused before any key is sent.
 - Applications launched with `open <app>` were never reaped, which left zombie processes in long-running services. Launched processes are now tracked in a bounded table and reaped.
 - `Runtime.destroy` did not release the Linux AT-SPI 2 listener and display connection, and a failed capture initialization leaked buffers. Both are fixed.
 - `doctor` and `permissions` reported accessibility and screen capture as granted on Linux even without a display or an AT-SPI bus. They now report the probed state with remediation hints. An API key is reported as optional, so `doctor` exits 0 when local control is ready.
-- `opendive desk`, `observe`, `find` and `call` failed with "service unavailable" when `opendive` was run from `PATH`, which is the normal installed case: the on-demand service was spawned from a bare argv[0]. On Linux it is now spawned from `/proc/self/exe`; elsewhere `PATH` is searched.
+- `moonwake desk`, `observe`, `find` and `call` failed with "service unavailable" when `moonwake` was run from `PATH`, which is the normal installed case: the on-demand service was spawned from a bare argv[0]. On Linux it is now spawned from `/proc/self/exe`; elsewhere `PATH` is searched.
 - `key set` on Linux now explains that only `OPENAI_API_KEY` is used and that nothing is stored.
 - The error for a task that needs a model when no key is configured now states that nothing was sent, and no longer suggests `key set` on Linux.
 
 ### Added during release preparation
 
-- Self-updating POSIX `sh` installer (`install.sh`, `opendive-update`) with preview/stable channels, SHA-256 verification, tarball traversal checks, atomic replacement, automatic smoke-test rollback, and manifest-tracked uninstallation.
-- macOS release packaging (`packaging/macos/dist.sh`, `clean_install_test.sh`, `opendive.pc.in`) and multi-platform GitHub Actions release pipeline (`macos-arm64`, `macos-x86_64`, `linux-x86_64`).
+- Self-updating POSIX `sh` installer (`install.sh`, `moonwake-update`) with preview/stable channels, SHA-256 verification, tarball traversal checks, atomic replacement, automatic smoke-test rollback, and manifest-tracked uninstallation.
+- macOS release packaging (`packaging/macos/dist.sh`, `clean_install_test.sh`, `moonwake.pc.in`) and multi-platform GitHub Actions release pipeline (`macos-arm64`, `macos-x86_64`, `linux-x86_64`).
 - Reproducible Linux release archive (`packaging/linux/dist.sh`, `check_repro.sh`), with manifest-tracked install/uninstall, `pkg-config`, checksums and a dependency report.
 - A keyless desktop demo with real applications (galculator and mousepad), plus CLI, MCP and C SDK examples.
 - `-Dstrip=true` build option. Run-time tests now include the Linux platform adapter's unit tests.
@@ -86,5 +86,5 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/opendive/compare/v0.0.1.rc-01...HEAD
-[0.0.1.rc-01]: https://github.com/ferxalb/opendive/releases/tag/v0.0.1.rc-01
+[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...HEAD
+[0.0.1.rc-01]: https://github.com/ferxalb/aether-moonwake/releases/tag/v0.0.1.rc-01

@@ -1,4 +1,4 @@
-# Contributing to OpenDive
+# Contributing to AETHER Moonwake
 
 Thank you for helping. Read [AGENTS.md](AGENTS.md) first: it contains the engineering rules every change must follow. Those rules cover the sans-I/O core, explicit ownership, no hidden allocation, bounded queues, labelled measurements and privacy. The short version is below.
 
@@ -7,7 +7,7 @@ Thank you for helping. Read [AGENTS.md](AGENTS.md) first: it contains the engine
 - **Languages:** Zig for implementation, C for interoperability, POSIX `sh` for automation. Do not add Python, including build and test helpers.
 - **Toolchain:** Zig **0.17.1**, pinned. Other versions are not supported.
 - **Small changes.** Do not add speculative abstractions. Add an interface only when a second real implementation exists.
-- **Core (`libdive/src`):** no syscalls, threads, files, clocks or `std.Io`. The caller provides all memory, and steady-state heap allocation is zero (enforced by tests).
+- **Core (`core/src`):** no syscalls, threads, files, clocks or `std.Io`. The caller provides all memory, and steady-state heap allocation is zero (enforced by tests).
 - **C ABI:** use `extern struct`, explicit-width integers, status codes and length-delimited buffers. Changes must be additive within ABI 1.
 - **Measurements:** label every number as *measured* (with an anonymized host class, compiler, flags and run count), *estimate* or *hypothesis*. Do not claim one tool is "faster than" another unless both ran the same tasks on the same hardware.
 - **Privacy:** never commit device details, host names, user names, local paths, screenshots of real desktops or API keys. Inspect your staged diff before you commit.
@@ -20,7 +20,7 @@ Thank you for helping. Read [AGENTS.md](AGENTS.md) first: it contains the engine
 # Ubuntu 24.04
 sudo apt-get install libx11-dev libxdamage-dev libxcomposite-dev libxtst-dev libxfixes-dev libatspi2.0-dev \
     zlib1g-dev libgtk-3-dev libgtk-4-dev xvfb openbox xdotool dbus-x11 at-spi2-core galculator mousepad
-cd libdive
+cd core
 zig build -Doptimize=ReleaseSafe
 sh scripts/validate_linux.sh      # every Linux suite; run it before you open a pull request
 ```
@@ -32,17 +32,17 @@ Performance-sensitive changes need before and after numbers from `zig build benc
 ## Release packaging
 
 ```sh
-sh packaging/linux/dist.sh            # dist/opendive-VERSION-linux-x86_64.tar.gz, SHA256SUMS, DEPENDENCIES.txt
+sh packaging/linux/dist.sh            # dist/aether-moonwake-VERSION-linux-x86_64.tar.gz, SHA256SUMS, DEPENDENCIES.txt
 sh packaging/linux/check_repro.sh     # two independent builds must be byte-identical
 docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux/clean_install_test.sh:/t.sh:ro" \
-    ubuntu:24.04 sh /t.sh /dist/opendive-VERSION-linux-x86_64.tar.gz
+    ubuntu:24.04 sh /t.sh /dist/aether-moonwake-VERSION-linux-x86_64.tar.gz
 ```
 
-The version comes from `libdive/runtime/runtime.zig` (`pub const version`). Release tags are `vMAJOR.MINOR.PATCH` and must match it. The release workflow (`.github/workflows/release.yml`) rebuilds, validates and attaches the artifacts to a **draft** release, which a maintainer publishes.
+The version comes from `core/runtime/runtime.zig` (`pub const version`). Release tags are `vMAJOR.MINOR.PATCH` and must match it. The release workflow (`.github/workflows/release.yml`) rebuilds, validates and attaches the artifacts to a **draft** release, which a maintainer publishes.
 
-On macOS, `sh packaging/macos/dist.sh` builds a signed `OpenDive.app` into the archive. macOS keeps a user's Accessibility and Screen Recording grants only while each release is signed by the same certificate. Create one once with `sh packaging/macos/signing.sh create <dir outside the repo>`, back it up, and store it as the repository secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`. Locally, export `OPENDIVE_SIGN_IDENTITY` (the certificate SHA-1). Without it, `dist.sh` falls back to an ad-hoc signature and warns.
+On macOS, `sh packaging/macos/dist.sh` builds a signed `Moonwake.app` into the archive. macOS keeps a user's Accessibility and Screen Recording grants only while each release is signed by the same certificate. Create one once with `sh packaging/macos/signing.sh create <dir outside the repo>`, back it up, and store it as the repository secrets `MACOS_SIGN_P12_BASE64` and `MACOS_SIGN_P12_PASSWORD`. Locally, export `MOONWAKE_SIGN_IDENTITY` (the certificate SHA-1). Without it, `dist.sh` falls back to an ad-hoc signature and warns.
 
-`dist.sh` builds serially (`-j1`) in a private, empty Zig cache. Parallel compilation and reused cache objects number anonymous constants in the bundled compiler runtime differently, which changes `libopendive.a`. Expect a clean build to take several minutes.
+`dist.sh` builds serially (`-j1`) in a private, empty Zig cache. Parallel compilation and reused cache objects number anonymous constants in the bundled compiler runtime differently, which changes `libmoonwake.a`. Expect a clean build to take several minutes.
 
 ## Pull requests
 
@@ -53,4 +53,4 @@ On macOS, `sh packaging/macos/dist.sh` builds a signed `OpenDive.app` into the a
 
 ## Reporting bugs
 
-Open an issue with `opendive version`, `opendive capabilities`, the command you ran, and what you expected compared with what happened. Report security issues privately as described in [SECURITY.md](SECURITY.md).
+Open an issue with `moonwake version`, `moonwake capabilities`, the command you ran, and what you expected compared with what happened. Report security issues privately as described in [SECURITY.md](SECURITY.md).

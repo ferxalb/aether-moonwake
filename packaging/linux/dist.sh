@@ -3,9 +3,9 @@
 #
 #   sh packaging/linux/dist.sh [VERSION] [OUTDIR]
 #
-# VERSION defaults to the version compiled into the runtime (libdive/runtime/runtime.zig) and must match it.
+# VERSION defaults to the version compiled into the runtime (core/runtime/runtime.zig) and must match it.
 # OUTDIR defaults to dist/. Produces:
-#   opendive-VERSION-linux-x86_64.tar.gz   binary, static libraries, headers, pkg-config file, docs, examples, demo
+#   aether-moonwake-VERSION-linux-x86_64.tar.gz   binary, static libraries, headers, pkg-config file, docs, examples, demo
 #   SHA256SUMS                             checksums of every archive in OUTDIR
 #   DEPENDENCIES.txt                       shared libraries, glibc floor and package names
 #
@@ -16,10 +16,10 @@ set -eu
 
 ZIG_VERSION=0.17.1
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-LIBDIVE="$REPO/libdive"
+LIBMOONWAKE="$REPO/core"
 OUT="${2:-$REPO/dist}"
 
-code_version=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' "$LIBDIVE/runtime/runtime.zig")
+code_version=$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' "$LIBMOONWAKE/runtime/runtime.zig")
 VERSION="${1:-$code_version}"
 VERSION="${VERSION#v}"
 [ "$VERSION" = "$code_version" ] || { echo "dist: requested $VERSION but the runtime reports $code_version" >&2; exit 1; }
@@ -33,11 +33,11 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
     SOURCE_DATE_EPOCH=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 0)
 fi
 export SOURCE_DATE_EPOCH
-commit=${OPENDIVE_COMMIT:-$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}
+commit=${MOONWAKE_COMMIT:-$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}
 dirty=""
-if [ -z "${OPENDIVE_COMMIT:-}" ] && [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then dirty="-dirty"; fi
+if [ -z "${MOONWAKE_COMMIT:-}" ] && [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then dirty="-dirty"; fi
 
-NAME="opendive-$VERSION-linux-x86_64"
+NAME="aether-moonwake-$VERSION-linux-x86_64"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT INT TERM
 STAGE="$WORK/$NAME"
@@ -48,12 +48,12 @@ echo "dist: building $NAME (commit $commit$dirty, Zig $zv, SOURCE_DATE_EPOCH=$SO
 # nondeterministically; a serial build makes every archive member byte-identical.
 # A private, empty Zig cache keeps objects built elsewhere (in parallel or by other versions) out of the archive.
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$WORK/zig-cache}" ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$WORK/zig-local}"
-(cd "$LIBDIVE" && zig build install -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dcpu=baseline --prefix "$PREFIX")
+(cd "$LIBMOONWAKE" && zig build install -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dcpu=baseline --prefix "$PREFIX")
 
-mkdir -p "$STAGE/bin" "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/share/doc/opendive" \
-    "$STAGE/share/opendive/examples/cli" "$STAGE/share/opendive/examples/mcp" "$STAGE/share/opendive/examples/c" \
-    "$STAGE/share/opendive/demo"
-install -m 755 "$PREFIX/bin/opendive" "$STAGE/bin/opendive"
+mkdir -p "$STAGE/bin" "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/share/doc/moonwake" \
+    "$STAGE/share/moonwake/examples/cli" "$STAGE/share/moonwake/examples/mcp" "$STAGE/share/moonwake/examples/c" \
+    "$STAGE/share/moonwake/demo"
+install -m 755 "$PREFIX/bin/moonwake" "$STAGE/bin/moonwake"
 
 # Zig names static-library members by their absolute cache paths (including the builder's home directory), which
 # is neither private nor reproducible. Rewrite each archive with basename members in the original order.
@@ -72,26 +72,26 @@ normalize_ar() { # normalize_ar <input.a> <output.a>
     (cd "$nd" && zig ar rcsD "$2" $names)
     rm -rf "$nd"
 }
-normalize_ar "$PREFIX/lib/libopendive.a" "$STAGE/lib/libopendive.a"
-normalize_ar "$PREFIX/lib/libdive.a" "$STAGE/lib/libdive.a"
-chmod 644 "$STAGE/lib/libopendive.a" "$STAGE/lib/libdive.a"
-install -m 644 "$PREFIX/include/opendive.h" "$PREFIX/include/dive.h" "$STAGE/include/"
-sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/linux/opendive.pc.in" > "$STAGE/lib/pkgconfig/opendive.pc.in"
+normalize_ar "$PREFIX/lib/libmoonwake.a" "$STAGE/lib/libmoonwake.a"
+normalize_ar "$PREFIX/lib/libmoonwake_core.a" "$STAGE/lib/libmoonwake_core.a"
+chmod 644 "$STAGE/lib/libmoonwake.a" "$STAGE/lib/libmoonwake_core.a"
+install -m 644 "$PREFIX/include/moonwake.h" "$PREFIX/include/moonwake_core.h" "$STAGE/include/"
+sed "s|@VERSION@|$VERSION|g" "$REPO/packaging/linux/moonwake.pc.in" > "$STAGE/lib/pkgconfig/moonwake.pc.in"
 install -m 755 "$REPO/install.sh" "$REPO/packaging/linux/uninstall.sh" "$STAGE/"
 for f in README.md LICENSE CHANGELOG.md SECURITY.md PRIVACY.md CONTRIBUTING.md; do
-    install -m 644 "$REPO/$f" "$STAGE/share/doc/opendive/$f"
+    install -m 644 "$REPO/$f" "$STAGE/share/doc/moonwake/$f"
 done
 install -m 644 "$REPO/LICENSE" "$STAGE/LICENSE"
 install -m 644 "$REPO/packaging/linux/README.txt" "$STAGE/README.txt"
-install -m 755 "$REPO/examples/cli/quickstart.sh" "$STAGE/share/opendive/examples/cli/"
-install -m 755 "$REPO/examples/mcp/smoke.sh" "$STAGE/share/opendive/examples/mcp/"
-install -m 644 "$REPO/examples/mcp/README.md" "$STAGE/share/opendive/examples/mcp/"
-install -m 644 "$REPO/examples/c/desk_query.c" "$STAGE/share/opendive/examples/c/"
-install -m 755 "$REPO/examples/c/build.sh" "$STAGE/share/opendive/examples/c/"
-install -m 755 "$REPO/demo/desktop_demo.sh" "$STAGE/share/opendive/demo/"
+install -m 755 "$REPO/examples/cli/quickstart.sh" "$STAGE/share/moonwake/examples/cli/"
+install -m 755 "$REPO/examples/mcp/smoke.sh" "$STAGE/share/moonwake/examples/mcp/"
+install -m 644 "$REPO/examples/mcp/README.md" "$STAGE/share/moonwake/examples/mcp/"
+install -m 644 "$REPO/examples/c/desk_query.c" "$STAGE/share/moonwake/examples/c/"
+install -m 755 "$REPO/examples/c/build.sh" "$STAGE/share/moonwake/examples/c/"
+install -m 755 "$REPO/demo/desktop_demo.sh" "$STAGE/share/moonwake/demo/"
 
 cat > "$STAGE/BUILDINFO" <<EOF
-name=opendive
+name=moonwake
 version=$VERSION
 commit=$commit$dirty
 target=x86_64-linux-gnu (cpu=baseline)
@@ -109,7 +109,7 @@ if leaks >/dev/null 2>&1; then
 fi
 
 # Smoke test the staged binary before packaging.
-"$STAGE/bin/opendive" version | grep -qx "opendive $VERSION" || { echo "dist: staged binary reports the wrong version" >&2; exit 1; }
+"$STAGE/bin/moonwake" version | grep -qx "moonwake $VERSION" || { echo "dist: staged binary reports the wrong version" >&2; exit 1; }
 
 find "$STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 mkdir -p "$OUT"
@@ -119,12 +119,12 @@ ARCHIVE="$OUT/$NAME.tar.gz"
 
 # Dependency report: what the binary needs at run time and the oldest glibc it accepts.
 {
-    echo "OpenDive $VERSION ($NAME) — runtime dependencies"
+    echo "AETHER Moonwake $VERSION ($NAME) — runtime dependencies"
     echo
     echo "Direct shared libraries (DT_NEEDED):"
-    readelf -d "$STAGE/bin/opendive" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/  \1/p'
+    readelf -d "$STAGE/bin/moonwake" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/  \1/p'
     echo
-    echo "Minimum glibc symbol version: $(objdump -T "$STAGE/bin/opendive" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+    echo "Minimum glibc symbol version: $(objdump -T "$STAGE/bin/moonwake" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
     echo
     echo "Debian / Ubuntu 24.04 packages:"
     echo "  libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"

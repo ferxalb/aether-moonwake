@@ -1,12 +1,12 @@
-/* Embed the OpenDive runtime from C: print platform capabilities, then run desk commands against the live desktop
+/* Embed the AETHER Moonwake runtime from C: print platform capabilities, then run desk commands against the live desktop
  * map. Needs no API key and makes no model requests (desk commands are resolved locally).
  *
- *   cc desk_query.c -o desk_query $(pkg-config --cflags --libs opendive)
+ *   cc desk_query.c -o desk_query $(pkg-config --cflags --libs moonwake)
  *   ./desk_query                                  # capabilities + compact desktop map
  *   ./desk_query 'target galculator' 'find button 7' 'act press button 7'
  *
  * Every argument is one desk command, executed in order (try 'help'). */
-#include <opendive.h>
+#include <moonwake.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +21,7 @@ static int run_desk(odr_runtime *rt, const char *cmd) {
 
 int main(int argc, char **argv) {
     if (odr_abi_version_get() != ODR_ABI_VERSION) {
-        fprintf(stderr, "libopendive ABI %u does not match header ABI %u\n", odr_abi_version_get(), ODR_ABI_VERSION);
+        fprintf(stderr, "libmoonwake ABI %u does not match header ABI %u\n", odr_abi_version_get(), ODR_ABI_VERSION);
         return 3;
     }
 

@@ -1,16 +1,16 @@
 #!/bin/sh
-# OpenDive Installer & Self-Updater (POSIX sh; zero dependencies beyond curl/wget + tar)
+# AETHER Moonwake Installer & Self-Updater (POSIX sh; zero dependencies beyond curl/wget + tar)
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ferxalb/opendive/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/ferxalb/aether-moonwake/main/install.sh | sh
 #   sh install.sh [OPTIONS]
 #
 # Options:
 #   --channel <preview|stable>  Release channel (default: preview)
 #   --version <ver>             Install exact version (e.g. v0.0.1.rc-01 or 0.0.1)
-#   --prefix <dir>              Install prefix (default: ~/.local or $OPENDIVE_PREFIX)
+#   --prefix <dir>              Install prefix (default: ~/.local or $MOONWAKE_PREFIX)
 #   --arch <arm64|x86_64>       Override detected CPU architecture
-#   --repo <owner/name>         GitHub repository (default: ferxalb/opendive)
+#   --repo <owner/name>         GitHub repository (default: ferxalb/aether-moonwake)
 #   --from-archive <file>       Install offline from a local .tar.gz archive
 #   --sha256sums <file>         Optional local SHA256SUMS file for --from-archive
 #   --update                    Update existing installation (self-updates installer first)
@@ -23,11 +23,11 @@
 set -eu
 umask 022
 
-REPO="${OPENDIVE_REPO:-ferxalb/opendive}"
-PREFIX="${OPENDIVE_PREFIX:-${HOME:-}/.local}"
-CHANNEL="${OPENDIVE_CHANNEL:-preview}"
-VERSION="${OPENDIVE_VERSION:-}"
-ARCH_OVERRIDE="${OPENDIVE_ARCH:-}"
+REPO="${MOONWAKE_REPO:-ferxalb/aether-moonwake}"
+PREFIX="${MOONWAKE_PREFIX:-${HOME:-}/.local}"
+CHANNEL="${MOONWAKE_CHANNEL:-preview}"
+VERSION="${MOONWAKE_VERSION:-}"
+ARCH_OVERRIDE="${MOONWAKE_ARCH:-}"
 FROM_ARCHIVE="" ; LOCAL_SUMS="" ; MODE="install"
 FORCE=0 ; QUIET=0 ; YES=0 ; REEXEC=0 ; CHANNEL_SET=0 ; REPO_SET=0
 
@@ -61,11 +61,11 @@ done
 case "$PREFIX" in /*) ;; *) die "--prefix must be an absolute path (got '$PREFIX')" ;; esac
 case "$CHANNEL" in preview|stable) ;; *) die "--channel must be 'preview' or 'stable'" ;; esac
 
-MANIFEST_DIR="$PREFIX/share/opendive"
+MANIFEST_DIR="$PREFIX/share/moonwake"
 MANIFEST="$MANIFEST_DIR/install-manifest.txt"
 META_FILE="$MANIFEST_DIR/install-meta.env"
 ROLLBACK_DIR="$MANIFEST_DIR/.rollback"
-APP_DIR="$PREFIX/lib/opendive/OpenDive.app" # macOS: the binary lives in this bundle; bin/opendive links to it
+APP_DIR="$PREFIX/lib/moonwake/Moonwake.app" # macOS: the binary lives in this bundle; bin/moonwake links to it
 INSTALLED_SELF="$MANIFEST_DIR/install.sh"
 
 META_VERSION="" ; META_CHANNEL="" ; META_REPO=""
@@ -115,12 +115,12 @@ http_get() { # http_get <url> <out_file> [accept]
     tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
     if command -v curl >/dev/null 2>&1; then
         set -- --proto '=https' --tlsv1.2 -sSfL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 \
-            -H "Accept: $accept" -H "User-Agent: opendive-installer" -o "$out"
+            -H "Accept: $accept" -H "User-Agent: moonwake-installer" -o "$out"
         [ -n "$tok" ] && set -- "$@" -H "Authorization: Bearer $tok"
         curl "$@" "$url"
     elif command -v wget >/dev/null 2>&1; then
         set -- -q --https-only --timeout=30 --tries=3 \
-            --header="Accept: $accept" --header="User-Agent: opendive-installer" -O "$out"
+            --header="Accept: $accept" --header="User-Agent: moonwake-installer" -O "$out"
         [ -n "$tok" ] && set -- "$@" --header="Authorization: Bearer $tok"
         wget "$@" "$url"
     else
@@ -180,26 +180,26 @@ check_tar_safety() {
 }
 
 installed_version() {
-    if [ -x "$PREFIX/bin/opendive" ]; then "$PREFIX/bin/opendive" version 2>/dev/null | awk '{print $2}' || true
+    if [ -x "$PREFIX/bin/moonwake" ]; then "$PREFIX/bin/moonwake" version 2>/dev/null | awk '{print $2}' || true
     elif [ -n "$META_VERSION" ]; then printf '%s\n' "$META_VERSION"
     fi
 }
 
-# install_app <src.app>: swap the bundle whole (a partial copy breaks its signature); bin/opendive links into it.
+# install_app <src.app>: swap the bundle whole (a partial copy breaks its signature); bin/moonwake links into it.
 install_app() {
     mkdir -p "$(dirname -- "$APP_DIR")" "$PREFIX/bin" && rm -rf -- "$APP_DIR.tmp.$$" "$APP_DIR.old.$$"
     cp -Rp "$1" "$APP_DIR.tmp.$$" && { xattr -dr com.apple.quarantine "$APP_DIR.tmp.$$" 2>/dev/null || true; }
     if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "$APP_DIR.old.$$"; fi
     mv "$APP_DIR.tmp.$$" "$APP_DIR" && rm -rf -- "$APP_DIR.old.$$"
-    ln -sfn "$APP_DIR/Contents/MacOS/opendive" "$PREFIX/bin/opendive.tmp.$$" && mv -f "$PREFIX/bin/opendive.tmp.$$" "$PREFIX/bin/opendive"
+    ln -sfn "$APP_DIR/Contents/MacOS/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake"
 }
 
 restore_rollback_files() {
-    if [ -d "$ROLLBACK_DIR/OpenDive.app" ]; then
-        install_app "$ROLLBACK_DIR/OpenDive.app"
+    if [ -d "$ROLLBACK_DIR/Moonwake.app" ]; then
+        install_app "$ROLLBACK_DIR/Moonwake.app"
     else
-        cp "$ROLLBACK_DIR/bin/opendive" "$PREFIX/bin/opendive.tmp.$$" && chmod 755 "$PREFIX/bin/opendive.tmp.$$"
-        mv -f "$PREFIX/bin/opendive.tmp.$$" "$PREFIX/bin/opendive"
+        cp "$ROLLBACK_DIR/bin/moonwake" "$PREFIX/bin/moonwake.tmp.$$" && chmod 755 "$PREFIX/bin/moonwake.tmp.$$"
+        mv -f "$PREFIX/bin/moonwake.tmp.$$" "$PREFIX/bin/moonwake"
         rm -rf -- "$APP_DIR" # the restored release predates the app bundle
     fi
     [ -f "$ROLLBACK_DIR/install-manifest.txt" ] && cp "$ROLLBACK_DIR/install-manifest.txt" "$MANIFEST"
@@ -208,25 +208,25 @@ restore_rollback_files() {
 }
 
 do_rollback() {
-    [ -f "$ROLLBACK_DIR/bin/opendive" ] || die "no rollback snapshot found in $ROLLBACK_DIR"
-    info "Rolling back OpenDive in $PREFIX"
+    [ -f "$ROLLBACK_DIR/bin/moonwake" ] || die "no rollback snapshot found in $ROLLBACK_DIR"
+    info "Rolling back AETHER Moonwake in $PREFIX"
     restore_rollback_files
-    info "Rolled back to OpenDive $(installed_version)"
+    info "Rolled back to AETHER Moonwake $(installed_version)"
     exit 0
 }
 
 save_rollback() {
-    [ -x "$PREFIX/bin/opendive" ] || return 0
+    [ -x "$PREFIX/bin/moonwake" ] || return 0
     rm -rf "$ROLLBACK_DIR" && mkdir -p "$ROLLBACK_DIR/bin"
-    cp "$PREFIX/bin/opendive" "$ROLLBACK_DIR/bin/opendive" && chmod 755 "$ROLLBACK_DIR/bin/opendive"
-    if [ -d "$APP_DIR" ]; then cp -Rp "$APP_DIR" "$ROLLBACK_DIR/OpenDive.app"; fi
+    cp "$PREFIX/bin/moonwake" "$ROLLBACK_DIR/bin/moonwake" && chmod 755 "$ROLLBACK_DIR/bin/moonwake"
+    if [ -d "$APP_DIR" ]; then cp -Rp "$APP_DIR" "$ROLLBACK_DIR/Moonwake.app"; fi
     [ -f "$MANIFEST" ] && cp "$MANIFEST" "$ROLLBACK_DIR/install-manifest.txt"
     [ -f "$META_FILE" ] && cp "$META_FILE" "$ROLLBACK_DIR/install-meta.env"
     return 0
 }
 
 self_update_installer() { # self_update_installer <base_url> <sums_file>
-    [ "$REEXEC" -eq 0 ] && [ "${OPENDIVE_INSTALLER_REEXEC:-0}" = "0" ] || return 0
+    [ "$REEXEC" -eq 0 ] && [ "${MOONWAKE_INSTALLER_REEXEC:-0}" = "0" ] || return 0
     remote_sum=$(lookup_checksum "$2" "install.sh" || true)
     [ -n "$remote_sum" ] || return 0
     cur_sum="" ; [ -f "$INSTALLED_SELF" ] && cur_sum=$(sha256_file "$INSTALLED_SELF")
@@ -239,7 +239,7 @@ self_update_installer() { # self_update_installer <base_url> <sums_file>
         cp "$new_inst" "$INSTALLED_SELF.tmp.$$" && chmod 755 "$INSTALLED_SELF.tmp.$$"
         mv -f "$INSTALLED_SELF.tmp.$$" "$INSTALLED_SELF"
         info "Updated installer script; continuing upgrade..."
-        export OPENDIVE_INSTALLER_REEXEC=1
+        export MOONWAKE_INSTALLER_REEXEC=1
         set -- --prefix "$PREFIX" --channel "$CHANNEL" --repo "$REPO" --update --_reexec
         if [ -n "$VERSION" ]; then set -- "$@" --version "$VERSION"; fi
         if [ -n "$ARCH_OVERRIDE" ]; then set -- "$@" --arch "$ARCH_OVERRIDE"; fi
@@ -252,10 +252,10 @@ self_update_installer() { # self_update_installer <base_url> <sums_file>
 
 install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     src="$1"; arch_sha="$2"
-    [ -x "$src/bin/opendive" ] || die "archive missing bin/opendive"
+    [ -x "$src/bin/moonwake" ] || die "archive missing bin/moonwake"
 
     mkdir -p "$PREFIX/bin" "$PREFIX/lib/pkgconfig" "$PREFIX/include" \
-        "$PREFIX/share/doc/opendive" "$MANIFEST_DIR"
+        "$PREFIX/share/doc/moonwake" "$MANIFEST_DIR"
 
     prev_manifest="$WORK/prev-manifest.txt"
     if [ -f "$MANIFEST" ]; then cp "$MANIFEST" "$prev_manifest"; else : > "$prev_manifest"; fi
@@ -270,17 +270,17 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         printf '%s\n' "$3" >> "$tmp_manifest"
     }
 
-    if [ "$OS" = "macos" ] && [ -d "$src/OpenDive.app" ]; then install_app "$src/OpenDive.app"
-        { find "$APP_DIR" -type f | LC_ALL=C sort; printf '%s\n' "$PREFIX/bin/opendive"; } >> "$tmp_manifest"
-    else put 755 bin/opendive "$PREFIX/bin/opendive"; fi
-    for f in lib/libopendive.a lib/libdive.a include/opendive.h include/dive.h; do
+    if [ "$OS" = "macos" ] && [ -d "$src/Moonwake.app" ]; then install_app "$src/Moonwake.app"
+        { find "$APP_DIR" -type f | LC_ALL=C sort; printf '%s\n' "$PREFIX/bin/moonwake"; } >> "$tmp_manifest"
+    else put 755 bin/moonwake "$PREFIX/bin/moonwake"; fi
+    for f in lib/libmoonwake.a lib/libmoonwake_core.a include/moonwake.h include/moonwake_core.h; do
         if [ -f "$src/$f" ]; then put 644 "$f" "$PREFIX/$f"; fi
     done
-    if [ -f "$src/lib/pkgconfig/opendive.pc.in" ]; then
-        sed "s|@PREFIX@|$PREFIX|g" "$src/lib/pkgconfig/opendive.pc.in" > "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$"
-        chmod 644 "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$"
-        mv -f "$PREFIX/lib/pkgconfig/opendive.pc.tmp.$$" "$PREFIX/lib/pkgconfig/opendive.pc"
-        printf '%s\n' "$PREFIX/lib/pkgconfig/opendive.pc" >> "$tmp_manifest"
+    if [ -f "$src/lib/pkgconfig/moonwake.pc.in" ]; then
+        sed "s|@PREFIX@|$PREFIX|g" "$src/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
+        chmod 644 "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
+        mv -f "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$" "$PREFIX/lib/pkgconfig/moonwake.pc"
+        printf '%s\n' "$PREFIX/lib/pkgconfig/moonwake.pc" >> "$tmp_manifest"
     fi
 
     if [ -d "$src/share" ]; then
@@ -302,25 +302,25 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     fi
 
     printf '#!/bin/sh\nset -eu\nexec "%s" --prefix "%s" --update "$@"\n' "$INSTALLED_SELF" "$PREFIX" \
-        > "$PREFIX/bin/opendive-update.tmp.$$"
-    chmod 755 "$PREFIX/bin/opendive-update.tmp.$$" && mv -f "$PREFIX/bin/opendive-update.tmp.$$" "$PREFIX/bin/opendive-update"
-    printf '%s\n' "$PREFIX/bin/opendive-update" >> "$tmp_manifest"
+        > "$PREFIX/bin/moonwake-update.tmp.$$"
+    chmod 755 "$PREFIX/bin/moonwake-update.tmp.$$" && mv -f "$PREFIX/bin/moonwake-update.tmp.$$" "$PREFIX/bin/moonwake-update"
+    printf '%s\n' "$PREFIX/bin/moonwake-update" >> "$tmp_manifest"
 
-    if [ "$OS" = "macos" ]; then xattr -d com.apple.quarantine "$PREFIX/bin/opendive" 2>/dev/null || true; fi
+    if [ "$OS" = "macos" ]; then xattr -d com.apple.quarantine "$PREFIX/bin/moonwake" 2>/dev/null || true; fi
 
     # Post-install smoke test; automatically roll back on upgrade if the new binary fails.
-    got_ver=$("$PREFIX/bin/opendive" version 2>/dev/null | awk '{print $2}' || true)
+    got_ver=$("$PREFIX/bin/moonwake" version 2>/dev/null | awk '{print $2}' || true)
     if [ -z "$got_ver" ]; then
         missing_libs=""
         if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-            missing_libs=$(ldd "$PREFIX/bin/opendive" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+            missing_libs=$(ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
         fi
         if [ -n "$missing_libs" ] && [ -f "$src/BUILDINFO" ]; then
             got_ver=$(sed -n 's/^version=//p' "$src/BUILDINFO" | head -n 1)
         else
             rm -f "$tmp_manifest"
-            warn "installed binary failed smoke test ('opendive version')"
-            if [ -f "$ROLLBACK_DIR/bin/opendive" ]; then warn "restoring previous OpenDive..."; restore_rollback_files 2>/dev/null || true; fi
+            warn "installed binary failed smoke test ('moonwake version')"
+            if [ -f "$ROLLBACK_DIR/bin/moonwake" ]; then warn "restoring previous AETHER Moonwake..."; restore_rollback_files 2>/dev/null || true; fi
             exit 1
         fi
     fi
@@ -339,13 +339,13 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     printf '%s\n%s\n' "$META_FILE" "$MANIFEST" >> "$tmp_manifest"
     mv -f "$tmp_manifest" "$MANIFEST" && chmod 644 "$MANIFEST"
 
-    info "Installed OpenDive $got_ver ($TARGET) into $PREFIX"
+    info "Installed AETHER Moonwake $got_ver ($TARGET) into $PREFIX"
     post_install_notes
 }
 
 post_install_notes() {
     if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
-        missing=$(ldd "$PREFIX/bin/opendive" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+        missing=$(ldd "$PREFIX/bin/moonwake" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
         if [ -n "$missing" ]; then
             warn "Missing shared libraries: $missing"
             log "  Ubuntu/Debian: sudo apt-get install libx11-6 libxtst6 libxdamage1 libxfixes3 libxext6 libxcomposite1 libatspi2.0-0t64 libdbus-1-3 libglib2.0-0t64 zlib1g"
@@ -362,12 +362,12 @@ post_install_notes() {
     esac
     log ""
     if [ "$OS" = "macos" ]; then
-        log "Next: opendive permissions    (guides you through Accessibility & Screen Recording for \"OpenDive\")"
-        log "      opendive doctor         (verify display, capture and accessibility)"
-        log "      opendive-update         (self-update on the $CHANNEL channel)"
+        log "Next: moonwake permissions    (guides you through Accessibility & Screen Recording for \"AETHER Moonwake\")"
+        log "      moonwake doctor         (verify display, capture and accessibility)"
+        log "      moonwake-update         (self-update on the $CHANNEL channel)"
     else
-        log "Next: opendive doctor"
-        log "      opendive-update         (self-update on the $CHANNEL channel)"
+        log "Next: moonwake doctor"
+        log "      moonwake-update         (self-update on the $CHANNEL channel)"
     fi
     log "Uninstall: $MANIFEST_DIR/uninstall.sh"
 }
@@ -383,7 +383,7 @@ trap 'rm -rf "$WORK"' EXIT INT TERM HUP
 # Support running directly from an extracted release archive directory (./install.sh).
 if [ "$MODE" = "install" ] && [ -z "$FROM_ARCHIVE" ] && [ -z "$VERSION" ] && [ -f "$0" ]; then
     self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-    if [ -x "$self_dir/bin/opendive" ] && [ "$self_dir" != "$MANIFEST_DIR" ]; then
+    if [ -x "$self_dir/bin/moonwake" ] && [ "$self_dir" != "$MANIFEST_DIR" ]; then
         install_from_staged "$self_dir" "local-dir"
         exit 0
     fi
@@ -412,22 +412,22 @@ cur_ver=$(installed_version)
 
 if [ "$MODE" = "check" ]; then
     if [ -z "$cur_ver" ]; then log "Not installed. Latest on '$CHANNEL' channel: $VER ($TAG)"; exit 10
-    elif [ "$cur_ver" = "$VER" ]; then log "Up to date: OpenDive $cur_ver ($CHANNEL channel)"; exit 0
+    elif [ "$cur_ver" = "$VER" ]; then log "Up to date: AETHER Moonwake $cur_ver ($CHANNEL channel)"; exit 0
     else log "Update available: $cur_ver -> $VER ($CHANNEL channel)"; exit 10
     fi
 fi
 
 if [ "$MODE" = "update" ] && [ "$FORCE" -eq 0 ] && [ "$cur_ver" = "$VER" ]; then
-    info "Already up to date: OpenDive $cur_ver ($CHANNEL channel)"
+    info "Already up to date: AETHER Moonwake $cur_ver ($CHANNEL channel)"
     exit 0
 fi
 
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
-ARCHIVE_NAME="opendive-$VER-$TARGET.tar.gz"
+ARCHIVE_NAME="aether-moonwake-$VER-$TARGET.tar.gz"
 SUMS_FILE="$WORK/SHA256SUMS"
 ARCHIVE_FILE="$WORK/$ARCHIVE_NAME"
 
-info "Fetching OpenDive $VER ($TARGET, $CHANNEL channel) from $REPO"
+info "Fetching AETHER Moonwake $VER ($TARGET, $CHANNEL channel) from $REPO"
 http_get "$BASE_URL/SHA256SUMS" "$SUMS_FILE" \
     || die "failed to download SHA256SUMS for $TAG (is release $TAG published?)"
 
@@ -441,7 +441,7 @@ info "Verified SHA-256 ($ARCHIVE_NAME)"
 check_tar_safety "$ARCHIVE_FILE"
 mkdir -p "$WORK/extract"
 tar -xzf "$ARCHIVE_FILE" -C "$WORK/extract"
-stage_dir="$WORK/extract/opendive-$VER-$TARGET"
+stage_dir="$WORK/extract/aether-moonwake-$VER-$TARGET"
 [ -d "$stage_dir" ] || stage_dir=$(find "$WORK/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -d "$stage_dir" ] || die "unexpected archive layout"
 

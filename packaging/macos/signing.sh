@@ -1,5 +1,5 @@
 #!/bin/sh
-# Self-signed code-signing identity for OpenDive.app.
+# Self-signed code-signing identity for Moonwake.app.
 #
 # macOS keeps a privacy permission (Accessibility, Screen Recording) only while the app's designated requirement
 # still matches. An ad-hoc signature pins it to one exact binary, so every update asks again. A signature from one
@@ -7,20 +7,20 @@
 # certificate and keep its private key outside the repository.
 #
 #   sh packaging/macos/signing.sh create <dir>
-#       Writes <dir>/opendive-signing.p12 and <dir>/opendive-signing.pass (mode 0600), valid for 10 years.
+#       Writes <dir>/moonwake-signing.p12 and <dir>/moonwake-signing.pass (mode 0600), valid for 10 years.
 #       <dir> must be outside the repository. Store both as CI secrets, base64-encoded:
-#         MACOS_SIGN_P12_BASE64     base64 < <dir>/opendive-signing.p12
-#         MACOS_SIGN_P12_PASSWORD   contents of <dir>/opendive-signing.pass
+#         MACOS_SIGN_P12_BASE64     base64 < <dir>/moonwake-signing.p12
+#         MACOS_SIGN_P12_PASSWORD   contents of <dir>/moonwake-signing.pass
 #
 #   sh packaging/macos/signing.sh import <p12> <password-file> <keychain>
 #       Imports the identity into a new keychain (created, unlocked and added to the search list) and prints its
-#       SHA-1 for OPENDIVE_SIGN_IDENTITY. Use a throwaway keychain path; delete it with `security delete-keychain`.
+#       SHA-1 for MOONWAKE_SIGN_IDENTITY. Use a throwaway keychain path; delete it with `security delete-keychain`.
 #
-# packaging/macos/dist.sh signs with OPENDIVE_SIGN_IDENTITY (and OPENDIVE_SIGN_KEYCHAIN) when set, else ad hoc.
+# packaging/macos/dist.sh signs with MOONWAKE_SIGN_IDENTITY (and MOONWAKE_SIGN_KEYCHAIN) when set, else ad hoc.
 set -eu
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-CN="OpenDive Self-Signed Code Signing"
+CN="AETHER Moonwake Self-Signed Code Signing"
 OPENSSL=/usr/bin/openssl
 [ -x "$OPENSSL" ] || OPENSSL=openssl
 
@@ -31,8 +31,8 @@ create() {
     mkdir -p "$1"
     dir=$(CDPATH= cd -- "$1" && pwd)
     case "$dir/" in "$REPO"/*) die "refusing to write a private key inside the repository ($dir)" ;; esac
-    p12="$dir/opendive-signing.p12"
-    pass="$dir/opendive-signing.pass"
+    p12="$dir/moonwake-signing.p12"
+    pass="$dir/moonwake-signing.pass"
     [ ! -e "$p12" ] || die "$p12 exists; remove it first (a new certificate resets users' permissions once)"
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT INT TERM

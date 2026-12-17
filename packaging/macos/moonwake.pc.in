@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: moonwake
+Description: AETHER Moonwake headless desktop automation runtime (static library; links macOS system frameworks)
+Version: @VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lmoonwake -framework CoreFoundation -framework CoreGraphics -framework ApplicationServices -framework ImageIO -framework Security -framework AudioToolbox -lpthread -lm

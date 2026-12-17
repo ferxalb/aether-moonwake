@@ -26,17 +26,17 @@ make_mock_archive() { # make_mock_archive <ver> <out_tar_gz> [broken=0|1] [extra
     ver="$1"; out="$2"; broken="${3:-0}"; extra="${4:-}"
     stage="$WORK/stage-$ver-$broken"
     rm -rf "$stage"
-    top="opendive-$ver-macos-x86_64"
-    mkdir -p "$stage/$top/bin" "$stage/$top/lib/pkgconfig" "$stage/$top/include" "$stage/$top/share/doc/opendive"
+    top="aether-moonwake-$ver-macos-x86_64"
+    mkdir -p "$stage/$top/bin" "$stage/$top/lib/pkgconfig" "$stage/$top/include" "$stage/$top/share/doc/moonwake"
     if [ "$broken" -eq 1 ]; then
-        printf '#!/bin/sh\nexit 1\n' > "$stage/$top/bin/opendive"
+        printf '#!/bin/sh\nexit 1\n' > "$stage/$top/bin/moonwake"
     else
-        printf '#!/bin/sh\n[ "${1:-}" = "version" ] && echo "opendive %s" && exit 0\necho ok\n' "$ver" > "$stage/$top/bin/opendive"
+        printf '#!/bin/sh\n[ "${1:-}" = "version" ] && echo "moonwake %s" && exit 0\necho ok\n' "$ver" > "$stage/$top/bin/moonwake"
     fi
-    chmod 755 "$stage/$top/bin/opendive"
-    printf 'prefix=@PREFIX@\nVersion: %s\n' "$ver" > "$stage/$top/lib/pkgconfig/opendive.pc.in"
-    printf '/* header */\n' > "$stage/$top/include/opendive.h"
-    printf 'doc\n' > "$stage/$top/share/doc/opendive/README.md"
+    chmod 755 "$stage/$top/bin/moonwake"
+    printf 'prefix=@PREFIX@\nVersion: %s\n' "$ver" > "$stage/$top/lib/pkgconfig/moonwake.pc.in"
+    printf '/* header */\n' > "$stage/$top/include/moonwake.h"
+    printf 'doc\n' > "$stage/$top/share/doc/moonwake/README.md"
     [ -n "$extra" ] && printf 'stale\n' > "$stage/$top/$extra"
     cp "$REPO/install.sh" "$stage/$top/install.sh"
     cp "$REPO/packaging/linux/uninstall.sh" "$stage/$top/uninstall.sh"
@@ -44,7 +44,7 @@ make_mock_archive() { # make_mock_archive <ver> <out_tar_gz> [broken=0|1] [extra
     COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out" "$top"
 }
 
-echo "=== OpenDive installer test suite ==="
+echo "=== AETHER Moonwake installer test suite ==="
 
 # 1. Syntax check all packaging & installer scripts
 sh -n "$REPO/install.sh" && sh -n "$REPO/packaging/macos/dist.sh" && sh -n "$REPO/packaging/macos/clean_install_test.sh" \
@@ -52,10 +52,10 @@ sh -n "$REPO/install.sh" && sh -n "$REPO/packaging/macos/dist.sh" && sh -n "$REP
 check "all shell scripts pass POSIX sh -n" $?
 
 # 2. Build mock archives for v0.0.1.rc-01, v0.0.1.rc-02, and broken v0.0.1.rc-03
-A1="$WORK/opendive-0.0.1.rc-01-macos-x86_64.tar.gz"
-A2="$WORK/opendive-0.0.1.rc-02-macos-x86_64.tar.gz"
-A3="$WORK/opendive-0.0.1.rc-03-macos-x86_64.tar.gz"
-make_mock_archive "0.0.1.rc-01" "$A1" 0 "share/doc/opendive/OLD_ONLY.txt"
+A1="$WORK/aether-moonwake-0.0.1.rc-01-macos-x86_64.tar.gz"
+A2="$WORK/aether-moonwake-0.0.1.rc-02-macos-x86_64.tar.gz"
+A3="$WORK/aether-moonwake-0.0.1.rc-03-macos-x86_64.tar.gz"
+make_mock_archive "0.0.1.rc-01" "$A1" 0 "share/doc/moonwake/OLD_ONLY.txt"
 make_mock_archive "0.0.1.rc-02" "$A2" 0
 make_mock_archive "0.0.1.rc-03" "$A3" 1
 
@@ -69,11 +69,11 @@ printf '%s  %s\n%s  %s\n%s  %s\n' \
 PREFIX="$WORK/prefix"
 sh "$REPO/install.sh" --from-archive "$A1" --sha256sums "$SUMS" --prefix "$PREFIX" --quiet
 check "fresh install v0.0.1.rc-01 with SHA-256 verification" $?
-got=$("$PREFIX/bin/opendive" version)
-check "installed binary reports 0.0.1.rc-01" $([ "$got" = "opendive 0.0.1.rc-01" ]; echo $?) "$got"
-check "OLD_ONLY.txt present in rc-01" $([ -f "$PREFIX/share/doc/opendive/OLD_ONLY.txt" ]; echo $?)
-check "opendive-update wrapper installed" $([ -x "$PREFIX/bin/opendive-update" ]; echo $?)
-check "install-meta.env has VERSION=0.0.1.rc-01" $(grep -qx "VERSION=0.0.1.rc-01" "$PREFIX/share/opendive/install-meta.env"; echo $?)
+got=$("$PREFIX/bin/moonwake" version)
+check "installed binary reports 0.0.1.rc-01" $([ "$got" = "moonwake 0.0.1.rc-01" ]; echo $?) "$got"
+check "OLD_ONLY.txt present in rc-01" $([ -f "$PREFIX/share/doc/moonwake/OLD_ONLY.txt" ]; echo $?)
+check "moonwake-update wrapper installed" $([ -x "$PREFIX/bin/moonwake-update" ]; echo $?)
+check "install-meta.env has VERSION=0.0.1.rc-01" $(grep -qx "VERSION=0.0.1.rc-01" "$PREFIX/share/moonwake/install-meta.env"; echo $?)
 
 # 4. Tampered SHA256SUMS must be rejected BEFORE install
 BAD_SUMS="$WORK/BAD_SUMS"
@@ -93,22 +93,22 @@ fi
 # 6. Upgrade rc-01 -> rc-02 removes stale files from previous manifest
 sh "$REPO/install.sh" --from-archive "$A2" --sha256sums "$SUMS" --prefix "$PREFIX" --quiet
 check "upgrade v0.0.1.rc-01 -> v0.0.1.rc-02 succeeds" $?
-got=$("$PREFIX/bin/opendive" version)
-check "upgraded binary reports 0.0.1.rc-02" $([ "$got" = "opendive 0.0.1.rc-02" ]; echo $?) "$got"
-check "stale file OLD_ONLY.txt removed on upgrade" $([ ! -e "$PREFIX/share/doc/opendive/OLD_ONLY.txt" ]; echo $?)
+got=$("$PREFIX/bin/moonwake" version)
+check "upgraded binary reports 0.0.1.rc-02" $([ "$got" = "moonwake 0.0.1.rc-02" ]; echo $?) "$got"
+check "stale file OLD_ONLY.txt removed on upgrade" $([ ! -e "$PREFIX/share/doc/moonwake/OLD_ONLY.txt" ]; echo $?)
 
 # 7. Broken rc-03 triggers automatic rollback back to rc-02
 rc=0; sh "$REPO/install.sh" --from-archive "$A3" --sha256sums "$SUMS" --prefix "$PREFIX" --quiet 2>/dev/null || rc=$?
 check "broken rc-03 fails smoke test with non-zero exit" $([ "$rc" -ne 0 ]; echo $?)
-got=$("$PREFIX/bin/opendive" version)
-check "automatic rollback restored 0.0.1.rc-02" $([ "$got" = "opendive 0.0.1.rc-02" ]; echo $?) "$got"
+got=$("$PREFIX/bin/moonwake" version)
+check "automatic rollback restored 0.0.1.rc-02" $([ "$got" = "moonwake 0.0.1.rc-02" ]; echo $?) "$got"
 
 # 8. Manual --rollback restores rc-02 (or prior snapshot) cleanly
 sh "$REPO/install.sh" --from-archive "$A1" --sha256sums "$SUMS" --prefix "$PREFIX" --quiet
 sh "$REPO/install.sh" --from-archive "$A2" --sha256sums "$SUMS" --prefix "$PREFIX" --quiet
 sh "$REPO/install.sh" --prefix "$PREFIX" --rollback --quiet
-got=$("$PREFIX/bin/opendive" version)
-check "manual --rollback restored 0.0.1.rc-01" $([ "$got" = "opendive 0.0.1.rc-01" ]; echo $?) "$got"
+got=$("$PREFIX/bin/moonwake" version)
+check "manual --rollback restored 0.0.1.rc-01" $([ "$got" = "moonwake 0.0.1.rc-01" ]; echo $?) "$got"
 
 # 9. Pure-awk GitHub Releases JSON parser test (draft skipped, preview vs stable)
 MOCK_JSON="$WORK/releases.json"
@@ -147,7 +147,7 @@ check "JSON parser skips draft and picks v0.0.1.rc-02 on preview" $([ "$t_pre" =
 check "JSON parser picks v0.0.1 on stable" $([ "$t_stb" = "v0.0.1" ]; echo $?) "$t_stb"
 
 # 10. Uninstall leaves zero files behind
-sh "$PREFIX/share/opendive/uninstall.sh" >/dev/null
+sh "$PREFIX/share/moonwake/uninstall.sh" >/dev/null
 check "uninstall.sh succeeds" $?
 left=$(find "$PREFIX" -type f 2>/dev/null || true)
 check "uninstall leaves zero files in prefix" $([ -z "$left" ]; echo $?) "$left"
