@@ -44,11 +44,16 @@ STAGE="$WORK/$NAME"
 PREFIX="$WORK/prefix"
 
 echo "dist: building $NAME (commit $commit$dirty, Zig $zv, SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH)"
-# -j1: parallel compilation numbers anonymous constants in the bundled compiler_rt
-# nondeterministically; a serial build makes every archive member byte-identical.
+# A multi-threaded compiler numbers anonymous constants in the bundled compiler_rt nondeterministically, so the
+# compiler must run on one thread. `zig build -j1` only serializes build steps: Zig 0.17.1 does not forward it to
+# the compiler processes, which size their thread pools from the CPU affinity mask. Pin the whole build to one CPU
+# (inherited by every child) and check that the pin took effect.
 # A private, empty Zig cache keeps objects built elsewhere (in parallel or by other versions) out of the archive.
+command -v taskset >/dev/null 2>&1 || { echo "dist: taskset (util-linux) is required" >&2; exit 1; }
+cpu=$(taskset -pc $$ | sed 's/.*: *//; s/[-,].*//')
+[ "$(taskset -c "$cpu" nproc)" = 1 ] || { echo "dist: could not pin the build to one CPU" >&2; exit 1; }
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$WORK/zig-cache}" ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$WORK/zig-local}"
-(cd "$LIBMOONWAKE" && zig build install -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dcpu=baseline --prefix "$PREFIX")
+(cd "$LIBMOONWAKE" && taskset -c "$cpu" zig build install -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dcpu=baseline --prefix "$PREFIX")
 
 mkdir -p "$STAGE/bin" "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/share/doc/moonwake" \
     "$STAGE/share/moonwake/examples/cli" "$STAGE/share/moonwake/examples/mcp" "$STAGE/share/moonwake/examples/c" \
