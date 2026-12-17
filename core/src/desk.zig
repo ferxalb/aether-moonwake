@@ -22,6 +22,7 @@ const desk_snapshot = @import("desk_snapshot.zig");
 const desk_pixels = @import("desk_pixels.zig");
 const desk_test = @import("desk_test.zig");
 pub const TestDesk = desk_test.TestDesk;
+pub const appHash = desk_windows.appHash;
 pub const testUp = desk_test.testUp;
 pub const Rect = abi.Rect;
 

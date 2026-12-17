@@ -34,6 +34,15 @@ pub fn stripTitle(buf: []const u8) u64 {
     return h | 1;
 }
 
+/// Application identity hash. ASCII case is folded: X11 reports WM_CLASS ("Gtk_app") and AT-SPI the program
+/// name ("gtk_app") for the same window, and both feeds update it, so a case-sensitive hash would flip between
+/// them and make procedures and anchors bound to one spelling miss the other. All-lowercase names hash as before.
+pub fn appHash(app: []const u8) u64 {
+    var buf: [app_cap]u8 = undefined;
+    const n = @min(app.len, app_cap);
+    return std.hash.Wyhash.hash(7, std.ascii.lowerString(buf[0..n], app[0..n]));
+}
+
 /// Insert or update a window. `title`/`app` may be empty (kept as before). Returns the window slot, or null when
 /// the table is full of live windows (nothing is evicted silently).
 pub fn updateWindow(d: *Desk, _: u64, ws: abi.WindowState, title: []const u8, app: []const u8) ?u16 {
@@ -87,7 +96,7 @@ pub fn updateWindow(d: *Desk, _: u64, ws: abi.WindowState, title: []const u8, ap
     }
     if (app.len > 0) {
         const n = @min(app.len, app_cap);
-        const ah = std.hash.Wyhash.hash(7, app[0..n]);
+        const ah = appHash(app[0..n]);
         if (ah != w.app_hash) {
             @memcpy(w.app[0..n], app[0..n]);
             w.app_len = @intCast(n);
