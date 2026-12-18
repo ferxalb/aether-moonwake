@@ -411,6 +411,7 @@ pub fn main(init: std.process.Init) !void {
 
     // ---------------------------------------------------------------- P6: local desktop map and vision
     try benchDesk(&b, gpa, iters);
+    try bench_desk.benchPolicy(&b, iters);
 }
 
 test {

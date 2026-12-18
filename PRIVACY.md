@@ -50,7 +50,7 @@ How long the provider keeps this data and how it uses it are governed by your ag
 
 ## Safety controls that apply to every mode
 
-- Consequential actions (send, delete, purchase, credentials, system settings) require human confirmation. Use `--confirm deny` to refuse them automatically when no person is present.
+- Consequential actions (send, delete, purchase, credentials, system settings) require human confirmation, whether they come from a labelled control (English, Spanish, Portuguese, French, German or Italian), a key combination, or a Return, Enter or Space press that would activate such a control. Labels in non-Latin scripts are not recognised yet. Use `--confirm deny` to refuse them automatically when no person is present.
 - Human input on the agent's target window stops pending actions immediately. In legacy mode, any human input stops them.
 - An action is reported as `Done.` only after its effect is observed. Otherwise it is reported as `Unverified` or refused.
 - Only connect trusted MCP clients. A connected client can observe and control your desktop through the tools listed in [examples/mcp](examples/mcp/README.md).

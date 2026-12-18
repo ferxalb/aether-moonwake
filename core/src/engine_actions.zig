@@ -3,7 +3,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const damage = @import("damage.zig");
 const elements = @import("elements.zig");
-const policy = @import("policy.zig");
+const engine_risk = @import("engine_risk.zig");
 const context = @import("context.zig");
 const cursor_mod = @import("cursor.zig");
 const Rect = abi.Rect;
@@ -217,7 +217,6 @@ pub fn check(e: *Engine, a: *const Action) u32 {
 }
 
 pub fn needsConfirm(e: *Engine, a: *const Action) bool {
-    var risk = a.p.risk;
     // Background-first mode: never silently switch to global/foreground input without explicit authorization.
     if (e.cfg.flags & abi.ConfigFlag.background_first != 0 and
         actionLane(a.p.kind) == abi.ExecLane.foreground_shared and
@@ -225,21 +224,8 @@ pub fn needsConfirm(e: *Engine, a: *const Action) bool {
     {
         return true;
     }
-    if (a.p.target != 0) {
-        if (e.store.get(a.p.target)) |el| {
-            const secure = (el.flags & abi.AxFlag.secure) != 0;
-            if (secure and (a.p.kind == abi.ActionKind.type_text or a.p.kind == abi.ActionKind.click or
-                a.p.kind == abi.ActionKind.set_value or a.p.kind == abi.ActionKind.ax_press or
-                a.p.kind == abi.ActionKind.bg_click or a.p.kind == abi.ActionKind.bg_type))
-            {
-                risk = @max(risk, e.cfg.confirm_risk);
-            }
-            // Model output is untrusted: always classify target element label in Zig policy.
-            const policy_risk = policy.classifyRisk(el.label[0..el.label_len], a.p.kind, secure);
-            risk = @max(risk, policy_risk);
-        }
-    }
-    return risk >= e.cfg.confirm_risk;
+    // Proposed risk, target label and secure flag, key combinations and what Return/Space would activate.
+    return engine_risk.actionRisk(e, a) >= e.cfg.confirm_risk;
 }
 
 // ------------------------------------------------------------ poll

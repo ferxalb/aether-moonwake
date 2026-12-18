@@ -212,7 +212,7 @@ On Linux, GTK 4 reports window-relative positions, which the runtime converts us
 - **MCP clients** receive tool results, including screenshots and the desktop map. Your client may forward them to its own provider.
 - **Nothing is persisted by default.** Procedures are saved only to a path you choose. No logs or telemetry are written.
 - **Permissions.** On Linux, access follows your X11 display and D-Bus session, and there are no prompts. On macOS, the window list (application names, window geometry and stacking) is read without a prompt. Element snapshots, actions and the takeover tap need Accessibility, and screenshots and window titles need Screen Recording. Both are granted to AETHER Moonwake itself, not to the terminal or MCP client that launches it, and `moonwake permissions` walks you through them.
-- **Safety.** Consequential actions (send, delete, purchase, credentials, system settings) require confirmation. Use `--confirm deny` when no person is present. `open <app>` launches only allowlisted applications.
+- **Safety.** Consequential actions (send, delete, purchase, credentials, system settings) require confirmation. The engine recognises them by whole-word labels in English, Spanish, Portuguese, French, German and Italian, by key combinations (for example Command or Control with Return or Delete), and by the control a Return, Enter or Space press would activate. Use `--confirm deny` when no person is present. `open <app>` launches only allowlisted applications.
 
 Full details are in [PRIVACY.md](PRIVACY.md). To report vulnerabilities, see [SECURITY.md](SECURITY.md).
 

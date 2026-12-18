@@ -9,6 +9,7 @@ const tests_engine_a = @import("tests_engine_a.zig");
 const tests_engine_b = @import("tests_engine_b.zig");
 const tests_engine_c = @import("tests_engine_c.zig");
 const tests_engine_d = @import("tests_engine_d.zig");
+const tests_engine_risk = @import("tests_engine_risk.zig");
 pub const axEv = tests_engine_a.axEv;
 pub const propose = tests_engine_a.propose;
 pub const result = tests_engine_a.result;
@@ -92,6 +93,7 @@ pub fn cfgDefault() abi.Config {
 
 test {
     _ = tests_engine_a;
+    _ = tests_engine_risk;
     _ = tests_engine_b;
     _ = tests_engine_c;
     _ = tests_engine_d;
