@@ -1,16 +1,29 @@
 //! Pure Zig action risk classification and safety policy.
 //! Model output is an untrusted proposal: libmoonwake_core enforces consequential-action
 //! confirmation and secure-field protection regardless of what a provider requests.
+//!
+//! Labels are folded (policy_fold.zig) and matched by whole word against a multilingual lexicon
+//! (policy_lexicon.zig). Cost: one pass over the label; per word, only the lexicon entries whose last word has
+//! the same length are compared. No allocation.
+const std = @import("std");
 const abi = @import("abi.zig");
+const fold = @import("policy_fold.zig");
+const lexicon = @import("policy_lexicon.zig");
 
-const consequential_keywords = [_][]const u8{
-    "delete",          "remove",      "erase",      "trash",    "destroy",
-    "wipe",            "send",        "submit",     "post",     "publish",
-    "purchase",        "buy",         "pay",        "checkout", "order",
-    "quit",            "shut down",   "restart",    "log out",  "sign out",
-    "reset",           "format",      "allow",      "install",  "grant",
-    "authorize",       "password",    "credential", "passkey",  "keychain",
-    "system settings", "preferences", "transfer",   "wire",     "confirm payment",
+pub const Cat = lexicon.Cat;
+
+/// Risk level at which the default configuration asks a person (abi.Config.confirm_risk).
+pub const consequential: u32 = 2;
+
+pub const Risk = struct {
+    /// 0 = routine, 2 = consequential (requires confirmation at the default confirm_risk).
+    level: u32 = 0,
+    /// Cat bits that explain a consequential level (0 when routine).
+    cats: u32 = 0,
+
+    pub fn of(cats: u32) Risk {
+        return .{ .level = if (cats != 0) consequential else 0, .cats = cats };
+    }
 };
 
 pub fn toLowerAscii(c: u8) u8 {
@@ -47,20 +60,62 @@ pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
     return eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
-/// Returns a risk level (0 = routine, 2 = consequential/requires confirmation).
-pub fn classifyRisk(label: []const u8, action_kind: u32, is_secure: bool) u32 {
-    if (is_secure) return 2;
-    if (label.len > 0) {
-        for (consequential_keywords) |kw| {
-            if (containsIgnoreCase(label, kw)) return 2;
+/// Union of the categories of every lexicon phrase that occurs in `text` as consecutive whole words.
+pub fn textCats(text: []const u8) u32 {
+    // Ring of the words before the current one, enough to complete a max_phrase-word entry.
+    const back = lexicon.max_phrase - 1;
+    var prev: [back]fold.Word = @splat(.{});
+    var n_prev: usize = 0;
+    var cats: u32 = 0;
+    var words = fold.Words.init(text);
+    while (words.next()) |w| {
+        if (!w.long) {
+            for (lexicon.candidates(w.slice())) |*e| {
+                if (cats & e.cat != 0) continue; // already known
+                if (!std.mem.eql(u8, e.last(), w.slice())) continue;
+                if (phraseEndsWith(e, prev[0..@min(n_prev, back)], n_prev)) cats |= e.cat;
+            }
         }
+        // shift the ring: prev[0] is the word immediately before the next one
+        var i: usize = back - 1;
+        while (i > 0) : (i -= 1) prev[i] = prev[i - 1];
+        prev[0] = w.*;
+        n_prev += 1;
     }
-    // Cmd+Q / destructive key combos can also be flagged if needed; default 0 for ordinary keys.
-    _ = action_kind;
-    return 0;
+    return cats;
 }
 
-const std = @import("std");
+/// True when the words of `e` before its last word equal the most recent words (`prev[0]` is the nearest).
+fn phraseEndsWith(e: *const lexicon.Entry, prev: []const fold.Word, n_prev: usize) bool {
+    const need = e.n - 1;
+    if (need > n_prev or need > prev.len) return false;
+    for (0..need) |k| {
+        const p = &prev[k];
+        if (p.long or !std.mem.eql(u8, p.slice(), e.words[need - 1 - k])) return false;
+    }
+    return true;
+}
+
+/// Risk of acting on a control labelled `label`. Secure targets are always consequential (account).
+/// `action_kind` is accepted for ABI stability; key combinations are classified by policy_keys.zig.
+pub fn classify(label: []const u8, action_kind: u32, is_secure: bool) Risk {
+    _ = action_kind;
+    var cats = textCats(label);
+    if (is_secure) cats |= Cat.account;
+    return Risk.of(cats);
+}
+
+/// Returns a risk level (0 = routine, 2 = consequential/requires confirmation).
+pub fn classifyRisk(label: []const u8, action_kind: u32, is_secure: bool) u32 {
+    return classify(label, action_kind, is_secure).level;
+}
+
+test {
+    _ = fold;
+    _ = lexicon;
+    _ = @import("policy_test.zig");
+}
+
 test "policy classifies consequential and secure targets" {
     try std.testing.expectEqual(@as(u32, 2), classifyRisk("Delete All", abi.ActionKind.click, false));
     try std.testing.expectEqual(@as(u32, 2), classifyRisk("Send Message", abi.ActionKind.click, false));

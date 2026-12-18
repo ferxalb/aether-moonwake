@@ -211,6 +211,7 @@ test {
     _ = @import("elements.zig");
     _ = @import("press_policy.zig");
     _ = @import("policy.zig");
+    _ = @import("policy_keys.zig");
     _ = @import("intent.zig");
     _ = @import("app_name.zig");
     _ = @import("context.zig");

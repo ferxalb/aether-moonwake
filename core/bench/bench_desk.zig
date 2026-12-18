@@ -144,3 +144,33 @@ pub fn benchDesk(b: *Bench, gpa: std.mem.Allocator, iters_in: usize) !void {
     try b.out.print("{{\"bench\":\"P6_desk_memory\",\"bytes\":{d},\"elements_capacity\":{d},\"note\":\"no allocator is reachable from the desk API; memory is one caller block\"}}\n", .{ s.mem_size, cfg.desk.max_nodes });
     try b.out.flush();
 }
+
+/// Risk classification as the desktop map and the resolver run it: every label of a 600-element map (row label,
+/// Open, Delete) per sample, plus one label at the 64-byte store cap.
+pub fn benchPolicy(b: *Bench, iters_in: usize) !void {
+    const reps = @min(iters_in / 20, 5000);
+    const names = [_][]const u8{ "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel" };
+    var lbl: [200][16]u8 = undefined;
+    var lbl_len: [200]usize = undefined;
+    for (0..200) |i| lbl_len[i] = (std.fmt.bufPrint(&lbl[i], "{s} {d}", .{ names[i % names.len], i }) catch unreachable).len;
+    var hits: u32 = 0;
+    for (0..reps) |_| {
+        const t0 = now();
+        for (0..200) |i| {
+            hits +%= moonwake.policy.classifyRisk(lbl[i][0..lbl_len[i]], abi.ActionKind.click, false);
+            hits +%= moonwake.policy.classifyRisk("Open", abi.ActionKind.click, false);
+            hits +%= moonwake.policy.classifyRisk("Delete", abi.ActionKind.click, false);
+        }
+        b.samples.add(now() - t0);
+    }
+    std.mem.doNotOptimizeAway(hits);
+    try b.emit("P7_policy_classify_600_labels", ",\"labels\":600");
+    const long = "Confirmar y finalizar la compra del pedido con envío urgente ya";
+    for (0..reps * 20) |_| {
+        const t0 = now();
+        hits +%= moonwake.policy.classifyRisk(long, abi.ActionKind.click, false);
+        b.samples.add(now() - t0);
+    }
+    std.mem.doNotOptimizeAway(hits);
+    try b.emit("P7_policy_classify_64B_label", "");
+}
