@@ -34,6 +34,11 @@ pub fn busy(rt: *Runtime) bool {
     return rt.snapshot().caps.is_active;
 }
 
+/// True while an accepted submission with this id is still queued for the decision thread (not yet handled).
+pub fn admissionPending(rt: *const Runtime, id: u64) bool {
+    return id != 0 and rt.handled_admission.load(.acquire) < id and rt.running.load(.acquire);
+}
+
 pub fn postControl(rt: *Runtime, m: Msg) bool {
     var tries: u32 = 0;
     while (!rt.inbox.pushControl(m)) : (tries += 1) {
@@ -126,6 +131,9 @@ pub fn setDeskConfirm(rt: *Runtime, dc: jobs.DeskConfirm) void {
 pub fn confirmWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, action_id: u64, approved: bool) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
     const s = rt.snapshot();
+    // An approval must name its action: action ids are unique for the runtime's lifetime, so a stale approval can
+    // only ever match its own prompt. An unidentified approval is never bound to whatever prompt is current.
+    if (action_id == 0) return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     if (!s.caps.needs_confirm or s.confirm_kind != .action) {
         // A standalone desk step (no tracked task) awaiting confirmation.
         const dc = rt.deskConfirmSnapshot();
@@ -160,6 +168,9 @@ pub fn safetyAnswerWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, appro
     if (!s.caps.needs_confirm or s.confirm_kind != .safety) {
         return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     }
+    // A safety check has no action id: an approval must carry the confirmation id it answers, so a stale approval
+    // can never authorize a newer prompt. An unidentified denial is still honored (it grants nothing).
+    if (approved and confirm_id == 0) return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     if ((task_id != 0 and task_id != s.task_id) or (confirm_id != 0 and confirm_id != s.confirm_id)) {
         return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     }
@@ -211,7 +222,21 @@ pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_i
     if (n > 0) @memcpy(e.text[0..n], text[0..n]);
     e.len = @intCast(n);
     rt.ev_len += 1;
+    // Results a waiter needs are also retained apart from the ring (bounded; see runtime_results.zig).
+    switch (kind) {
+        .finished => rt.results.put(task_id, .finished, 0, id, outcome, text),
+        .local_result => rt.results.put(task_id, .local_result, 0, id, outcome, text),
+        .admitted => rt.results.put(id, .admitted, task_id, 0, 0, text),
+        else => {},
+    }
     rt.ev_cond.broadcast();
+}
+
+/// Thread-safe. How the request or task `id` ended (or which task it joined), if still retained.
+pub fn resultOf(rt: *Runtime, id: u64) ?@import("runtime_results.zig").Record {
+    rt.ev_mutex.lock();
+    defer rt.ev_mutex.unlock();
+    return rt.results.get(id);
 }
 
 pub fn nextEvent(rt: *Runtime, deadline_ns: u64, out: *runtime.Event) bool {
@@ -280,6 +305,12 @@ pub fn emitf(rt: *Runtime, kind: EventKind, id: u64, comptime fmt: []const u8, a
 pub fn feedOne(rt: *Runtime, ev: moonwake.abi.Event) void {
     var acc: u32 = 0;
     _ = rt.engine.feed(sync.now(), &.{ev}, &acc);
+}
+
+/// Decision thread: feeds one event and returns whether the engine applied it.
+pub fn feedStatus(rt: *Runtime, ev: moonwake.abi.Event) moonwake.abi.Status {
+    var acc: u32 = 0;
+    return rt.engine.feed(sync.now(), &.{ev}, &acc);
 }
 
 pub fn statsSnapshot(rt: *Runtime) runtime.Stats {

@@ -190,12 +190,15 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
     // A desk step never displaces a tracked task: the step reports not executed and the task keeps running.
     if (rt.local.active and !rt.local.desk_internal) return rt.publishDeskResult(m.op_id, .not_executed);
     if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
+    // Ownership and generation together (see runtime_owner.zig), re-checked against an explicit generation.
+    const gen = rt.publishOwner(0, m.op_id);
+    if (m.has_gen and m.gen != gen) return rt.publishDeskResult(m.op_id, .not_executed);
     rt.local = .{
         .active = true,
         .from_task = false,
         .desk_internal = true,
         .kind = intent.IntentKind.click,
-        .gen = if (m.has_gen) m.gen else cur_gen,
+        .gen = gen,
         .desk_req = m.op_id,
     };
     const kb: u8 = @truncate(m.b);
@@ -257,9 +260,10 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
 /// Tool thread: run one step and wait for the engine's verdict (up to a human-confirmation timeout when forced).
 pub const StepOutcome = enum { done, unverified, not_executed };
 
-/// Unchecked wrapper: the step adopts the generation current when the decision thread receives it.
+/// Binds the step to the generation current when it is issued: a Stop or takeover that lands before the decision
+/// thread executes it cancels it (it never adopts a later generation).
 pub fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) StepOutcome {
-    return deskStepWithGen(rt, kind, id, label, value, key, force, null);
+    return deskStepWithGen(rt, kind, id, label, value, key, force, moonwake.moonwake_current_gen(rt.engine));
 }
 
 /// `expected_gen` (0 included) is checked before posting, on the decision thread before execution, and while

@@ -1,0 +1,129 @@
+//! Attribution of verified self-induced visual changes under untrusted AX.
+//!
+//! Pressing a control through AX often redraws the control itself (a pressed-state highlight, a ripple) while its
+//! AX state stays the same. Without attribution that damage reads as "AX did not explain this" and strikes the
+//! element, and after `strike_limit` presses the engine refuses to press it again (`ax_contradiction`), although
+//! nothing contradicted AX: the engine caused the change.
+//!
+//! Evidence is recorded only for an `ax_press` that the host reported as executed (`action_result` ok) and only
+//! for the element it targeted, with that element's frame at that moment and the generation it ran under. Damage
+//! is attributed (spared a strike, never covered: its pixels still reach the model) only while all of these hold:
+//!  * the damage rect lies wholly inside the recorded frame, and the element's frame is still exactly that frame;
+//!  * the engine generation is unchanged (no stop, takeover, correction or cancellation since);
+//!  * no human input has arrived since (any user input clears every record);
+//!  * the record is younger than the effect timeout and has spare windows (`max_windows` observation windows).
+//! Unverified, failed or still-pending presses record nothing; struck elements stay struck; secure elements never
+//! reach this path. Bounded: `cap` records, O(cap) per strike decision, no allocation.
+const std = @import("std");
+const abi = @import("abi.zig");
+const elements = @import("elements.zig");
+const Rect = abi.Rect;
+
+pub const cap = 8;
+/// Observation windows one verified press may account for (press highlight, release, fade).
+pub const max_windows = 3;
+
+const Record = struct {
+    id: u64 = 0,
+    frame: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    gen: u32 = 0,
+    until_ns: u64 = 0,
+    windows_left: u8 = 0,
+    used: bool = false,
+};
+
+pub const Ring = struct {
+    recs: [cap]Record = @splat(.{}),
+    next: usize = 0,
+    /// Damage rects spared a strike (diagnostics; not part of the ABI stats).
+    attributed: u64 = 0,
+
+    /// A verified press of element `id` whose frame was `frame` under generation `gen`.
+    pub fn record(r: *Ring, id: u64, frame: Rect, gen: u32, until_ns: u64) void {
+        if (id == 0 or frame.w <= 0 or frame.h <= 0) return;
+        for (&r.recs) |*x| if (x.id == id) {
+            x.* = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows };
+            return;
+        };
+        r.recs[r.next] = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows };
+        r.next = (r.next + 1) % cap;
+    }
+
+    /// Human input, a mirror reset or anything else that breaks the causal chain.
+    pub fn clear(r: *Ring) void {
+        r.recs = @splat(.{});
+        r.next = 0;
+    }
+
+    /// True when damage `d` inside `el` is the visible effect of a verified press of `el` (see the file comment).
+    pub fn explains(r: *Ring, el: *const elements.Element, d: Rect, gen: u32, now: u64) bool {
+        for (&r.recs) |*x| {
+            if (x.id == 0 or x.id != el.id) continue;
+            if (x.gen != gen or now > x.until_ns or x.windows_left == 0) return false;
+            if (!std.meta.eql(x.frame, el.frame) or !inside(x.frame, d)) return false;
+            x.used = true;
+            r.attributed += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// End of one observation window: each record that explained damage in it spends one window.
+    pub fn endWindow(r: *Ring) void {
+        for (&r.recs) |*x| if (x.used) {
+            x.used = false;
+            x.windows_left -|= 1;
+        };
+    }
+};
+
+fn inside(o: Rect, d: Rect) bool {
+    return d.w > 0 and d.h > 0 and d.x >= o.x and d.y >= o.y and
+        @as(i64, d.x) + d.w <= @as(i64, o.x) + o.w and @as(i64, d.y) + d.h <= @as(i64, o.y) + o.h;
+}
+
+const testing = std.testing;
+
+fn elAt(id: u64, frame: Rect) elements.Element {
+    var el: elements.Element = undefined;
+    el.id = id;
+    el.frame = frame;
+    return el;
+}
+
+test "self press: only the pressed element, its exact frame, same generation, within time and windows" {
+    var r: Ring = .{};
+    const f: Rect = .{ .x = 10, .y = 10, .w = 40, .h = 30 };
+    r.record(7, f, 3, 1000);
+    const el = elAt(7, f);
+    const other = elAt(8, f);
+    const d: Rect = .{ .x = 12, .y = 12, .w = 30, .h = 20 };
+    try testing.expect(!r.explains(&other, d, 3, 10)); // a different element
+    try testing.expect(!r.explains(&el, .{ .x = 5, .y = 12, .w = 30, .h = 20 }, 3, 10)); // partly outside
+    try testing.expect(!r.explains(&el, d, 4, 10)); // the generation moved on
+    try testing.expect(!r.explains(&el, d, 3, 1001)); // expired
+    const moved = elAt(7, .{ .x = 11, .y = 10, .w = 40, .h = 30 });
+    try testing.expect(!r.explains(&moved, d, 3, 10)); // the element moved since the press
+    var w: usize = 0;
+    while (w < max_windows) : (w += 1) {
+        try testing.expect(r.explains(&el, d, 3, 10));
+        r.endWindow();
+    }
+    try testing.expect(!r.explains(&el, d, 3, 10)); // windows spent
+    try testing.expectEqual(@as(u64, max_windows), r.attributed);
+}
+
+test "self press: human input clears every record; the ring is bounded" {
+    var r: Ring = .{};
+    const f: Rect = .{ .x = 0, .y = 0, .w = 20, .h = 20 };
+    var id: u64 = 1;
+    while (id <= cap + 2) : (id += 1) r.record(id, f, 1, 100);
+    const oldest = elAt(1, f);
+    try testing.expect(!r.explains(&oldest, f, 1, 0)); // overwritten
+    const newest = elAt(cap + 2, f);
+    try testing.expect(r.explains(&newest, f, 1, 0));
+    r.clear();
+    try testing.expect(!r.explains(&newest, f, 1, 0));
+    r.record(0, f, 1, 100); // no element: nothing recorded
+    try testing.expect(!r.explains(&elAt(0, f), f, 1, 0));
+}

@@ -35,12 +35,13 @@ pub fn decisionTick(rt: *Runtime) u64 {
     applyStopEpoch(rt, now);
     // Safety net: an external generation bump (moonwake_cancel from a signal or C API) stops active work.
     // A legacy takeover marks its generation so the user-input handler (not this net) settles that task.
-    const cur_gen = moonwake.moonwake_current_gen(rt.engine);
-    if (rt.tracker.isActive() and rt.tracker.phase != .paused and
-        cur_gen != rt.tracker.gen and !takeoverMarked(rt, cur_gen))
-    {
+    if (rt.tracker.isActive() and rt.tracker.phase != .paused and unmarkedBump(rt, rt.tracker.gen)) {
         stopActive(rt, now, null, "Stopped.");
     }
+    // The same for a standalone desk step (no tracked task): settle it and clear its prompt; a replacement step
+    // started at the current generation is untouched.
+    if (!rt.tracker.isActive() and rt.local.active and rt.local.desk_internal and unmarkedBump(rt, rt.local.gen))
+        rt.finishLocalOutcome(.stopped, "Stopped.");
     _ = rt.agent.tick(now);
     const d = rt.pump(now);
     rt.publishSnapshot();
@@ -49,6 +50,15 @@ pub fn decisionTick(rt: *Runtime) u64 {
 
 fn takeoverMarked(rt: *Runtime, gen: u32) bool {
     return rt.takeover_target_gen.load(.acquire) == @as(u64, gen) + 1;
+}
+
+/// True when the generation moved past `ref` by a bump that is not a marked takeover. A tap bump and its marker are
+/// one step under the owner lock: on a mismatch, wait out any such step before judging.
+fn unmarkedBump(rt: *Runtime, ref: u32) bool {
+    if (moonwake.moonwake_current_gen(rt.engine) == ref) return false;
+    rt.syncTap();
+    const g = moonwake.moonwake_current_gen(rt.engine);
+    return g != ref and !takeoverMarked(rt, g);
 }
 
 /// Applies every stop request not yet applied (decision thread). Requests are identified by epoch.
@@ -96,6 +106,7 @@ pub fn stopActive(rt: *Runtime, now: u64, watermark: ?u64, text: []const u8) voi
     rt.obs_waiting = false;
     rt.cancelPreflight();
     if (rt.desk_confirm.confirm_id != 0) rt.setDeskConfirm(.{});
+    rt.revokeFnOps();
     if (rt.agent.active()) {
         rt.agent.stop(now);
     }
@@ -139,7 +150,8 @@ pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text
     const now = sync.now();
     supersede(rt, now);
     const tid = if (reserved_task_id != 0) reserved_task_id else rt.reserveTaskId();
-    const gen = moonwake.moonwake_current_gen(rt.engine);
+    // Ownership and generation together: an input-tap cancel is ordered before this read or names this task.
+    const gen = rt.publishOwner(tid, 0);
     const beg = rt.tracker.beginTask(tid, kind, gen, now, text);
     if (beg.superseded) |sup| rt.emitSuperseded(sup);
     rt.publishSnapshot();
@@ -179,7 +191,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
                 rt.agent.pause(now);
                 _ = rt.tracker.pause(.user, "Paused.");
                 rt.setCapture(0);
-                rt.tap.arm(false);
+                rt.tap.armEscapeOnly(); // paused: Escape still stops it, even with the bar hidden
                 rt.publishSnapshot();
                 rt.emit(.takeover, 1, "Paused.");
             }
@@ -211,8 +223,10 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
             } else if (!rt.tracker.resolveConfirm(m.task_id, m.confirm_id, m.a, .action, m.gen)) return;
             rt.ui_confirm_pending = 0;
             rt.publishSnapshot();
-            rt.feedOne(.{ .kind = abi.Ev.confirm, .u = .{ .confirm = .{ .action_id = m.a, .approved = @intFromBool(m.flag) } } });
-            rt.emit(.status, m.a, if (m.flag) "Confirmed." else "Declined.");
+            // An approval is reported only once the engine applied it (the action may have been cancelled meanwhile);
+            // a denial is reported either way, since the action does not run in both cases.
+            const st = rt.feedStatus(.{ .kind = abi.Ev.confirm, .u = .{ .confirm = .{ .action_id = m.a, .approved = @intFromBool(m.flag) } } });
+            if (!m.flag) rt.emit(.status, m.a, "Declined.") else if (st == .ok) rt.emit(.status, m.a, "Confirmed.") else rt.emit(.warning, m.a, "That confirmation no longer applies; nothing was approved.");
         },
         .safety_answer => {
             if (m.gen != cur_gen) return;
@@ -241,11 +255,12 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
                 rt.emit(.local_result, if (m.flag) 0 else 1, txt);
                 _ = rt.finishTracked(m.task_id, outcome, txt);
             } else {
-                if (!rt.agent.active() or !rt.tracker.matchesTask(m.task_id, m.gen)) return;
-                if (m.op_id != rt.agent.req_id) return;
-                // While paused the result is recorded (the agent does not execute); otherwise it must be current.
-                const paused = rt.agent.phase == .paused and rt.tracker.phase == .paused;
-                if (m.gen != cur_gen and !paused) return;
+                // Bound to its own operation token, not the provider request id (Pause advances that): accepted once
+                // while live, including during and after a Pause (recorded, never executed while paused). Stop and
+                // task replacement revoke the token. An unsettled external bump means the task is being stopped.
+                if (!rt.agent.active() or !rt.tracker.isActive() or rt.tracker.task_id != m.task_id) return;
+                if (rt.tracker.phase != .paused and cur_gen != rt.tracker.gen) return;
+                if (!rt.takeFnOp(m.a, m.op_id)) return;
                 rt.fnResult(now, @intCast(m.a), m.flag, m.textSlice());
             }
         },
@@ -257,7 +272,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
         .transport_error => {
             rt.agent.transportError(now, @intCast(m.a), m.flag, m.b == 1, m.textSlice());
         },
-        .user_input => rt.onUserInput(m.tap_ev, m.flag, m.gen, m.task_id),
+        .user_input => rt.onUserInput(m.tap_ev, m.flag, m.gen, m.task_id, m.op_id),
         .speech_onset => {
             rt.feedOne(.{ .kind = abi.Ev.speech_onset, .u = .{ .speech_onset = .{} } });
             rt.emit(.speech, 0, "listening");
@@ -290,107 +305,4 @@ pub fn onProviderEvent(rt: *Runtime, req_id: u32, ev: provider.Event, s: *const 
         }
     }
     rt.agent.providerEvent(now, req_id, ev, s);
-}
-
-// ---------------------------------------------------------------------------------------- submit / local
-
-pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_task_id: u64) void {
-    const text = std.mem.trim(u8, text_in, " \t\r\n");
-    if (text.len == 0) return;
-    const it = intent.parse(text);
-    // Control words always act locally, whatever the mode. They are acknowledged under their own admitted id and
-    // never create, supersede or end an unrelated task.
-    switch (it.kind) {
-        intent.IntentKind.stop => {
-            _ = rt.requestStop();
-            applyStopEpoch(rt, sync.now());
-            rt.ackCommand(reserved_task_id, false, "Stopped.");
-            return;
-        },
-        intent.IntentKind.resume_agent => {
-            if (rt.agent.phase == .paused and rt.tracker.phase == .paused) {
-                rt.handle(&.{ .kind = .resume_task, .task_id = rt.tracker.task_id });
-                rt.ackCommand(reserved_task_id, false, "Resumed.");
-                return;
-            }
-            if (mode != .task) {
-                rt.ackCommand(reserved_task_id, false, "Nothing to resume.");
-                return;
-            }
-        },
-        else => {},
-    }
-    const local = it.kind != intent.IntentKind.remote_nl and it.kind != intent.IntentKind.empty;
-    if (mode == .local or (mode == .auto and local and !rt.agent.active())) {
-        if (!local) {
-            if (rt.tryStartLocalSpatialOrProc(text, false, reserved_task_id)) return;
-            rt.ackCommand(reserved_task_id, true, "Not a local command. Try: help");
-            return;
-        }
-        rt.startLocal(text, it, false, reserved_task_id);
-        if (mode != .local) rt.keepLocalRequest(text);
-        return;
-    }
-    // Production agent loop integration: before escalating to the remote model, attempt unambiguous
-    // local resolution (spatial desk query, deterministic command, or compatible trusted procedure).
-    if (!rt.agent.active() and !rt.opts.simulate) {
-        if (local) {
-            rt.startLocal(text, it, true, reserved_task_id);
-            rt.keepLocalRequest(text);
-            return;
-        }
-        if (rt.tryStartLocalSpatialOrProc(text, true, reserved_task_id)) return;
-    }
-    rt.startModel(text, mode, reserved_task_id, false);
-}
-
-/// The model path of onSubmit: a new task, a follow-up, an escalation, or a correction of the running task.
-pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_task_id: u64, escalated: bool) void {
-    const now = sync.now();
-    if (!rt.hasApiKey()) {
-        const msg = if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: moonwake key set). Nothing was sent. Local commands still work; type help.";
-        const tid = if (escalated) rt.tracker.task_id else rt.beginTracked(reserved_task_id, .model, text).task_id;
-        rt.emit(.error_, 0, msg);
-        _ = rt.finishTracked(tid, .failed, "no API key");
-        return;
-    }
-    if (!rt.opts.simulate and !mac.screenRecordingGranted()) {
-        rt.emit(.warning, 0, "Screen Recording permission is not granted: screenshots will not show app windows. Run: moonwake doctor");
-    }
-    if (!rt.opts.simulate and !mac.Ax.trusted()) {
-        rt.emit(.warning, 0, "Accessibility permission is not granted: input and accessibility will fail. Run: moonwake doctor");
-    }
-    if (!escalated and rt.agent.active() and mode != .task) {
-        // Live correction: flush queued actions with a generation bump, keep the task and conversation.
-        const ev: abi.Event = .{ .kind = abi.Ev.correction, .u = .{ .correction = .{ .mode = 0, .text = .{ .ptr = text.ptr, .len = @intCast(@min(text.len, 256)) } } } };
-        rt.feedOne(ev);
-        rt.cancelPreflight();
-        const gen = moonwake.moonwake_current_gen(rt.engine);
-        rt.agent.instruct(now, gen, text);
-        _ = rt.tracker.noteCorrection(gen, text);
-        rt.publishSnapshot();
-        rt.emitf(.status, 0, "Correction: {s}", .{text});
-        // The admitted request joined its parent task: say so, so a waiter on the request id can follow it.
-        rt.emitCorrelated(.admitted, reserved_task_id, rt.tracker.task_id, 0, rt.tracker.revision, gen, 0, "correction");
-        return;
-    }
-    if (!escalated) _ = rt.beginTracked(reserved_task_id, .model, text);
-    rt.cancelPreflight();
-    rt.bumpStats("tasks", 1);
-    rt.task_start_ns = now;
-    rt.takeover_active = false;
-    rt.tap.arm(true);
-    _ = rt.link_q.push(.{ .kind = .prewarm });
-    rt.link_wake.wake();
-    const gen = moonwake.moonwake_current_gen(rt.engine);
-    // A follow-up after a finished MODEL task continues the conversation within 10 minutes (unless mode == task).
-    const within_window = rt.last_finish_ns != 0 and now >= rt.last_finish_ns and (now - rt.last_finish_ns) < 10 * 60 * std.time.ns_per_s;
-    if (!escalated and mode != .task and rt.last_finish == .done and rt.agent.goal_len > 0 and within_window) {
-        rt.agent.instruct(now, gen, text);
-    } else {
-        @import("runtime_guard.zig").resetTask(&rt.guard);
-        rt.agent.start(now, gen, text);
-    }
-    rt.agent_task_id = rt.tracker.task_id;
-    rt.emitf(.status, 0, "Task: {s}", .{text});
 }

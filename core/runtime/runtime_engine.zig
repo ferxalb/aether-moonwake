@@ -97,7 +97,7 @@ pub fn engineCmd(rt: *Runtime, c: *const abi.Command) void {
                     rt.bumpStats("takeovers", 1);
                     rt.takeover_active = true;
                     rt.setCapture(0);
-                    rt.tap.arm(false);
+                    rt.tap.armEscapeOnly(); // paused: Escape still stops it, even with the bar hidden
                     rt.publishSnapshot();
                 }
                 if (rt.local.active) rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
@@ -242,30 +242,42 @@ pub fn safetyAnswer(rt: *Runtime, approved: bool) void {
 pub fn onTapInput(ctx: ?*anyopaque, ev: mac.TapEvent) void {
     const rt: *Runtime = @ptrCast(@alignCast(ctx.?));
     const emergency = (ev.flags & abi.UserInputFlag.emergency) != 0;
+    // Escape on a paused task (reported only by an Escape-only tap) is an emergency Stop of that task.
+    if (emergency and rt.snapshot().phase == .paused) {
+        _ = rt.stopWithResult();
+        return;
+    }
     var bumped = false;
     var bumped_gen: u32 = 0;
-    // The task this input interrupts, from the published snapshot: a delayed event must not touch a replacement.
-    const owner = rt.snapshot().task_id;
+    // Without a bump the event names the published task; a bump captures its owner atomically with the bump
+    // (runtime_owner.zig), so a delayed event can never interrupt a replacement.
+    var owner = rt.snapshot().task_id;
+    var owner_desk: u64 = 0;
     // Immediate atomic cancel on emergency kill-switch or in legacy (non-background-first) mode.
     // In background-first mode, non-emergency human input is evaluated by the engine's conflict detector
     // so unrelated human activity in another window never causes a false-positive takeover.
     if (emergency or !rt.opts.background_first) {
-        bumped_gen = moonwake.moonwake_cancel(rt.engine);
+        const tc = rt.tapCancel();
+        bumped_gen = tc.gen;
+        owner = tc.task_id;
+        owner_desk = tc.desk_req;
         bumped = true;
-        rt.takeover_target_gen.store(@as(u64, bumped_gen) + 1, .release);
         rt.tap.arm(false);
     }
-    if (!rt.inbox.pushControl(.{ .kind = .user_input, .tap_ev = ev, .flag = bumped, .gen = bumped_gen, .task_id = owner }) and bumped) {
+    if (!rt.inbox.pushControl(.{ .kind = .user_input, .tap_ev = ev, .flag = bumped, .gen = bumped_gen, .task_id = owner, .op_id = owner_desk }) and bumped) {
         _ = rt.takeover_target_gen.cmpxchgStrong(@as(u64, bumped_gen) + 1, 0, .acq_rel, .monotonic);
     }
 }
 
-pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped: bool, bumped_gen: u32, owner: u64) void {
+pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped: bool, bumped_gen: u32, owner: u64, owner_desk: u64) void {
     defer if (bumped) {
         _ = rt.takeover_target_gen.cmpxchgStrong(@as(u64, bumped_gen) + 1, 0, .acq_rel, .monotonic);
     };
     // A bumped event that arrives after its task was replaced is not fed: the replacement (which may already run
     // at the bumped generation) is not paused or stopped by input aimed at its predecessor.
+    // A standalone desk step it interrupted is settled (and its prompt cleared) only if it is that same request.
+    if (bumped and !rt.tracker.isActive() and owner == 0 and owner_desk != 0 and rt.local.active and
+        rt.local.desk_internal and rt.local.desk_req == owner_desk) return rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
     if (bumped and (!rt.tracker.isActive() or rt.tracker.task_id != owner)) return;
     const before_gen = moonwake.moonwake_current_gen(rt.engine);
     rt.feedOne(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
@@ -285,6 +297,7 @@ pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped: bool, bumped_gen: u32
             rt.bumpStats("takeovers", 1);
             rt.takeover_active = true;
             rt.setCapture(0);
+            rt.tap.armEscapeOnly();
             rt.publishSnapshot();
         }
         if (!rt.opts.background_first and rt.local.active) rt.finishLocalOutcome(.stopped, "Stopped: you took over.");

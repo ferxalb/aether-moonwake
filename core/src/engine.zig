@@ -31,6 +31,7 @@ const engine_actions = @import("engine_actions.zig");
 const engine_poll = @import("engine_poll.zig");
 const engine_observe = @import("engine_observe.zig");
 const engine_ax_cover = @import("engine_ax_cover.zig");
+pub const self_press = @import("engine_self_press.zig");
 pub const max_frame_rects = 1024; // beyond this, a frame is treated as full-screen damage (bounded work)
 pub const max_subsume = 64;
 pub const max_win_rects = 64;
@@ -101,6 +102,8 @@ pub const Engine = struct {
 
     session: bool = false,
     takeover: bool = false,
+    /// Verified self-induced presses (engine_self_press.zig): damage they explain is spared an AX strike.
+    self_press: self_press.Ring = .{},
 
     tiles: damage.TileMap,
     scratch: []damage.TRect,
@@ -376,4 +379,5 @@ test {
     _ = engine_poll;
     _ = engine_observe;
     _ = engine_ax_cover;
+    _ = self_press;
 }

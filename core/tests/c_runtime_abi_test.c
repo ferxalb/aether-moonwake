@@ -44,6 +44,8 @@ int main(void) {
   opts.struct_size = sizeof opts;
   opts.confirm_mode = ODR_CONFIRM_UI;
   opts.flags = ODR_OPT_SIMULATE | ODR_OPT_NO_TAKEOVER;
+  /* Empty key: no OPENAI_API_KEY or Keychain fallback, so no test ever opens a live provider connection. */
+  opts.api_key = "";
 
   odr_runtime *rt = NULL;
   CHECK(odr_create(&opts, &rt) == 0 && rt != NULL);

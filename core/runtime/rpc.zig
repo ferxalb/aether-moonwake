@@ -164,8 +164,9 @@ fn textResult(w: *json.Writer, text: []const u8, is_error: bool) bool {
 }
 
 /// Collects events until the admitted task (or local command) finishes or `wait_s` elapses. Only events of the
-/// expected task end the wait (no wildcard): an `admitted` event for the request rebinds the wait to the parent task it corrected. If the terminal event was lost to ring overflow,
-/// the published snapshot still settles the wait.
+/// expected task end the wait (no wildcard): an `admitted` event for the request rebinds the wait to the parent task
+/// it corrected. Every 250 ms, even while unrelated events keep arriving, the bounded result journal is consulted as
+/// well, so a terminal outcome, acknowledgement or correction mapping lost to ring overflow still settles the wait.
 pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, admitted_task_id: u64) bool {
     const deadline = sync.now() + wait_s * std.time.ns_per_s;
     var expected = admitted_task_id;
@@ -176,19 +177,18 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
     var final_len: usize = 0;
     var finished = false;
     var ev: rtm.Event = undefined;
+    var next_check = sync.now();
     while (!finished) {
-        const slice_end = @min(deadline, sync.now() + 250 * std.time.ns_per_ms);
-        if (!rt.nextEvent(slice_end, &ev)) {
-            if (!rt.running.load(.acquire)) break;
-            // Recover a terminal outcome whose event was dropped (bounded ring, oldest first).
-            const s = rt.snapshot();
-            if (s.task_id == expected and s.caps.is_terminal) {
-                final_len = @min(s.summary_len, final.len);
-                @memcpy(final[0..final_len], s.summary[0..final_len]);
-                ok = s.outcome == .done;
+        if (sync.now() >= next_check) {
+            next_check = sync.now() + 250 * std.time.ns_per_ms;
+            if (recoverResult(rt, admitted_task_id, &expected, &final, &final_len)) |rok| {
+                ok = rok;
                 finished = true;
                 break;
             }
+        }
+        if (!rt.nextEvent(@min(deadline, next_check), &ev)) {
+            if (!rt.running.load(.acquire)) break;
             if (sync.now() >= deadline) break;
             continue;
         }
@@ -232,6 +232,30 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
         o.raw(log.slice());
     }
     return textResult(w, o.slice(), !(ok and finished)) or (ok and finished);
+}
+
+/// The retained result for the request (following a correction to its parent), else the parent's terminal snapshot.
+/// Returns whether it succeeded, or null while unsettled.
+fn recoverResult(rt: *Runtime, request_id: u64, expected: *u64, final: *[1024]u8, final_len: *usize) ?bool {
+    if (rt.resultOf(request_id)) |r| {
+        if (r.kind == .admitted and r.parent != 0) expected.* = r.parent;
+    }
+    if (rt.resultOf(expected.*)) |r| switch (r.kind) {
+        .admitted => {},
+        .finished, .local_result => {
+            const t = r.textSlice();
+            final_len.* = @min(t.len, final.len);
+            @memcpy(final[0..final_len.*], t[0..final_len.*]);
+            return if (r.kind == .finished) r.legacy == @backingInt(moonwake.agent.Outcome.done) else r.legacy == 0;
+        },
+    };
+    const s = rt.snapshot();
+    if (s.task_id == expected.* and s.caps.is_terminal) {
+        final_len.* = @min(s.summary_len, final.len);
+        @memcpy(final[0..final_len.*], s.summary[0..final_len.*]);
+        return s.outcome == .done;
+    }
+    return null;
 }
 
 /// A progress sink that ignores events.

@@ -58,6 +58,7 @@ pub extern "c" fn CFDataGetLength(d: CFDataRef) CFIndex;
 pub extern "c" fn CFRunLoopGetCurrent() CFRunLoopRef;
 pub extern "c" fn CFRunLoopRun() void;
 pub extern "c" fn CFRunLoopRunInMode(mode: CFStringRef, seconds: CFTimeInterval, return_after_source: Boolean) i32;
+pub const kCFRunLoopRunFinished: i32 = 1;
 pub extern "c" fn CFRunLoopStop(rl: CFRunLoopRef) void;
 pub extern "c" fn CFRunLoopAddSource(rl: CFRunLoopRef, src: CFRunLoopSourceRef, mode: CFStringRef) void;
 pub extern "c" fn CFMachPortCreateRunLoopSource(alloc: CFAllocatorRef, port: CFMachPortRef, order: CFIndex) ?CFRunLoopSourceRef;
@@ -66,6 +67,12 @@ pub extern "c" fn CFUserNotificationDisplayAlert(timeout: CFTimeInterval, flags:
 pub const kCFUserNotificationDefaultResponse: CFOptionFlags = 0;
 pub const kCFUserNotificationAlternateResponse: CFOptionFlags = 1;
 pub const kCFUserNotificationCautionAlertLevel: CFOptionFlags = 2;
+pub const CFUserNotificationRef = *opaque {};
+pub extern "c" var kCFUserNotificationDefaultButtonTitleKey: CFStringRef;
+pub extern "c" var kCFUserNotificationAlternateButtonTitleKey: CFStringRef;
+pub extern "c" fn CFUserNotificationCreate(alloc: CFAllocatorRef, timeout: CFTimeInterval, flags: CFOptionFlags, err: *i32, dictionary: CFDictionaryRef) ?CFUserNotificationRef;
+pub extern "c" fn CFUserNotificationReceiveResponse(n: CFUserNotificationRef, timeout: CFTimeInterval, response: *CFOptionFlags) i32;
+pub extern "c" fn CFUserNotificationCancel(n: CFUserNotificationRef) i32;
 
 pub const CFRange = extern struct { location: CFIndex, length: CFIndex };
 

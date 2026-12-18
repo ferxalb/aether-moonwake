@@ -34,6 +34,18 @@ fn countStatus(rt: *Runtime, text: []const u8) usize {
     return n;
 }
 
+const Kinds = struct { status: usize = 0, warning: usize = 0 };
+
+fn countKinds(rt: *Runtime, status: []const u8, warning: []const u8) Kinds {
+    var k: Kinds = .{};
+    var ev: Event = undefined;
+    while (rt.nextEvent(0, &ev)) {
+        if (ev.kind == .status and std.mem.eql(u8, ev.textSlice(), status)) k.status += 1;
+        if (ev.kind == .warning and std.mem.eql(u8, ev.textSlice(), warning)) k.warning += 1;
+    }
+    return k;
+}
+
 test "confirm: an approval admitted for task A never approves task B's prompt" {
     const rt = try race.manual(null, .ui);
     defer rt.destroy();
@@ -85,7 +97,10 @@ test "confirm: a standalone desk step's confirmation is admitted and answered ex
     rt.handle(&m);
     try std.testing.expectEqual(@as(u64, 0), rt.deskConfirmSnapshot().confirm_id);
     rt.handle(&m); // duplicate delivery
-    try std.testing.expectEqual(@as(usize, 1), countStatus(rt, "Confirmed."));
+    // Answered exactly once; the engine holds no such pending action here, so the approval is not reported as done.
+    const t = countKinds(rt, "Confirmed.", "That confirmation no longer applies; nothing was approved.");
+    try std.testing.expectEqual(@as(usize, 0), t.status);
+    try std.testing.expectEqual(@as(usize, 1), t.warning);
     try std.testing.expectEqual(tl.AdmitStatus.rejected_invalid_state, rt.confirmWithResult(0, 0, 11, true).status);
 }
 
@@ -130,4 +145,20 @@ test "delivery: a terminal outcome whose event overflowed is recovered from the 
     var w = moonwake.json.Writer.init(&buf);
     var p: NoProgress = .{};
     try std.testing.expect(rpc.waitFinished(rt, 3, &w, &p, a.task_id));
+}
+
+test "destroy joins every worker and releases every allocation" {
+    // The leak-checking test allocator fails this test if anything `create` allocated outlives `destroy`.
+    const rt = try Runtime.create(std.testing.allocator, .{
+        .simulate = true,
+        .manual_decision = true,
+        .confirm = .dialog,
+        .takeover = false,
+        .api_key = null,
+        .responses_ws_url = "ws://127.0.0.1:9/v1/responses",
+        .responses_http_url = "http://127.0.0.1:9/v1/responses",
+    });
+    _ = rt.submitWithResult("help", .local);
+    race.step(rt);
+    rt.destroy();
 }

@@ -89,7 +89,7 @@ pub fn tally(rt: *Runtime, task_id: u64) Tally {
 }
 
 /// Begins a local task that stays active until its accessibility snapshot is handled.
-fn beginWaitingLocal(rt: *Runtime, text: []const u8) !u64 {
+pub fn beginWaitingLocal(rt: *Runtime, text: []const u8) !u64 {
     const a = rt.submitWithResult(text, .local);
     try std.testing.expectEqual(tl.AdmitStatus.accepted, a.status);
     drainCtrl(rt);
@@ -98,7 +98,7 @@ fn beginWaitingLocal(rt: *Runtime, text: []const u8) !u64 {
     return a.task_id;
 }
 
-fn beginModel(rt: *Runtime, text: []const u8) !u64 {
+pub fn beginModel(rt: *Runtime, text: []const u8) !u64 {
     const a = rt.submitWithResult(text, .task);
     drainCtrl(rt);
     try std.testing.expect(rt.agent.active());
@@ -276,15 +276,60 @@ test "race: Pause keeps a valid outstanding function result without executing" {
     const a = try beginModel(rt, "summarize the window");
     rt.agent.n_fn = 1;
     rt.agent.fn_done[0] = false;
+    // Captured before the pause, as the worker does when it starts the operation.
     const gen = rt.agent.gen;
+    const op = rt.beginFnOp(0);
     rt.handle(&.{ .kind = .pause, .task_id = a });
     try std.testing.expectEqual(tl.TaskPhase.paused, rt.tracker.phase);
-    var m: rtm.Msg = .{ .kind = .function_done, .a = 0, .b = 0, .task_id = a, .op_id = rt.agent.req_id, .gen = gen, .flag = true };
+    var m: rtm.Msg = .{ .kind = .function_done, .a = 0, .b = 0, .task_id = a, .op_id = op, .gen = gen, .flag = true };
     m.setText("Calculator opened");
     rt.handle(&m);
     try std.testing.expect(rt.agent.fn_done[0]);
     try std.testing.expect(std.mem.startsWith(u8, rt.agent.fn_out[0][0..rt.agent.fn_out_len[0]], "ok: Calculator opened"));
     try std.testing.expect(rt.agent.phase == .paused);
+    // The same result again (duplicate delivery) is not applied twice.
+    rt.agent.fn_done[0] = false;
+    rt.handle(&m);
+    try std.testing.expect(!rt.agent.fn_done[0]);
+}
+
+test "race: a function result is matched by its operation token, not the provider request id" {
+    const rt = try manual("sk-test-00000000000000000000", .ui);
+    defer rt.destroy();
+    const a = try beginModel(rt, "summarize the window");
+    rt.agent.n_fn = 1;
+    rt.agent.fn_done[0] = false;
+    const gen = rt.agent.gen;
+    const op = rt.beginFnOp(0);
+    var m: rtm.Msg = .{ .kind = .function_done, .a = 0, .b = 0, .task_id = a, .op_id = op +% 1, .gen = gen, .flag = true };
+    m.setText("forged");
+    rt.handle(&m); // unknown token: ignored
+    try std.testing.expect(!rt.agent.fn_done[0]);
+    m.op_id = rt.agent.req_id; // a provider request id is not an operation token
+    if (m.op_id != op) {
+        rt.handle(&m);
+        try std.testing.expect(!rt.agent.fn_done[0]);
+    }
+    m.op_id = op;
+    m.setText("Calculator opened");
+    rt.handle(&m);
+    try std.testing.expect(rt.agent.fn_done[0]);
+}
+
+test "race: Stop revokes outstanding function operations" {
+    const rt = try manual("sk-test-00000000000000000000", .ui);
+    defer rt.destroy();
+    const a = try beginModel(rt, "summarize the window");
+    rt.agent.n_fn = 1;
+    rt.agent.fn_done[0] = false;
+    const gen = rt.agent.gen;
+    const op = rt.beginFnOp(0);
+    _ = rt.stopWithResult();
+    drainCtrl(rt);
+    var m: rtm.Msg = .{ .kind = .function_done, .a = 0, .b = 0, .task_id = a, .op_id = op, .gen = gen, .flag = true };
+    m.setText("late");
+    rt.handle(&m);
+    try std.testing.expect(!rt.agent.fn_done[0]);
 }
 
 test "race: text controls are acknowledged under their own id without superseding work" {

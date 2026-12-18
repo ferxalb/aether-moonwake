@@ -213,6 +213,8 @@ pub const Tap = struct {
     ctx: ?*anyopaque,
     armed: std.atomic.Value(bool) = .init(false),
     running: std.atomic.Value(bool) = .init(true),
+    /// While disarmed with a paused task: only Escape is reported (emergency Stop), other input is ignored.
+    escape_only: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     ok: std.atomic.Value(u8) = .init(0),
     last_type: std.atomic.Value(u32) = .init(0),
@@ -234,7 +236,14 @@ pub const Tap = struct {
     }
 
     pub fn arm(t: *Tap, on: bool) void {
+        t.escape_only.store(false, .release);
         t.armed.store(on, .release);
+    }
+
+    /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
+    pub fn armEscapeOnly(t: *Tap) void {
+        t.armed.store(false, .release);
+        t.escape_only.store(true, .release);
     }
 
     pub fn stop(t: *Tap) void {
@@ -262,7 +271,9 @@ pub const Tap = struct {
 
         while (t.running.load(.acquire)) {
             sync.sleepNs(15 * std.time.ns_per_ms);
-            if (!t.armed.load(.acquire)) {
+            const armed = t.armed.load(.acquire);
+            const escape_only = !armed and t.escape_only.load(.acquire);
+            if (!armed and !escape_only) {
                 prev_x = -1;
                 keys_init = false;
                 continue;
@@ -272,7 +283,7 @@ pub const Tap = struct {
             var mask: u32 = 0;
             var win_id: u64 = 0;
             var pid: i32 = 0;
-            if (odl_query_pointer(x11, &rx, &ry, &mask, &win_id, &pid) != 0) {
+            if (!escape_only and odl_query_pointer(x11, &rx, &ry, &mask, &win_id, &pid) != 0) {
                 var flags: u32 = 0;
                 const moved = prev_x >= 0 and (@abs(rx - prev_x) + @abs(ry - prev_y) >= 6);
                 const clicked = (mask & 0x700) != 0 and (prev_mask & 0x700) == 0;
@@ -298,7 +309,7 @@ pub const Tap = struct {
                     }
                     // Escape always reaches the engine; other keys inside the agent's own typing window are its echo.
                     const escape = new_press and odl_escape_pressed(x11, &keys) != 0;
-                    if (new_press and (escape or !echo.global.isKeyEcho(sync.now()))) {
+                    if (new_press and (escape or (!escape_only and !echo.global.isKeyEcho(sync.now())))) {
                         var awin: u64 = 0;
                         var apid: i32 = 0;
                         _ = odl_active_window(x11, &awin, &apid);

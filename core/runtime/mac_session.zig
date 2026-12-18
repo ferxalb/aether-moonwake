@@ -30,6 +30,8 @@ const Session = struct {
     on_ui_sync: ?OnUiSync = null,
     pending_launch: bool = false,
     last_rev: u64 = 0,
+    /// Last accepted submission: the ticker keeps running while it is still queued (not yet a task).
+    pending_id: u64 = 0,
     partial_buf: [256]u8 = @splat(0),
     partial_len: u16 = 0,
 };
@@ -108,8 +110,7 @@ pub fn applyChoice(choice: prefs.Choice) void {
 pub fn hideOnly() void {
     stopVoice();
     hud.hide();
-    const busy = if (sess.rt) |rt| rt.busy() else false;
-    if (!busy) stopTimer();
+    if (!tracking()) stopTimer();
     notifyUiSync();
 }
 
@@ -219,6 +220,12 @@ fn stopTimer() void {
     }
 }
 
+/// A task is active or an accepted submission is still queued for the decision thread.
+fn tracking() bool {
+    const rt = sess.rt orelse return false;
+    return rt.busy() or rt.admissionPending(sess.pending_id);
+}
+
 fn notifyUiSync() void {
     if (sess.on_ui_sync) |cb| cb();
 }
@@ -263,6 +270,8 @@ fn onSubmit(text: []const u8) void {
     sess.partial_len = 0;
     const r = rt.submitWithResult(text, .auto);
     if (r.status == .accepted) {
+        sess.pending_id = r.task_id;
+        startTimer(); // observe the admission even if the bar is hidden before it is handled
         hud.showBubble(text, null, null);
         sess.bubble_hide_ns = 0;
     } else {
@@ -333,8 +342,8 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     }
     // Always sync controls, spinner, tint and capabilities from the authoritative runtime snapshot.
     syncFromRuntime();
-    // Hidden and idle: nothing left to track.
-    if (!hud.isVisible() and !rt.busy()) {
+    // Hidden and idle (no task and no queued admission): nothing left to track.
+    if (!hud.isVisible() and !tracking()) {
         stopTimer();
         return;
     }
@@ -350,7 +359,7 @@ fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
     const text = ev.textSlice();
     // Transient diagnostics with no lifecycle transition (e.g. "voice: transcription failed" while idle) are
     // announced here; transitions are announced by syncFromRuntime from the snapshot, never twice.
-    if ((ev.kind == .warning or ev.kind == .error_) and text.len > 0 and rt.snapshot().revision == sess.last_rev) {
+    if ((ev.kind == .warning or ev.kind == .error_) and model.announceDiagnostic(&rt.snapshot(), text)) {
         a11y.announce(text);
     }
     if (!hud.isVisible()) return; // no bubbles while hidden

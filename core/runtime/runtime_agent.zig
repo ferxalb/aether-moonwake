@@ -218,7 +218,7 @@ pub fn runFunction(rt: *Runtime, i: u8) void {
             .kind = .open_app,
             .fn_index = i,
             .task_id = rt.agent_task_id,
-            .op_id = rt.agent.req_id,
+            .op_id = rt.beginFnOp(i), // its own token: Pause advances the provider request id, not this
             .gen = rt.agent.gen,
         };
         const n = @min(app.len, j.text.len);

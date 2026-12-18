@@ -108,9 +108,13 @@ pub const Link = struct {
 
 pub fn linkLoop(rt: *Runtime) void {
     const acc = rt.gpa.alloc(u8, 2 * 1024 * 1024) catch return;
+    defer rt.gpa.free(acc);
     const msgb = rt.gpa.alloc(u8, 2 * 1024 * 1024) catch return;
+    defer rt.gpa.free(msgb);
     const sse_buf = rt.gpa.alloc(u8, 1024 * 1024) catch return;
+    defer rt.gpa.free(sse_buf);
     const sse_line = rt.gpa.alloc(u8, 1024 * 1024) catch return;
+    defer rt.gpa.free(sse_line);
     var l: Link = .{ .rt = rt, .ws = net.WebSocket.init(&rt.net, acc, msgb) };
     l.sse = moonwake.sse.Parser.init(sse_buf, sse_line);
     if (rt.opts.force_http) l.mode = .http;

@@ -102,8 +102,8 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
 export fn odr_destroy(h: ?*Handle) void {
     const x = h orelse return;
     odr_voice_stop(x);
-    x.rt.destroy();
-    // Runtime memory is process-lifetime by design (threads may still be unwinding a blocking OS call).
+    x.rt.destroy(); // joins every worker (a system confirmation alert is withdrawn) and frees the runtime
+    gpa.destroy(x);
 }
 
 /// mode: 0 auto (local command, correction or task), 1 new model task, 2 local command only; -3 unknown mode.
@@ -237,8 +237,9 @@ export fn odr_voice_stop(h: ?*Handle) void {
 export fn odr_push_audio(h: ?*Handle, pcm: ?[*]const u8, len: usize) void {
     const x = h orelse return;
     const p = pcm orelse return;
-    if (x.voice.enter()) |v| v.push(p[0..len]);
-    x.voice.leave();
+    const g = x.voice.enter();
+    if (g.obj) |v| v.push(p[0..len]);
+    x.voice.leave(g);
 }
 
 /// Bit 0 Accessibility, bit 1 Screen Recording.

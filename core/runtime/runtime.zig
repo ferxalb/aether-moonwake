@@ -41,6 +41,9 @@ const link = @import("runtime_link.zig");
 const runtime_redact = @import("runtime_redact.zig");
 const runtime_guard = @import("runtime_guard.zig");
 const control = @import("runtime_control.zig");
+const owner = @import("runtime_owner.zig");
+const results = @import("runtime_results.zig");
+const submit_mod = @import("runtime_submit.zig");
 
 pub const version = "0.0.1.rc-04";
 
@@ -91,6 +94,8 @@ pub const Runtime = struct {
     snap_mu: sync.Mutex = .{},
     snap: moonwake.task_lifecycle.Snapshot = .{},
     next_reserved_task_id: std.atomic.Value(u64) = .init(1),
+    /// Highest admitted id the decision thread has finished handling (submissions are handled in admission order).
+    handled_admission: std.atomic.Value(u64) = .init(0),
     voice_active: std.atomic.Value(bool) = .init(false),
     // Stop requests: each request bumps `stop_epoch` (applied exactly once by the decision thread, whether it arrives
     // as a queued message or only as the epoch) and raises `stop_watermark` to the next reservable task id, so a
@@ -108,6 +113,10 @@ pub const Runtime = struct {
     ev_dropped: u64 = 0,
     ev_mutex: sync.Mutex = .{},
     ev_cond: sync.Cond = .{},
+    // Terminal outcomes, acknowledgements and correction mappings retained apart from the ring (under ev_mutex).
+    results: results.Journal = .{},
+    // Cancellation ownership token and outstanding function-operation tokens (runtime_owner.zig).
+    own: owner.State = .{},
 
     stats: Stats = .{},
     stats_mutex: sync.Mutex = .{},
@@ -242,16 +251,26 @@ pub const Runtime = struct {
     pub const decisionTick = decision.decisionTick;
     pub const handle = decision.handle;
     pub const onProviderEvent = decision.onProviderEvent;
-    pub const onSubmit = decision.onSubmit;
-    pub const startModel = decision.startModel;
+    pub const onSubmit = submit_mod.onSubmit;
+    pub const startModel = submit_mod.startModel;
     pub const pump = decision.pump;
     pub const beginTracked = decision.beginTracked;
     pub const ackCommand = decision.ackCommand;
     pub const applyStopEpoch = decision.applyStopEpoch;
+    pub const publishOwner = owner.publishOwner;
+    pub const tapCancel = owner.tapCancel;
+    pub const syncTap = owner.syncTap;
+    pub const stopCovers = owner.stopCovers;
+    pub const settleCovered = owner.settleCovered;
+    pub const beginFnOp = owner.beginFnOp;
+    pub const takeFnOp = owner.takeFnOp;
+    pub const revokeFnOps = owner.revokeFnOps;
+    pub const resultOf = control.resultOf;
     pub const snapshot = control.snapshot;
     pub const publishSnapshot = control.publishSnapshot;
     pub const setVoiceActive = control.setVoiceActive;
     pub const busy = control.busy;
+    pub const admissionPending = control.admissionPending;
     pub const postControl = control.postControl;
     pub const submitWithResult = control.submitWithResult;
     pub const reserveTaskId = control.reserveTaskId;
@@ -396,13 +415,14 @@ pub const Runtime = struct {
     pub const emitPartial = control.emitPartial;
     pub const emitf = control.emitf;
     pub const feedOne = control.feedOne;
+    pub const feedStatus = control.feedStatus;
     pub const bumpStats = control.bumpStats;
     pub const setStat = control.setStat;
 };
 
 test {
     // Run every module's tests and analyze every declaration, including ones the current target never calls.
-    inline for (.{ types, jobs, lifecycle, decision, control, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link }) |m| {
+    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link }) |m| {
         std.testing.refAllDecls(m);
     }
 }

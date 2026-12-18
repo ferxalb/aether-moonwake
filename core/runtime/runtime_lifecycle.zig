@@ -140,13 +140,9 @@ pub fn destroy(rt: *Runtime) void {
     _ = rt.confirm_q.push(.{ .kind = .quit });
     _ = rt.link_q.push(.{ .kind = .quit });
     rt.link_wake.wake();
-    // Join workers except confirm in .dialog mode (a blocking system alert may be on screen).
-    for (rt.threads[0..5]) |t| if (t) |th| th.join();
-    if (rt.opts.confirm != .dialog) {
-        if (rt.threads[5]) |th| th.join();
-    }
-    if (rt.threads[6]) |th| th.join();
-    if (rt.threads[7]) |th| th.join();
+    // Every worker is joined. A system confirmation alert polls `running` every 250 ms and is withdrawn (deny), so
+    // the confirm worker ends within one poll instead of waiting for a person or the full confirmation timeout.
+    for (rt.threads) |t| if (t) |th| th.join();
     rt.link_wake.close();
     rt.mon.close();
     if (@hasDecl(mac.Ax, "deinit")) rt.ax.deinit(); // AX worker (threads[2]) has been joined above
@@ -155,6 +151,24 @@ pub fn destroy(rt: *Runtime) void {
     rt.ev_mutex.lock();
     rt.ev_cond.broadcast();
     rt.ev_mutex.unlock();
+    release(rt);
+}
+
+/// Frees everything `create` allocated. Every worker, the tap and the voice session have stopped, so nothing can
+/// reach this memory any more; the caller must not use `rt` afterwards.
+fn release(rt: *Runtime) void {
+    const gpa = rt.gpa;
+    rt.cap.deinit(gpa);
+    if (@hasField(mac.Ax, "tmp")) gpa.free(rt.ax.tmp);
+    gpa.free(rt.ax.nodes);
+    for (rt.ax_copy) |c| gpa.free(c.nodes);
+    for (rt.req_bufs) |b| gpa.free(b);
+    gpa.free(rt.obs_frame);
+    gpa.free(rt.obs_jpeg);
+    gpa.free(rt.dirty);
+    gpa.free(rt.desk_mem);
+    gpa.free(rt.engine_mem);
+    gpa.destroy(rt);
 }
 
 pub fn setApiKey(rt: *Runtime, k: []const u8) void {

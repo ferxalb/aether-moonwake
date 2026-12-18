@@ -21,6 +21,8 @@ pub const Tap = struct {
     ctx: ?*anyopaque,
     /// only report while armed (a task is running); disarmed costs one branch per event
     armed: std.atomic.Value(bool) = .init(false),
+    /// While disarmed with a paused task: only a hardware Escape is reported (emergency Stop), even with the bar hidden.
+    escape_only: std.atomic.Value(bool) = .init(false),
     run_loop: ?cf.CFRunLoopRef = null,
     port: ?cf.CFMachPortRef = null,
     thread: ?std.Thread = null,
@@ -87,8 +89,13 @@ pub const Tap = struct {
         }
         // Bounded slices instead of CFRunLoopRun: a CFRunLoopStop that lands before the loop starts running would
         // be lost, so the shutdown flag is rechecked every slice (stop latency <= 100 ms, no busy wait).
+        // kCFRunLoopRunFinished means the mode has no source left (the tap port was invalidated): the loop would
+        // return at once forever, so the tap reports itself unavailable instead of spinning.
         while (!t.shutdown.load(.acquire)) {
-            _ = cf.CFRunLoopRunInMode(cf.kCFRunLoopDefaultMode, 0.1, 0);
+            if (cf.CFRunLoopRunInMode(cf.kCFRunLoopDefaultMode, 0.1, 0) == cf.kCFRunLoopRunFinished) {
+                t.ok.store(2, .release);
+                break;
+            }
         }
         t.life_mu.lock();
         cf.CGEventTapEnable(port, false);
@@ -103,7 +110,8 @@ pub const Tap = struct {
             if (t.port) |p| cf.CGEventTapEnable(p, true);
             return e;
         }
-        if (!t.armed.load(.acquire)) return e;
+        const armed = t.armed.load(.acquire);
+        if (!armed and !t.escape_only.load(.acquire)) return e;
         const p = cf.CGEventGetLocation(e);
         const tag = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUserData);
         const pid = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUnixProcessID);
@@ -114,6 +122,7 @@ pub const Tap = struct {
             }
             return e;
         }
+        if (!armed and (ty != cf.EventType.key_down or cf.CGEventGetIntegerValueField(e, cf.kCGKeyboardEventKeycode) != 0x35)) return e;
         if (ty == cf.EventType.scroll_wheel) {
             if (cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventMomentumPhase) != 0) return e;
             if (cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventPointDeltaAxis1) == 0 and
@@ -176,7 +185,14 @@ pub const Tap = struct {
 
     pub fn arm(t: *Tap, on: bool) void {
         t.last_x = -1;
+        t.escape_only.store(false, .release);
         t.armed.store(on, .release);
+    }
+
+    /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
+    pub fn armEscapeOnly(t: *Tap) void {
+        t.armed.store(false, .release);
+        t.escape_only.store(true, .release);
     }
 
     pub fn stop(t: *Tap) void {

@@ -1,0 +1,127 @@
+//! Task admission on the decision thread: text submission (controls, local commands, procedures, model tasks) and
+//! the model path (new task, follow-up, escalation or live correction). Every request carries the id reserved when
+//! it was accepted; a request a Stop covered (id below the stop watermark) is settled as stopped instead of starting.
+const std = @import("std");
+const moonwake = @import("moonwake");
+const sync = @import("sync.zig");
+const mac = @import("platform.zig");
+const runtime = @import("runtime.zig");
+const decision = @import("runtime_decision.zig");
+
+const abi = moonwake.abi;
+const intent = moonwake.intent;
+
+const Runtime = runtime.Runtime;
+const SubmitMode = runtime.SubmitMode;
+const applyStopEpoch = decision.applyStopEpoch;
+
+pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_task_id: u64) void {
+    // Published after the handler, once any task it started is visible in the snapshot.
+    defer _ = rt.handled_admission.fetchMax(reserved_task_id, .acq_rel);
+    const text = std.mem.trim(u8, text_in, " \t\r\n");
+    if (text.len == 0) return;
+    const it = intent.parse(text);
+    // Accepted before a Stop (applied or still pending): settle it under its reserved id; it never starts work,
+    // resumes a task or joins one as a correction. Requests reserved after the Stop, and a text stop, are unaffected.
+    if (it.kind != intent.IntentKind.stop and rt.stopCovers(reserved_task_id)) return rt.settleCovered(reserved_task_id);
+    // Control words always act locally, whatever the mode. They are acknowledged under their own admitted id and
+    // never create, supersede or end an unrelated task.
+    switch (it.kind) {
+        intent.IntentKind.stop => {
+            _ = rt.requestStop();
+            applyStopEpoch(rt, sync.now());
+            rt.ackCommand(reserved_task_id, false, "Stopped.");
+            return;
+        },
+        intent.IntentKind.resume_agent => {
+            if (rt.agent.phase == .paused and rt.tracker.phase == .paused) {
+                rt.handle(&.{ .kind = .resume_task, .task_id = rt.tracker.task_id });
+                rt.ackCommand(reserved_task_id, false, "Resumed.");
+                return;
+            }
+            if (mode != .task) {
+                rt.ackCommand(reserved_task_id, false, "Nothing to resume.");
+                return;
+            }
+        },
+        else => {},
+    }
+    const local = it.kind != intent.IntentKind.remote_nl and it.kind != intent.IntentKind.empty;
+    if (mode == .local or (mode == .auto and local and !rt.agent.active())) {
+        if (!local) {
+            if (rt.tryStartLocalSpatialOrProc(text, false, reserved_task_id)) return;
+            rt.ackCommand(reserved_task_id, true, "Not a local command. Try: help");
+            return;
+        }
+        rt.startLocal(text, it, false, reserved_task_id);
+        if (mode != .local) rt.keepLocalRequest(text);
+        return;
+    }
+    // Production agent loop integration: before escalating to the remote model, attempt unambiguous
+    // local resolution (spatial desk query, deterministic command, or compatible trusted procedure).
+    if (!rt.agent.active() and !rt.opts.simulate) {
+        if (local) {
+            rt.startLocal(text, it, true, reserved_task_id);
+            rt.keepLocalRequest(text);
+            return;
+        }
+        if (rt.tryStartLocalSpatialOrProc(text, true, reserved_task_id)) return;
+    }
+    rt.startModel(text, mode, reserved_task_id, false);
+}
+
+/// The model path of onSubmit: a new task, a follow-up, an escalation, or a correction of the running task.
+pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_task_id: u64, escalated: bool) void {
+    const now = sync.now();
+    if (!rt.hasApiKey()) {
+        const msg = if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: moonwake key set). Nothing was sent. Local commands still work; type help.";
+        const tid = if (escalated) rt.tracker.task_id else rt.beginTracked(reserved_task_id, .model, text).task_id;
+        rt.emit(.error_, 0, msg);
+        // A failed MODEL task closes the follow-up window: a later request must not continue an earlier task.
+        if (rt.finishTracked(tid, .failed, "no API key")) {
+            rt.last_finish = .failed;
+            rt.last_finish_ns = now;
+        }
+        return;
+    }
+    if (!rt.opts.simulate and !mac.screenRecordingGranted()) {
+        rt.emit(.warning, 0, "Screen Recording permission is not granted: screenshots will not show app windows. Run: moonwake doctor");
+    }
+    if (!rt.opts.simulate and !mac.Ax.trusted()) {
+        rt.emit(.warning, 0, "Accessibility permission is not granted: input and accessibility will fail. Run: moonwake doctor");
+    }
+    if (!escalated and rt.agent.active() and mode != .task) {
+        // Live correction: flush queued actions with a generation bump, keep the task and conversation.
+        const ev: abi.Event = .{ .kind = abi.Ev.correction, .u = .{ .correction = .{ .mode = 0, .text = .{ .ptr = text.ptr, .len = @intCast(@min(text.len, 256)) } } } };
+        rt.feedOne(ev);
+        rt.cancelPreflight();
+        const gen = moonwake.moonwake_current_gen(rt.engine);
+        rt.agent.instruct(now, gen, text);
+        _ = rt.tracker.noteCorrection(gen, text);
+        rt.publishSnapshot();
+        rt.emitf(.status, 0, "Correction: {s}", .{text});
+        // The admitted request joined its parent task: say so, so a waiter on the request id can follow it.
+        rt.emitCorrelated(.admitted, reserved_task_id, rt.tracker.task_id, 0, rt.tracker.revision, gen, 0, "correction");
+        return;
+    }
+    // The generation the task was admitted under (read with its ownership token), never a later re-read: a
+    // cancellation that landed in between must still cancel this task.
+    const gen = if (escalated) rt.tracker.gen else rt.beginTracked(reserved_task_id, .model, text).gen;
+    rt.cancelPreflight();
+    rt.bumpStats("tasks", 1);
+    rt.task_start_ns = now;
+    rt.takeover_active = false;
+    rt.tap.arm(true);
+    _ = rt.link_q.push(.{ .kind = .prewarm });
+    rt.link_wake.wake();
+    // A follow-up after a finished MODEL task continues the conversation within 10 minutes (unless mode == task).
+    const within_window = rt.last_finish_ns != 0 and now >= rt.last_finish_ns and (now - rt.last_finish_ns) < 10 * 60 * std.time.ns_per_s;
+    if (!escalated and mode != .task and rt.last_finish == .done and rt.agent.goal_len > 0 and within_window) {
+        rt.agent.instruct(now, gen, text);
+    } else {
+        @import("runtime_guard.zig").resetTask(&rt.guard);
+        rt.agent.start(now, gen, text);
+    }
+    rt.agent_task_id = rt.tracker.task_id;
+    rt.emitf(.status, 0, "Task: {s}", .{text});
+}

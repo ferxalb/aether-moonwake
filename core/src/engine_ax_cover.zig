@@ -159,9 +159,12 @@ pub fn axCoverVerify(e: *Engine) u32 {
         if (unexplained & (@as(u64, 1) << @intCast(i)) == 0) continue;
         const el = judge[i] orelse continue;
         if (struckEl(el)) continue;
+        // The visible effect of our own verified press of this element is not evidence against its AX.
+        if (e.self_press.explains(el, e.win[i], e.gen, e.now)) continue;
         el.strikes += 1;
         if (struckEl(el)) e.stats.ax_strikes += 1;
     }
+    e.self_press.endWindow();
     if (covered == 0) return 0;
     const all: u64 = if (e.n_win == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(e.n_win)) - 1;
     if (covered == all) e.tiles.clearAll() else e.tiles.keepOnly(e.win[0..e.n_win], covered);

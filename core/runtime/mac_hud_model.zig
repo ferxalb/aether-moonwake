@@ -98,6 +98,17 @@ pub fn pointInBar(px: f64, py: f64, cur_bar_w: f64) bool {
     return px >= 0 and px <= cur_bar_w and py >= drop_gap and py <= drop_gap + bar_h;
 }
 
+/// Whether a warning or error event's text should be announced on its own. A transition is announced once by
+/// `project` from the snapshot (its summary or confirmation text), so only that exact text is left to it; every
+/// other diagnostic is announced, whatever revision the snapshot reached meanwhile (an unrelated revision bump must
+/// not swallow it).
+pub fn announceDiagnostic(snap: *const tl.Snapshot, text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (snap.summary_len > 0 and std.mem.eql(u8, text, snap.summarySlice())) return false;
+    if (snap.confirm_text_len > 0 and std.mem.eql(u8, text, snap.confirmTextSlice())) return false;
+    return true;
+}
+
 /// Pure projection from authoritative task snapshot + independent mic state to HUD presentation.
 /// `prev_rev` is the last revision rendered by the UI (used to emit VoiceOver announcements once).
 pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev: u64) ViewModel {
@@ -289,4 +300,16 @@ test "utf8Prefix never splits a multibyte character" {
     const p = utf8Prefix(buf[0..259], 256);
     try std.testing.expectEqual(@as(usize, 255), p.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(p));
+}
+
+test "hud model: diagnostics are announced regardless of unrelated revisions, transitions only once" {
+    var tr: tl.Tracker = .{};
+    _ = tr.beginTask(0, .model, 1, 10, "Open Notes");
+    const s1 = tr.snapshot(true);
+    try std.testing.expect(announceDiagnostic(&s1, "voice: transcription failed"));
+    try std.testing.expect(tr.pause(.takeover, "Paused: you took over."));
+    const s2 = tr.snapshot(true); // a later revision
+    try std.testing.expect(announceDiagnostic(&s2, "voice: transcription failed"));
+    try std.testing.expect(!announceDiagnostic(&s2, "Paused: you took over.")); // announced by `project`
+    try std.testing.expect(!announceDiagnostic(&s2, ""));
 }

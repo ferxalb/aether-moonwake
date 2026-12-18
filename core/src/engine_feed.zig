@@ -156,6 +156,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
         abi.Ev.ax_reset => {
             e.seq += 1;
             e.store.clear(e.seq);
+            e.self_press.clear(); // element ids may be reused by the new mirror
             e.ax_change_ver = e.seq;
             e.stats.elements = 0;
             e.noteChange();
@@ -163,6 +164,8 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
         },
         abi.Ev.user_input => {
             const inp = ev.u.input;
+            // Any human input breaks the causal chain from our own presses to what the screen shows next.
+            e.self_press.clear();
             if (!e.session or e.takeover) return .ok;
             // Emergency cancellation always wins immediately, regardless of lane or activity.
             if (inp.flags & abi.UserInputFlag.emergency != 0) {
@@ -236,6 +239,10 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             const a = e.head() orelse return .invalid;
             const r = ev.u.result;
             if (a.p.action_id != r.action_id or a.state != .awaiting_result) return .invalid;
+            // Evidence for AX cover: a press the host executed, on the element it targeted, under this generation.
+            if (r.ok != 0 and a.p.kind == abi.ActionKind.ax_press) if (e.store.get(a.p.target)) |el| {
+                e.self_press.record(el.id, el.frame, e.gen, e.now +| e.cfg.effect_timeout_ns);
+            };
             if (r.ok == 0) {
                 e.reject(a.p.action_id, abi.RejectReason.failed);
                 e.popAction();

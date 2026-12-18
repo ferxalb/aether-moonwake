@@ -298,6 +298,15 @@ pub const GenCheck = struct {
     }
 };
 
+/// GenCheck that also fails once the runtime stops, so a blocking prompt ends at teardown.
+const LiveCheck = struct {
+    rt: *Runtime,
+    gen: u32,
+    pub fn ok(g: LiveCheck) bool {
+        return g.rt.running.load(.acquire) and moonwake.moonwake_current_gen(g.rt.engine) == g.gen;
+    }
+};
+
 pub fn inputLoop(rt: *Runtime) void {
     while (rt.input_q.pop(std.math.maxInt(u64))) |job| {
         if (job.quit) return;
@@ -404,7 +413,9 @@ pub fn confirmLoop(rt: *Runtime) void {
             .action, .safety => {
                 // Never show a confirmation dialog for an already-cancelled or superseded generation.
                 if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
-                const ok = mac.confirmAlert("AETHER Moonwake needs your confirmation", job.text[0..job.len], rt.opts.confirm_timeout_s);
+                // Withdrawn as soon as the task is stopped or replaced, or the runtime shuts down (bounded teardown).
+                const still: LiveCheck = .{ .rt = rt, .gen = job.gen };
+                const ok = mac.confirmAlert("AETHER Moonwake needs your confirmation", job.text[0..job.len], rt.opts.confirm_timeout_s, still);
                 if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
                 if (job.kind == .safety) {
                     _ = rt.postControl(.{ .kind = .safety_answer, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok });
