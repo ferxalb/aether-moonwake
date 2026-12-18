@@ -1,0 +1,266 @@
+//! Pure, platform-independent presentation and layout model for the native macOS floating HUD.
+//! Projects authoritative `task_lifecycle.Snapshot` + independent microphone state + transient
+//! notifications into deterministic view state, capabilities, accessibility announcements, and
+//! non-overlapping control geometry. Tested identically on Linux and macOS.
+const std = @import("std");
+const moonwake = @import("moonwake");
+const tl = moonwake.task_lifecycle;
+
+pub const bar_h: f64 = 44;
+pub const bar_w: f64 = 300;
+pub const bar_w_busy: f64 = 336;
+pub const drop_d: f64 = 30;
+pub const drop_gap: f64 = 36;
+pub const win_h: f64 = bar_h + drop_gap;
+pub const top_gap: f64 = 10;
+pub const btn_size: f64 = 28;
+pub const text_x: f64 = 20;
+pub const control_gap: f64 = 6;
+
+pub const Rect = struct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+
+    pub fn right(r: Rect) f64 {
+        return r.x + r.w;
+    }
+};
+
+pub const ControlFrames = struct {
+    bar_width: f64,
+    prompt: Rect,
+    mic: Rect,
+    stop: Rect,
+    stop_hidden: bool,
+};
+
+pub const MicState = struct {
+    has_mic: bool = false,
+    voice_on: bool = false,
+    partial_text: []const u8 = "",
+};
+
+pub const MicVisual = enum(u8) {
+    unavailable,
+    off,
+    listening,
+};
+
+pub const BarTint = enum(u8) {
+    none,
+    success,
+    paused,
+    unverified,
+    failed,
+    confirm,
+};
+
+pub const CornerKind = enum(u8) {
+    hidden,
+    pausable,
+    resumable,
+};
+
+pub const ViewModel = struct {
+    bar_tint: BarTint = .none,
+    show_spinner: bool = false,
+    show_stop: bool = false,
+    corner: CornerKind = .hidden,
+    mic_visual: MicVisual = .unavailable,
+    esc_stops_task: bool = false,
+    placeholder: []const u8 = "Control computer",
+    a11y_status: []const u8 = "Ready",
+    flash_success: bool = false,
+    /// Non-empty when a transition should be announced to VoiceOver.
+    announcement: []const u8 = "",
+};
+
+/// Computes exact, non-overlapping control frames inside the bar for the given `show_stop` state.
+pub fn layoutControls(show_stop: bool) ControlFrames {
+    const w = if (show_stop) bar_w_busy else bar_w;
+    const stop_x = w - btn_size - 8;
+    const mic_x = if (show_stop) (stop_x - 4 - btn_size) else (w - btn_size - 10);
+    const prompt_w = @max(60.0, mic_x - control_gap - text_x);
+    return .{
+        .bar_width = w,
+        .prompt = .{ .x = text_x, .y = 11, .w = prompt_w, .h = 22 },
+        .mic = .{ .x = mic_x, .y = 8, .w = btn_size, .h = btn_size },
+        .stop = .{ .x = stop_x, .y = 8, .w = btn_size, .h = btn_size },
+        .stop_hidden = !show_stop,
+    };
+}
+
+/// Returns true only when `(px, py)` (window-local AppKit bottom-left coordinates) lies inside the
+/// interactive bar capsule (`y >= drop_gap`). Transparent space below the bar is click-through.
+pub fn pointInBar(px: f64, py: f64, cur_bar_w: f64) bool {
+    return px >= 0 and px <= cur_bar_w and py >= drop_gap and py <= drop_gap + bar_h;
+}
+
+/// Pure projection from authoritative task snapshot + independent mic state to HUD presentation.
+/// `prev_rev` is the last revision rendered by the UI (used to emit VoiceOver announcements once).
+pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev: u64) ViewModel {
+    const mic_vis: MicVisual = if (!mic.has_mic) .unavailable else if (mic.voice_on) .listening else .off;
+    const caps = snap.caps;
+    const corner: CornerKind = if (!visible)
+        .hidden
+    else if (caps.can_pause)
+        .pausable
+    else if (caps.can_resume)
+        .resumable
+    else
+        .hidden;
+
+    const rev_changed = snap.revision != prev_rev and snap.revision != 0;
+    var vm: ViewModel = .{
+        .show_spinner = caps.is_working,
+        .show_stop = caps.can_stop,
+        .corner = corner,
+        .mic_visual = mic_vis,
+        .esc_stops_task = caps.can_stop,
+    };
+
+    switch (snap.phase) {
+        .idle => {
+            vm.bar_tint = .none;
+            vm.placeholder = idlePlaceholder(mic);
+            vm.a11y_status = if (mic.voice_on) "Listening" else "Ready";
+        },
+        .starting, .working => {
+            vm.bar_tint = .none;
+            vm.placeholder = if (snap.summary_len > 0) snap.summarySlice() else "Working…";
+            vm.a11y_status = "Working";
+        },
+        .stopping => {
+            vm.bar_tint = .none;
+            vm.placeholder = "Stopping…";
+            vm.a11y_status = "Stopping";
+        },
+        .awaiting_confirm => {
+            vm.bar_tint = .confirm;
+            vm.placeholder = "Confirmation required";
+            vm.a11y_status = "Confirmation required";
+            if (rev_changed) {
+                vm.announcement = if (snap.confirm_text_len > 0) snap.confirmTextSlice() else "Moonwake needs your confirmation.";
+            }
+        },
+        .paused => {
+            vm.bar_tint = .paused;
+            vm.placeholder = switch (snap.pause_reason) {
+                .user => "Paused",
+                .conflict => "Paused — conflicting input",
+                .takeover, .none => "Paused — you took over",
+            };
+            vm.a11y_status = vm.placeholder;
+            if (rev_changed) {
+                vm.announcement = if (snap.pause_reason == .user) "Paused." else if (snap.summary_len > 0) snap.summarySlice() else "Moonwake paused. You took over.";
+            }
+        },
+        .completed => {
+            vm.bar_tint = .none;
+            vm.flash_success = rev_changed;
+            vm.placeholder = idlePlaceholder(mic);
+            vm.a11y_status = "Done";
+            if (rev_changed) {
+                vm.announcement = if (snap.summary_len > 0) snap.summarySlice() else "Done.";
+            }
+        },
+        .unverified => {
+            vm.bar_tint = .unverified;
+            vm.placeholder = "Unverified — check result";
+            vm.a11y_status = "Unverified";
+            if (rev_changed) {
+                vm.announcement = if (snap.summary_len > 0) snap.summarySlice() else "Unverified: action sent, no visible change confirmed.";
+            }
+        },
+        .failed => {
+            vm.bar_tint = .failed;
+            vm.placeholder = "Could not finish";
+            vm.a11y_status = "Failed";
+            if (rev_changed) {
+                vm.announcement = if (snap.summary_len > 0) snap.summarySlice() else "Moonwake could not finish the task.";
+            }
+        },
+        .stopped => {
+            vm.bar_tint = .none;
+            vm.placeholder = if (mic.voice_on) "Listening…" else "Stopped";
+            vm.a11y_status = "Stopped";
+            if (rev_changed) {
+                vm.announcement = "Stopped.";
+            }
+        },
+    }
+    return vm;
+}
+
+fn idlePlaceholder(mic: MicState) []const u8 {
+    if (mic.voice_on and mic.partial_text.len > 0) return mic.partial_text;
+    if (!mic.has_mic) return "No microphone — type a command";
+    if (mic.voice_on) return "Speak or type to control your Mac";
+    return "Control computer";
+}
+
+test "mac_hud_model: zero control overlap in idle and busy layouts and click-through drop gap" {
+    for ([_]bool{ false, true }) |show_stop| {
+        const f = layoutControls(show_stop);
+        try std.testing.expect(f.prompt.right() + control_gap <= f.mic.x);
+        try std.testing.expect(f.mic.right() <= f.bar_width);
+        if (show_stop) {
+            try std.testing.expect(!f.stop_hidden);
+            try std.testing.expect(f.mic.right() + 4 <= f.stop.x);
+            try std.testing.expect(f.stop.right() <= f.bar_width);
+        } else {
+            try std.testing.expect(f.stop_hidden);
+        }
+    }
+    // Transparent drop gap below the bar never captures clicks; bar capsule does.
+    try std.testing.expect(!pointInBar(150, 10, bar_w));
+    try std.testing.expect(!pointInBar(150, drop_gap - 0.5, bar_w));
+    try std.testing.expect(pointInBar(150, drop_gap + 10, bar_w));
+}
+
+test "mac_hud_model: spinner never runs in terminal, paused or confirm states; stop stays available whenever cancellable" {
+    var tr: tl.Tracker = .{};
+    const mic: MicState = .{ .has_mic = true, .voice_on = true };
+
+    // Working model task: spinner on, stop on, pausable.
+    const b = tr.beginTask(0, .model, 1, 10, "Open Notes");
+    const s1 = tr.snapshot(true);
+    const v1 = project(&s1, mic, true, 0);
+    try std.testing.expect(v1.show_spinner);
+    try std.testing.expect(v1.show_stop);
+    try std.testing.expectEqual(CornerKind.pausable, v1.corner);
+    try std.testing.expectEqual(MicVisual.listening, v1.mic_visual);
+
+    // Awaiting confirmation: spinner OFF, stop STILL ON.
+    _ = tr.beginConfirm(.action, 7, 1, "Send email?");
+    const s2 = tr.snapshot(true);
+    const v2 = project(&s2, mic, true, s1.revision);
+    try std.testing.expect(!v2.show_spinner);
+    try std.testing.expect(v2.show_stop);
+    try std.testing.expectEqual(BarTint.confirm, v2.bar_tint);
+    try std.testing.expect(v2.announcement.len > 0);
+
+    // Paused: spinner OFF, stop STILL ON, resumable.
+    try std.testing.expect(tr.pause(.takeover, "Paused: you took over."));
+    const s3 = tr.snapshot(true);
+    const v3 = project(&s3, mic, true, s2.revision);
+    try std.testing.expect(!v3.show_spinner);
+    try std.testing.expect(v3.show_stop);
+    try std.testing.expectEqual(CornerKind.resumable, v3.corner);
+    try std.testing.expectEqual(BarTint.paused, v3.bar_tint);
+
+    // Terminal unverified: spinner OFF, stop OFF, distinct caution tint & announcement.
+    _ = tr.finish(b.task_id, .unverified, 20, "Unverified");
+    const s4 = tr.snapshot(true);
+    const v4 = project(&s4, mic, true, s3.revision);
+    try std.testing.expect(!v4.show_spinner);
+    try std.testing.expect(!v4.show_stop);
+    try std.testing.expectEqual(CornerKind.hidden, v4.corner);
+    try std.testing.expectEqual(BarTint.unverified, v4.bar_tint);
+    try std.testing.expect(v4.announcement.len > 0);
+    // Re-rendering same revision does not repeat announcement.
+    const v4_dup = project(&s4, mic, true, s4.revision);
+    try std.testing.expectEqual(@as(usize, 0), v4_dup.announcement.len);
+}

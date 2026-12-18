@@ -35,6 +35,8 @@ pub const Voice = struct {
     thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = .init(false),
     ws: net.WebSocket,
+    ws_acc: []u8,
+    ws_msg: []u8,
     wbuf: []u8,
     preroll: []u8,
     pre_len: usize = 0,
@@ -50,11 +52,15 @@ pub const Voice = struct {
     pub fn create(rt: *Runtime, cfg: Config) !*Voice {
         const gpa = rt.gpa;
         const v = try gpa.create(Voice);
+        const ws_acc = try gpa.alloc(u8, 256 * 1024);
+        const ws_msg = try gpa.alloc(u8, 256 * 1024);
         v.* = .{
             .rt = rt,
             .cfg = cfg,
             .mic = try mac.Mic.init(gpa, 10),
-            .ws = net.WebSocket.init(&rt.net, try gpa.alloc(u8, 256 * 1024), try gpa.alloc(u8, 256 * 1024)),
+            .ws = net.WebSocket.init(&rt.net, ws_acc, ws_msg),
+            .ws_acc = ws_acc,
+            .ws_msg = ws_msg,
             .wbuf = try gpa.alloc(u8, 64 * 1024),
             .preroll = try gpa.alloc(u8, 24000 * 2 * cfg.preroll_ms / 1000),
         };
@@ -64,19 +70,36 @@ pub const Voice = struct {
     pub fn start(v: *Voice) !void {
         if (v.running.load(.acquire)) return;
         if (!v.cfg.external_audio) try v.mic.start();
+        errdefer if (!v.cfg.external_audio) v.mic.stop();
         v.running.store(true, .release);
-        v.thread = try sync.spawn(loop, .{v});
+        v.thread = sync.spawn(loop, .{v}) catch |e| {
+            v.running.store(false, .release);
+            return e;
+        };
         v.rt.voice = v;
+        v.rt.setVoiceActive(true);
     }
 
     pub fn stop(v: *Voice) void {
-        if (!v.running.load(.acquire)) return;
-        v.running.store(false, .release);
-        if (v.thread) |t| t.join();
-        v.thread = null;
+        if (v.running.swap(false, .acq_rel)) {
+            if (v.thread) |t| t.join();
+            v.thread = null;
+        }
         v.mic.stop();
         v.ws.close();
-        v.rt.voice = null;
+        if (v.rt.voice == v) v.rt.voice = null;
+        v.rt.setVoiceActive(false);
+    }
+
+    pub fn destroy(v: *Voice) void {
+        const gpa = v.rt.gpa;
+        v.stop();
+        if (@hasField(@TypeOf(v.mic), "ring")) gpa.free(v.mic.ring);
+        gpa.free(v.ws_acc);
+        gpa.free(v.ws_msg);
+        gpa.free(v.wbuf);
+        gpa.free(v.preroll);
+        gpa.destroy(v);
     }
 
     /// PCM16 mono 24 kHz from the host (the app's voice-processing I/O). Real-time safe: copies into a ring.

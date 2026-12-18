@@ -4,13 +4,24 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+### Added
+
+- Authoritative, platform-independent task lifecycle (`core/src/task_lifecycle.zig`) with correlated task, child-operation and confirmation identities, monotonic state revisions, capability derivation and a single-terminal-outcome guarantee (`done`, `unverified`, `failed`, `stopped`).
+- Dual-lane priority inbox (`PriorityInbox`) protecting critical control transitions (`stop`, `pause`, `resume`, confirmations, takeover, submit) against data/frame queue saturation, plus coherent thread-safe runtime snapshots and explicit admission results.
+- Additive C ABI 1 runtime extensions (`odr_snapshot`, `odr_submit_v2`, `odr_pause`, `odr_resume_v2`, `odr_stop_v2`, `odr_confirm_v2`, `odr_safety_answer_v2`, `odr_next_event_v2`) and lifecycle status fields in `moonwake_status`.
+
 ### Changed
 
 - The macOS floating bar uses system controls throughout: plain Liquid Glass that follows the light or dark appearance instead of a fixed cyan tint, glass bezel buttons (`NSBezelStyleGlass`, circular border, primary tint for Stop) for the microphone, Stop and the corner pause control, and the system spinner as the activity indicator. The narration bubble is system glass instead of forced white, without the drawn cursor marker. Earlier releases than macOS 26 fall back to borderless symbol buttons on a blur.
+- The macOS floating HUD now renders exclusively from the runtime's authoritative snapshot and capabilities (`mac_hud_model.zig`), separating microphone state, transient notifications and terminal outcomes.
 
 ### Fixed
 
+- Automatic local commands and procedures no longer leave tasks orphaned without a terminal `finished` outcome, and escalation preserves the parent task identity.
+- Stop is now authoritative across workers, queued actions, procedure replay steps, confirmation dialogs and provider requests (`link_current_req` invalidation); cancelled work never adopts a newer generation and stale completions or cross-task confirmations are rejected before mutation or dispatch.
+- Eliminated unsafe `busy()` reads, orphaned `pause_pending`/`takeover_pending` flags, non-expiring conversations (`last_finish_ns`), dangling `Voice` pointers across runtime recreation, and unjoined takeover tap threads on teardown.
 - The macOS floating prompt could not be typed into: voice mode hid the text field and the bar never took keyboard focus. The field is now always editable, the bar takes focus when it opens, and voice status shows as the field's placeholder.
+- Fixed macOS floating bar control overlap between the prompt field and microphone button while Stop is shown, transparent `drop_gap` click interception, `Hide Moonwake` invoking Stop, missing Stop button during paused/confirmation states, and terminal-state spinner leaks.
 
 ## [0.0.1.rc-04] — Preview
 

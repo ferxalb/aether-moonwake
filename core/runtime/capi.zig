@@ -214,13 +214,16 @@ export fn odr_voice_start(h: ?*Handle, external: u32) i32 {
     const x = h orelse return -1;
     if (x.rt.voice != null) return 0;
     const v = Voice.create(x.rt, .{ .external_audio = external != 0 }) catch return -2;
-    v.start() catch return -3;
+    v.start() catch {
+        v.destroy();
+        return -3;
+    };
     return 0;
 }
 
 export fn odr_voice_stop(h: ?*Handle) void {
     const x = h orelse return;
-    if (x.rt.voice) |v| v.stop();
+    if (x.rt.voice) |v| v.destroy();
 }
 
 /// Real-time safe (copies into a lock-free ring).
@@ -257,7 +260,159 @@ export fn odr_key_stored() u32 {
     return @intFromBool(mac.keychainLoad("openai_api_key", &b) != null);
 }
 
+// ============================================================================================ additive ABI v1 lifecycle
+
+pub const AdmitResultC = extern struct {
+    struct_size: u32 = @sizeOf(AdmitResultC),
+    abi_version: u32 = odr_abi_version,
+    status: u32 = 0,
+    gen: u32 = 0,
+    task_id: u64 = 0,
+    revision: u64 = 0,
+};
+
+pub const LifecycleSnapshotC = extern struct {
+    struct_size: u32 = @sizeOf(LifecycleSnapshotC),
+    abi_version: u32 = odr_abi_version,
+    task_id: u64 = 0,
+    revision: u64 = 0,
+    gen: u32 = 0,
+    kind: u32 = 0,
+    phase: u32 = 0,
+    outcome: u32 = 0,
+    pause_reason: u32 = 0,
+    capabilities: u32 = 0,
+    confirm_id: u64 = 0,
+    confirm_kind: u32 = 0,
+    voice_active: u32 = 0,
+    confirm_action_id: u64 = 0,
+    started_ns: u64 = 0,
+    finished_ns: u64 = 0,
+    summary_len: u32 = 0,
+    confirm_text_len: u32 = 0,
+    summary: [256]u8 = @splat(0),
+    confirm_text: [512]u8 = @splat(0),
+};
+
+pub const EventV2 = extern struct {
+    struct_size: u32 = @sizeOf(EventV2),
+    abi_version: u32 = odr_abi_version,
+    kind: u32 = 0,
+    len: u32 = 0,
+    id: u64 = 0,
+    t_ns: u64 = 0,
+    task_id: u64 = 0,
+    op_id: u64 = 0,
+    revision: u64 = 0,
+    gen: u32 = 0,
+    outcome: u32 = 0,
+    text: [1024]u8 = @splat(0),
+};
+
+fn writeAdmit(out: ?*AdmitResultC, r: rtm.AdmitResult) i32 {
+    const o = out orelse return 0;
+    if (o.struct_size < @sizeOf(AdmitResultC) or o.abi_version != odr_abi_version) return -2;
+    o.status = @backingInt(r.status);
+    o.gen = r.gen;
+    o.task_id = r.task_id;
+    o.revision = r.revision;
+    return 0;
+}
+
+export fn odr_snapshot(h: ?*Handle, out: ?*LifecycleSnapshotC) i32 {
+    const x = h orelse return -1;
+    const o = out orelse return -1;
+    if (o.struct_size < @sizeOf(LifecycleSnapshotC) or o.abi_version != odr_abi_version) return -2;
+    const s = x.rt.snapshot();
+    o.task_id = s.task_id;
+    o.revision = s.revision;
+    o.gen = s.gen;
+    o.kind = @backingInt(s.kind);
+    o.phase = @backingInt(s.phase);
+    o.outcome = @backingInt(s.outcome);
+    o.pause_reason = @backingInt(s.pause_reason);
+    o.capabilities = @bitCast(s.caps);
+    o.confirm_id = s.confirm_id;
+    o.confirm_kind = @backingInt(s.confirm_kind);
+    o.voice_active = @intFromBool(s.voice_active);
+    o.confirm_action_id = s.confirm_action_id;
+    o.started_ns = s.started_ns;
+    o.finished_ns = s.finished_ns;
+    o.summary_len = s.summary_len;
+    o.confirm_text_len = s.confirm_text_len;
+    @memcpy(o.summary[0..s.summary_len], s.summary[0..s.summary_len]);
+    @memcpy(o.confirm_text[0..s.confirm_text_len], s.confirm_text[0..s.confirm_text_len]);
+    return 0;
+}
+
+export fn odr_submit_v2(h: ?*Handle, text: ?[*]const u8, len: usize, mode: u32, out: ?*AdmitResultC) i32 {
+    const x = h orelse return -1;
+    const p = text orelse return -1;
+    if (out) |o| if (o.struct_size < @sizeOf(AdmitResultC) or o.abi_version != odr_abi_version) return -2;
+    const r = x.rt.submitWithResult(p[0..len], switch (mode) {
+        1 => .task,
+        2 => .local,
+        else => .auto,
+    });
+    return writeAdmit(out, r);
+}
+
+export fn odr_pause(h: ?*Handle, out: ?*AdmitResultC) i32 {
+    const x = h orelse return -1;
+    return writeAdmit(out, x.rt.pauseWithResult());
+}
+
+export fn odr_resume_v2(h: ?*Handle, out: ?*AdmitResultC) i32 {
+    const x = h orelse return -1;
+    return writeAdmit(out, x.rt.resumeWithResult());
+}
+
+export fn odr_stop_v2(h: ?*Handle, out: ?*AdmitResultC) i32 {
+    const x = h orelse return -1;
+    return writeAdmit(out, x.rt.stopWithResult());
+}
+
+export fn odr_confirm_v2(h: ?*Handle, task_id: u64, confirm_id: u64, action_id: u64, approved: u32, out: ?*AdmitResultC) i32 {
+    const x = h orelse return -1;
+    return writeAdmit(out, x.rt.confirmWithResult(task_id, confirm_id, action_id, approved != 0));
+}
+
+export fn odr_safety_answer_v2(h: ?*Handle, task_id: u64, confirm_id: u64, approved: u32, out: ?*AdmitResultC) i32 {
+    const x = h orelse return -1;
+    return writeAdmit(out, x.rt.safetyAnswerWithResult(task_id, confirm_id, approved != 0));
+}
+
+export fn odr_next_event_v2(h: ?*Handle, timeout_ms: i32, out: ?*EventV2) i32 {
+    const x = h orelse return 0;
+    const o = out orelse return 0;
+    if (o.struct_size < @sizeOf(EventV2) or o.abi_version != odr_abi_version) return -2;
+    const deadline: u64 = if (timeout_ms < 0) std.math.maxInt(u64) else sync.now() + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    var ev: rtm.Event = undefined;
+    if (!x.rt.nextEvent(deadline, &ev)) return 0;
+    o.kind = @backingInt(ev.kind);
+    o.len = ev.len;
+    o.id = ev.id;
+    o.t_ns = ev.t_ns;
+    o.task_id = ev.task_id;
+    o.op_id = ev.op_id;
+    o.revision = ev.revision;
+    o.gen = ev.gen;
+    o.outcome = ev.outcome;
+    @memcpy(o.text[0..ev.len], ev.text[0..ev.len]);
+    return 1;
+}
+
 comptime {
+    // Machine-verified agreement with include/moonwake.h
+    std.debug.assert(@sizeOf(AdmitResultC) == 32);
+    std.debug.assert(@offsetOf(AdmitResultC, "task_id") == 16);
+    std.debug.assert(@sizeOf(LifecycleSnapshotC) == 864);
+    std.debug.assert(@offsetOf(LifecycleSnapshotC, "capabilities") == 44);
+    std.debug.assert(@offsetOf(LifecycleSnapshotC, "summary") == 96);
+    std.debug.assert(@offsetOf(LifecycleSnapshotC, "confirm_text") == 352);
+    std.debug.assert(@sizeOf(EventV2) == 1088);
+    std.debug.assert(@offsetOf(EventV2, "task_id") == 32);
+    std.debug.assert(@offsetOf(EventV2, "text") == 64);
     // The core's C ABI is part of this library too (one engine implementation).
     _ = moonwake;
 }

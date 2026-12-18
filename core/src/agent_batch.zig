@@ -193,6 +193,7 @@ pub fn addNote(a: *Agent, prefix: []const u8, text: []const u8) void {
 }
 
 pub fn finish(a: *Agent, o: Outcome) void {
+    if (a.phase == .idle) return;
     a.phase = .idle;
     a.outcome = o;
     a.deadline = std.math.maxInt(u64);

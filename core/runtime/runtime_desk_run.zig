@@ -104,13 +104,19 @@ pub fn deskProc(rt: *Runtime, rest: []const u8, out: []u8) []const u8 {
 }
 
 pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
+    return deskRunWithGen(rt, arg, out, moonwake.moonwake_current_gen(rt.engine));
+}
+
+pub fn deskRunWithGen(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u32) []const u8 {
     rt.desk_op_mu.lock();
     defer rt.desk_op_mu.unlock();
     const P = moonwake.procedure;
     var w = moonwake.resolve.BufWriter{ .buf = out };
     var it = std.mem.tokenizeAny(u8, arg, " \t");
     const name = it.next() orelse return "usage: proc run <name> [k=v ...]";
+    if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) return "stopped";
     _ = rt.deskRefresh(1500);
+    if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) return "stopped";
     rt.desk_mu.lock();
     const s = rt.desk_s;
     const d = s.desk;
@@ -142,8 +148,17 @@ pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
     rt.desk_mu.unlock();
     var steps: u32 = 0;
     var result: ?P.Fail = null;
+    var cancelled = false;
     while (true) {
+        if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
+            cancelled = true;
+            break;
+        }
         _ = rt.deskRefresh(1500);
+        if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
+            cancelled = true;
+            break;
+        }
         var act: P.Act = undefined;
         var id: u64 = 0;
         var lab: [64]u8 = undefined;
@@ -177,7 +192,11 @@ pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
             .scroll => .scroll,
         };
         const step_arg: u32 = if (kind == .scroll) @as(u16, @bitCast(act.scroll_dy)) else act.key;
-        const ok = rt.deskStep(kind, id, lab[0..lab_len], txt[0..txt_len], step_arg, act.force_confirm) == .done;
+        const ok = rt.deskStepWithGen(kind, id, lab[0..lab_len], txt[0..txt_len], step_arg, act.force_confirm, expected_gen) == .done;
+        if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
+            cancelled = true;
+            break;
+        }
         rt.desk_mu.lock();
         const bad = s.run.executed(sync.now(), ok, 1500 * std.time.ns_per_ms);
         rt.desk_mu.unlock();
@@ -186,6 +205,10 @@ pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
             break;
         }
         while (true) {
+            if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
+                cancelled = true;
+                break;
+            }
             _ = rt.deskRefresh(1500);
             rt.desk_mu.lock();
             const v = s.run.poll(d, sync.now());
@@ -197,11 +220,15 @@ pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
             }
             sync.sleepNs(20 * std.time.ns_per_ms);
         }
-        if (result != null) break;
+        if (cancelled or result != null) break;
         steps += 1;
     }
     rt.desk_mu.lock();
     defer rt.desk_mu.unlock();
+    if (cancelled) {
+        s.run.active = false;
+        return "stopped";
+    }
     const ok = result == null;
     s.run.conclude(&s.store, idx, ok);
     if (ok) s.n.proc_ok += 1 else s.n.proc_refused += 1;

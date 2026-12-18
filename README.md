@@ -50,6 +50,7 @@ To try the same calculation on your own desktop, follow the [CLI walkthrough](ex
 1. **Find the target.** Moonwake builds a live map of windows and controls. It refuses to choose between equally good matches and rejects stale references.
 2. **Act in the background.** Moonwake prefers accessibility actions and asks before taking foreground control. Interacting with the target window cancels pending actions.
 3. **Check the result.** `Done.` means Moonwake observed a screen or accessibility change. `Unverified` means it sent input but saw no change. Check the outcome before retrying.
+4. **Authoritative task lifecycle.** Every accepted task, child operation and confirmation carries a correlated identity, cancellation generation and monotonic revision in the sans-I/O core (`task_lifecycle.zig`), guaranteeing exactly one terminal outcome (`done`, `unverified`, `failed` or `stopped`). Critical controls (`stop`, `pause`, `resume`, confirmations, takeover) travel on a dedicated priority inbox lane so frame or event traffic cannot drop them, and thread-safe snapshots (`odr_snapshot`) drive the CLI, MCP, C ABI and macOS UI.
 
 [Explore the architecture](docs/reference.md#architecture) for details on the Zig core, platform workers, cancellation and screenshot redaction.
 

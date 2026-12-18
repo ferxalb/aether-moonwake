@@ -1,4 +1,5 @@
 //! Live macOS floating session controller: bridges Runtime, native Voice, HUD and Quick Settings.
+//! Renders exclusively from the runtime's authoritative `Snapshot` + independent microphone state.
 const std = @import("std");
 const moonwake = @import("moonwake");
 const rtm = @import("runtime.zig");
@@ -8,16 +9,12 @@ const sync = @import("sync.zig");
 const objc = @import("mac_objc.zig");
 const prefs = @import("model_preferences.zig");
 const hud = @import("mac_float_hud.zig");
+const model = @import("mac_hud_model.zig");
 const a11y = @import("mac_a11y.zig");
 const settings = @import("mac_settings_panel.zig");
 const Voice = @import("voice.zig").Voice;
 
-/// `finished` event outcomes (`Event.id`).
-const outcome_done: u64 = @backingInt(moonwake.agent.Outcome.done);
-const outcome_failed: u64 = @backingInt(moonwake.agent.Outcome.failed);
-
 const Id = objc.Id;
-const Z = objc.Z;
 
 pub const OnUiSync = *const fn () void;
 
@@ -32,6 +29,9 @@ const Session = struct {
     bubble_hide_ns: u64 = 0,
     on_ui_sync: ?OnUiSync = null,
     pending_launch: bool = false,
+    last_rev: u64 = 0,
+    partial_buf: [256]u8 = @splat(0),
+    partial_len: u16 = 0,
 };
 
 var sess: Session = .{};
@@ -44,6 +44,7 @@ pub fn init(on_ui_sync: ?OnUiSync) bool {
         .on_toggle_mic = onToggleMic,
         .on_open_settings = onOpenSettings,
         .on_stop = onStop,
+        .on_hide = stopAndHide,
         .on_pause_resume = onPauseResume,
     });
     if (!ok) return false;
@@ -73,21 +74,20 @@ pub fn startFloating(forced_mode: ?hud.Mode) void {
     }
     if (!ensureRuntime()) {
         hud.show(.prompt, false);
-        hud.setState(.err, "Cannot start runtime");
+        hud.applyViewModel(.{ .bar_tint = .failed, .placeholder = "Cannot start runtime", .a11y_status = "Failed", .mic_visual = .unavailable });
         return;
     }
     sess.has_mic = mac_mic.hasInputDevice();
     const want_voice = if (forced_mode) |m| m == .voice else true;
     if (want_voice and sess.has_mic and startVoice()) {
         hud.show(.voice, true);
-        hud.setState(.listening, "Listening…");
     } else {
         stopVoice();
         const mic_usable = sess.has_mic and !want_voice;
         hud.show(.prompt, mic_usable);
-        hud.setState(.idle, if (sess.has_mic) "Ready" else "No mic — type here");
     }
     hud.refreshBadge();
+    syncFromRuntime();
     startTimer();
     notifyUiSync();
 }
@@ -103,7 +103,7 @@ pub fn applyChoice(choice: prefs.Choice) void {
 
 pub fn stopAndHide() void {
     stopVoice();
-    if (sess.rt) |rt| rt.stop();
+    if (sess.rt) |rt| _ = rt.stopWithResult();
     stopTimer();
     hud.hide();
     notifyUiSync();
@@ -141,15 +141,23 @@ fn ensureRuntime() bool {
         .background_first = true,
     }) catch return false;
     sess.rt = rt;
+    sess.last_rev = 0;
     return true;
 }
 
 fn destroyRuntime() void {
-    stopVoice();
+    // Destroy Voice BEFORE Runtime so Voice never retains a dangling Runtime pointer across recreations.
+    if (sess.voice) |v| {
+        v.destroy();
+        sess.voice = null;
+    }
+    sess.voice_on = false;
+    sess.partial_len = 0;
     if (sess.rt) |rt| {
         rt.destroy();
         sess.rt = null;
     }
+    sess.last_rev = 0;
 }
 
 fn loadKey(buf: *[256]u8) ?[]const u8 {
@@ -169,6 +177,8 @@ fn startVoice() bool {
         break :blk created;
     };
     v.start() catch {
+        v.destroy();
+        sess.voice = null;
         sess.has_mic = false;
         return false;
     };
@@ -181,6 +191,7 @@ fn stopVoice() void {
         if (sess.voice_on) v.stop();
         sess.voice_on = false;
     }
+    sess.partial_len = 0;
 }
 
 fn startTimer() void {
@@ -197,6 +208,20 @@ fn stopTimer() void {
 
 fn notifyUiSync() void {
     if (sess.on_ui_sync) |cb| cb();
+}
+
+fn syncFromRuntime() void {
+    const rt = sess.rt orelse return;
+    const snap = rt.snapshot();
+    const mic: model.MicState = .{
+        .has_mic = sess.has_mic,
+        .voice_on = sess.voice_on,
+        .partial_text = sess.partial_buf[0..sess.partial_len],
+    };
+    const vm = model.project(&snap, mic, hud.isVisible(), sess.last_rev);
+    sess.last_rev = snap.revision;
+    hud.applyViewModel(vm);
+    if (vm.announcement.len > 0) a11y.announce(vm.announcement);
 }
 
 // ------------------------------------------------------------------------------------------------ callbacks
@@ -222,33 +247,34 @@ fn onSettingsChanged() void {
 fn onSubmit(text: []const u8) void {
     if (!ensureRuntime()) return;
     const rt = sess.rt orelse return;
-    rt.submit(text, .auto);
-    hud.setState(.working, "Working…");
-    hud.showBubble(text, null, null);
-    sess.bubble_hide_ns = 0;
+    sess.partial_len = 0;
+    const r = rt.submitWithResult(text, .auto);
+    if (r.status == .accepted) {
+        hud.showBubble(text, null, null);
+        sess.bubble_hide_ns = 0;
+    } else {
+        hud.showBubble("Unable to submit command right now.", null, null);
+        sess.bubble_hide_ns = sync.now() + 3 * std.time.ns_per_s;
+    }
+    syncFromRuntime();
 }
 
-fn onToggleMode() void {
-    if (hud.currentMode() == .voice) {
+fn onToggleMic() void {
+    if (sess.voice_on) {
         stopVoice();
         hud.setMode(.prompt, sess.has_mic);
-        hud.setState(.idle, "Ready");
     } else {
         sess.has_mic = mac_mic.hasInputDevice();
         if (sess.has_mic and startVoice()) {
             hud.setMode(.voice, true);
-            hud.setState(.listening, "Listening…");
         } else {
             hud.setMode(.prompt, false);
             hud.showBubble("No microphone detected — type your request in the floating bar.", null, null);
             sess.bubble_hide_ns = sync.now() + 3 * std.time.ns_per_s;
         }
     }
+    syncFromRuntime();
     notifyUiSync();
-}
-
-fn onToggleMic() void {
-    onToggleMode();
 }
 
 fn onOpenSettings() void {
@@ -257,11 +283,11 @@ fn onOpenSettings() void {
 
 fn onStop() void {
     if (sess.rt) |rt| {
-        if (rt.busy()) {
-            rt.stop();
-            hud.setState(if (sess.voice_on) .listening else .idle, if (sess.voice_on) "Listening…" else "Stopped");
-            hud.showBubble("Stopped.", null, null);
+        if (rt.snapshot().caps.can_stop) {
+            _ = rt.stopWithResult();
+            hud.showBubble("Stopping…", null, null);
             sess.bubble_hide_ns = sync.now() + 2 * std.time.ns_per_s;
+            syncFromRuntime();
             return;
         }
     }
@@ -270,14 +296,13 @@ fn onStop() void {
 
 fn onPauseResume() void {
     const rt = sess.rt orelse return;
-    switch (hud.cornerKind()) {
-        .pausable => rt.pause(),
-        .resumable => {
-            rt.resumeTask();
-            hud.setState(.working, "Resuming…");
-        },
-        .hidden => {},
+    const caps = rt.snapshot().caps;
+    if (caps.can_pause) {
+        _ = rt.pauseWithResult();
+    } else if (caps.can_resume) {
+        _ = rt.resumeWithResult();
     }
+    syncFromRuntime();
 }
 
 fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
@@ -293,6 +318,8 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     while (drained < 16 and rt.nextEvent(0, &ev)) : (drained += 1) {
         handleEvent(rt, &ev);
     }
+    // Always sync controls, spinner, tint and capabilities from the authoritative runtime snapshot.
+    syncFromRuntime();
 
     if (sess.bubble_hide_ns != 0 and sync.now() >= sess.bubble_hide_ns) {
         sess.bubble_hide_ns = 0;
@@ -300,6 +327,7 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     }
 }
 
+/// Handles transient narration bubbles and partial transcripts only; never mutates task visual state directly.
 fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
     const text = ev.textSlice();
     const cs = rt.cursorState();
@@ -310,51 +338,30 @@ fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
 
     switch (ev.kind) {
         .transcript_partial => {
-            if (text.len > 0) hud.setState(.listening, text);
+            const n = @min(text.len, sess.partial_buf.len);
+            if (n > 0) @memcpy(sess.partial_buf[0..n], text[0..n]);
+            sess.partial_len = @intCast(n);
         },
         .transcript => {
+            sess.partial_len = 0;
             if (text.len > 0) {
-                hud.setState(.working, text);
                 hud.showBubble(text, null, null);
                 sess.bubble_hide_ns = 0;
             }
         },
-        .action, .status, .assistant, .assistant_delta, .local_result => {
+        .action, .status, .assistant, .assistant_delta => {
             if (text.len > 0) {
-                hud.setState(.working, "Control computer");
                 hud.showBubble(text, if (pt) |p| p.x else null, if (pt) |p| p.y else null);
                 sess.bubble_hide_ns = 0;
             }
         },
-        .takeover => {
-            const by_user = ev.id == 1; // paused from the corner control, not by your input
-            hud.setState(.paused, if (by_user) "Paused" else "Paused — you took over");
-            a11y.announce(if (by_user) "Paused." else if (text.len > 0) text else "Moonwake paused. You took over.");
-            if (text.len > 0) hud.showBubble(text, null, null);
-            sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
-        },
-        .warning, .error_ => {
-            // A paused task reports why it paused as a warning; keep the paused state so it can be resumed.
-            if (ev.kind == .error_ or hud.currentState() != .paused) {
-                hud.setState(.err, "Attention needed");
-                a11y.announce(if (text.len > 0) text else "Moonwake needs your attention.");
+        .local_result, .takeover, .warning, .error_, .confirm_request => {
+            if (text.len > 0) {
+                hud.showBubble(text, null, null);
+                sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
             }
-            if (text.len > 0) hud.showBubble(text, null, null);
-            sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
         },
         .finished => {
-            hud.setState(if (sess.voice_on) .listening else .idle, if (sess.voice_on) "Listening…" else "Ready");
-            switch (ev.id) {
-                outcome_done => {
-                    hud.flashSuccess();
-                    a11y.announce(if (text.len > 0) text else "Done.");
-                },
-                outcome_failed => {
-                    hud.setState(.err, "Could not finish");
-                    a11y.announce(if (text.len > 0) text else "Moonwake could not finish the task.");
-                },
-                else => {},
-            }
             if (text.len > 0) {
                 hud.showBubble(text, null, null);
                 sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;

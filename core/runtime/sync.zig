@@ -111,6 +111,88 @@ pub fn Queue(comptime T: type, comptime cap: usize) type {
     };
 }
 
+/// Dual-lane bounded inbox: critical control transitions (`pushControl`) are never starved or dropped
+/// by high-frequency data messages (`push` / `pushData`), and `pop` always drains control before data.
+pub fn PriorityInbox(comptime T: type, comptime ctrl_cap: usize, comptime data_cap: usize) type {
+    return struct {
+        const Self = @This();
+        ctrl: [ctrl_cap]T = undefined,
+        ctrl_head: usize = 0,
+        ctrl_len: usize = 0,
+        data: [data_cap]T = undefined,
+        data_head: usize = 0,
+        data_len: usize = 0,
+        mutex: Mutex = .{},
+        cond: Cond = .{},
+        closed: bool = false,
+        ctrl_dropped: u64 = 0,
+        data_dropped: u64 = 0,
+
+        pub fn pushControl(q: *Self, item: T) bool {
+            q.mutex.lock();
+            defer q.mutex.unlock();
+            if (q.closed or q.ctrl_len == ctrl_cap) {
+                q.ctrl_dropped += 1;
+                return false;
+            }
+            q.ctrl[(q.ctrl_head + q.ctrl_len) % ctrl_cap] = item;
+            q.ctrl_len += 1;
+            q.cond.signal();
+            return true;
+        }
+
+        pub fn push(q: *Self, item: T) bool {
+            q.mutex.lock();
+            defer q.mutex.unlock();
+            if (q.closed or q.data_len == data_cap) {
+                q.data_dropped += 1;
+                return false;
+            }
+            q.data[(q.data_head + q.data_len) % data_cap] = item;
+            q.data_len += 1;
+            q.cond.signal();
+            return true;
+        }
+
+        pub fn pop(q: *Self, deadline_ns: u64) ?T {
+            q.mutex.lock();
+            defer q.mutex.unlock();
+            while (q.ctrl_len == 0 and q.data_len == 0 and !q.closed) {
+                if (deadline_ns == std.math.maxInt(u64)) {
+                    q.cond.wait(&q.mutex);
+                } else {
+                    if (now() >= deadline_ns) return null;
+                    q.cond.waitUntil(&q.mutex, deadline_ns);
+                }
+            }
+            if (q.ctrl_len > 0) {
+                const it = q.ctrl[q.ctrl_head];
+                q.ctrl_head = (q.ctrl_head + 1) % ctrl_cap;
+                q.ctrl_len -= 1;
+                return it;
+            }
+            if (q.data_len > 0) {
+                const it = q.data[q.data_head];
+                q.data_head = (q.data_head + 1) % data_cap;
+                q.data_len -= 1;
+                return it;
+            }
+            return null;
+        }
+
+        pub fn tryPop(q: *Self) ?T {
+            return q.pop(0);
+        }
+
+        pub fn close(q: *Self) void {
+            q.mutex.lock();
+            q.closed = true;
+            q.cond.broadcast();
+            q.mutex.unlock();
+        }
+    };
+}
+
 /// Self-pipe used to wake a thread blocked in poll(2).
 pub const WakePipe = struct {
     r: c.fd_t = -1,
@@ -127,13 +209,22 @@ pub const WakePipe = struct {
     }
 
     pub fn wake(p: *const WakePipe) void {
+        if (p.w < 0) return;
         const b = [1]u8{1};
         _ = c.write(p.w, &b, 1);
     }
 
     pub fn drain(p: *const WakePipe) void {
+        if (p.r < 0) return;
         var buf: [64]u8 = undefined;
         while (c.read(p.r, &buf, buf.len) > 0) {}
+    }
+
+    pub fn close(p: *WakePipe) void {
+        if (p.r >= 0) _ = c.close(p.r);
+        if (p.w >= 0) _ = c.close(p.w);
+        p.r = -1;
+        p.w = -1;
     }
 };
 

@@ -48,6 +48,7 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
         .steer => |req_id| rt.sendSteer(req_id),
         .abandon => |req_id| {
             rt.link_abandoned.store(req_id, .release);
+            _ = rt.link_current_req.cmpxchgStrong(req_id, 0, .acq_rel, .monotonic);
             _ = rt.link_q.push(.{ .kind = .abandon, .req_id = req_id });
             rt.link_wake.wake();
         },
@@ -78,6 +79,7 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
         .finished => |o| {
             rt.last_finish = o;
             rt.cancelPreflight();
+            rt.obs_waiting = false;
             rt.setCapture(0);
             if (!rt.local.active) rt.tap.arm(false);
             rt.bumpStats("steps", rt.agent.step);
@@ -87,13 +89,25 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
                 .stopped => "Task stopped.",
                 .none => "",
             };
-            rt.emitFinished(o, text);
+            const term: moonwake.task_lifecycle.TerminalOutcome = switch (o) {
+                .done => .done,
+                .failed => .failed,
+                .stopped => .stopped,
+                .none => .failed,
+            };
+            _ = rt.finishTracked(rt.tracker.task_id, term, text);
         },
     }
 }
 
 pub fn emitFinished(rt: *Runtime, o: moonwake.agent.Outcome, text: []const u8) void {
-    rt.emit(.finished, @backingInt(o), text);
+    const term: moonwake.task_lifecycle.TerminalOutcome = switch (o) {
+        .done => .done,
+        .failed => .failed,
+        .stopped => .stopped,
+        .none => .failed,
+    };
+    _ = rt.finishTracked(rt.tracker.task_id, term, text);
 }
 
 pub fn sendRequest(rt: *Runtime, req_id: u32) void {
@@ -194,7 +208,13 @@ pub fn runFunction(rt: *Runtime, i: u8) void {
     var sb: [256]u8 = undefined;
     if (std.mem.eql(u8, name, "open_app")) {
         const app = json.str(json.get(args, "name") orelse "\"\"", &sb) orelse "";
-        var j: AuxJob = .{ .kind = .open_app, .fn_index = i, .gen = moonwake.moonwake_current_gen(rt.engine) };
+        var j: AuxJob = .{
+            .kind = .open_app,
+            .fn_index = i,
+            .task_id = rt.tracker.task_id,
+            .op_id = rt.agent.req_id,
+            .gen = rt.agent.gen,
+        };
         const n = @min(app.len, j.text.len);
         @memcpy(j.text[0..n], app[0..n]);
         j.len = @intCast(n);
@@ -273,7 +293,14 @@ pub fn fnResult(rt: *Runtime, now: u64, i: u8, ok: bool, text: []const u8) void 
 
 pub fn trackFnAction(rt: *Runtime, action_id: u64, fn_index: u8, what: u8, pos: u8) void {
     if (rt.n_fn_actions == rt.fn_actions.len) return;
-    rt.fn_actions[rt.n_fn_actions] = .{ .action_id = action_id, .fn_index = fn_index, .what = what, .pos = pos };
+    rt.fn_actions[rt.n_fn_actions] = .{
+        .action_id = action_id,
+        .fn_index = fn_index,
+        .what = what,
+        .pos = pos,
+        .task_id = rt.tracker.task_id,
+        .gen = rt.agent.gen,
+    };
     rt.n_fn_actions += 1;
 }
 
@@ -331,6 +358,8 @@ pub fn queueProposal(rt: *Runtime, p: abi.Propose) void {
     rt.n_pending_props += 1;
     if (!rt.awaiting_preflight) {
         rt.awaiting_preflight = true;
+        rt.preflight_task_id = rt.tracker.task_id;
+        rt.preflight_gen = rt.agent.gen;
         rt.cap_mutex.lock();
         rt.cap_preflight_req +%= 1;
         rt.preflight_seq = rt.cap_preflight_req;

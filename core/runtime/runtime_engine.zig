@@ -86,15 +86,28 @@ pub fn engineCmd(rt: *Runtime, c: *const abi.Command) void {
         abi.Cmd.gen_changed => {
             if (c.u.gen.reason == abi.GenReason.takeover or c.u.gen.reason == abi.GenReason.conflict) {
                 const now = sync.now();
+                const pr: moonwake.task_lifecycle.PauseReason = if (c.u.gen.reason == abi.GenReason.conflict) .conflict else .takeover;
+                const msg = if (c.u.gen.reason == abi.GenReason.conflict) "Paused: conflicting human input on target window." else "You took over.";
                 if (rt.agent.active() and rt.agent.phase != .paused) {
+                    rt.ui_confirm_pending = 0;
+                    rt.obs_waiting = false;
+                    rt.cancelPreflight();
                     rt.agent.takeover(now);
+                    _ = rt.tracker.pause(pr, msg);
                     rt.bumpStats("takeovers", 1);
                     rt.takeover_active = true;
                     rt.setCapture(0);
                     rt.tap.arm(false);
+                    rt.publishSnapshot();
                 }
-                if (rt.local.active) rt.finishLocal(false, "Stopped: you took over.");
-                rt.emit(.takeover, 0, if (c.u.gen.reason == abi.GenReason.conflict) "Paused: conflicting human input on target window." else "You took over.");
+                if (rt.local.active) rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
+                if (rt.proc_active) {
+                    const ptid = rt.proc_task_id;
+                    rt.proc_active = false;
+                    rt.emit(.local_result, 1, "Stopped: you took over.");
+                    _ = rt.finishTracked(ptid, .stopped, "Stopped: you took over.");
+                }
+                rt.emit(.takeover, 0, msg);
             }
         },
         abi.Cmd.ax_resync => rt.requestAx(),
@@ -131,6 +144,7 @@ pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
         if (fa.action_id != id) continue;
         rt.fn_actions[k] = rt.fn_actions[rt.n_fn_actions - 1];
         rt.n_fn_actions -= 1;
+        if (!rt.agent.active() or !rt.tracker.matchesTask(fa.task_id, fa.gen)) return;
         const verified = reason == 0 and detail != abi.EffectDetail.none;
         if (fa.what == 1 and fa.fn_index < rt.press_seqs.len) {
             const seq = &rt.press_seqs[fa.fn_index];
@@ -146,14 +160,16 @@ pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
     }
     if (id >= rt.agent_ids_from) {
         if (rt.local.active and id == rt.local.action_id) {
-            if (reason != 0) {
+            if (reason == abi.RejectReason.cancelled or reason == abi.RejectReason.takeover) {
+                rt.finishLocalOutcome(.stopped, "Stopped.");
+            } else if (reason != 0) {
                 var b: [128]u8 = undefined;
-                rt.finishLocal(false, std.fmt.bufPrint(&b, "Not executed: {s}.", .{rejectName(reason)}) catch "rejected");
+                rt.finishLocalOutcome(.failed, std.fmt.bufPrint(&b, "Not executed: {s}.", .{rejectName(reason)}) catch "rejected");
             } else if (detail == abi.EffectDetail.none) {
                 rt.local.unverified = true;
-                rt.finishLocal(false, "Unverified: dispatched but no observable effect within timeout.");
+                rt.finishLocalOutcome(.unverified, "Unverified: dispatched but no observable effect within timeout.");
             } else {
-                rt.finishLocal(true, "Done.");
+                rt.finishLocalOutcome(.done, "Done.");
             }
         }
         return;
@@ -163,19 +179,43 @@ pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
 }
 
 pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
-    rt.emit(.confirm_request, id, text);
+    const ckind: moonwake.task_lifecycle.ConfirmKind = if (kind == .safety) .safety else .action;
+    const is_desk_step = kind != .safety and rt.local.active and rt.local.desk_internal and rt.local.action_id == id;
+    var tid: u64 = 0;
+    var cid: u64 = 0;
+    var gen: u32 = moonwake.moonwake_current_gen(rt.engine);
+    if (rt.tracker.isActive()) {
+        gen = rt.tracker.gen;
+        cid = rt.tracker.beginConfirm(ckind, id, gen, text) orelse return;
+        tid = rt.tracker.task_id;
+        rt.publishSnapshot();
+        rt.emitCorrelated(.confirm_request, id, tid, cid, rt.tracker.revision, gen, 0, text);
+    } else if (is_desk_step) {
+        gen = rt.local.gen;
+        rt.emitCorrelated(.confirm_request, id, 0, 0, rt.tracker.revision, gen, 0, text);
+    } else {
+        return;
+    }
     switch (rt.opts.confirm) {
         .ui => rt.ui_confirm_pending = id, // the attached UI answers with confirm()/safety
         .deny => {
-            if (kind == .safety) rt.post(.{ .kind = .safety_answer, .flag = false }) else rt.post(.{ .kind = .confirm, .a = id, .flag = false });
+            if (kind == .safety) {
+                _ = rt.postControl(.{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
+            } else {
+                _ = rt.postControl(.{ .kind = .confirm, .a = id, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
+            }
         },
         .dialog => {
-            var j: ConfirmJob = .{ .kind = kind, .id = id };
+            var j: ConfirmJob = .{ .kind = kind, .id = id, .task_id = tid, .confirm_id = cid, .gen = gen };
             const n = @min(text.len, j.text.len);
             @memcpy(j.text[0..n], text[0..n]);
             j.len = @intCast(n);
             if (!rt.confirm_q.push(j)) {
-                if (kind == .safety) rt.post(.{ .kind = .safety_answer, .flag = false }) else rt.post(.{ .kind = .confirm, .a = id, .flag = false });
+                if (kind == .safety) {
+                    _ = rt.postControl(.{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
+                } else {
+                    _ = rt.postControl(.{ .kind = .confirm, .a = id, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
+                }
             }
         },
     }
@@ -183,7 +223,7 @@ pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
 
 /// The app answers a safety-check prompt (confirm mode `ui`).
 pub fn safetyAnswer(rt: *Runtime, approved: bool) void {
-    rt.post(.{ .kind = .safety_answer, .flag = approved });
+    _ = rt.safetyAnswerWithResult(0, 0, approved);
 }
 
 // ---------------------------------------------------------------------------------------- takeover
@@ -191,19 +231,24 @@ pub fn safetyAnswer(rt: *Runtime, approved: bool) void {
 pub fn onTapInput(ctx: ?*anyopaque, ev: mac.TapEvent) void {
     const rt: *Runtime = @ptrCast(@alignCast(ctx.?));
     const emergency = (ev.flags & abi.UserInputFlag.emergency) != 0;
+    var bumped_gen: u32 = 0;
     // Immediate atomic cancel on emergency kill-switch or in legacy (non-background-first) mode.
     // In background-first mode, non-emergency human input is evaluated by the engine's conflict detector
     // so unrelated human activity in another window never causes a false-positive takeover.
     if (emergency or !rt.opts.background_first) {
-        rt.takeover_pending.store(true, .release);
-        _ = moonwake.moonwake_cancel(rt.engine);
+        bumped_gen = moonwake.moonwake_cancel(rt.engine);
+        rt.takeover_target_gen.store(bumped_gen, .release);
         rt.tap.arm(false);
     }
-    _ = rt.inbox.push(.{ .kind = .user_input, .tap_ev = ev });
+    if (!rt.inbox.pushControl(.{ .kind = .user_input, .tap_ev = ev, .gen = bumped_gen }) and bumped_gen != 0) {
+        _ = rt.takeover_target_gen.cmpxchgStrong(bumped_gen, 0, .acq_rel, .monotonic);
+    }
 }
 
-pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent) void {
-    defer rt.takeover_pending.store(false, .release);
+pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped_gen: u32) void {
+    defer if (bumped_gen != 0) {
+        _ = rt.takeover_target_gen.cmpxchgStrong(bumped_gen, 0, .acq_rel, .monotonic);
+    };
     const before_gen = moonwake.moonwake_current_gen(rt.engine);
     rt.feedOne(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
         .flags = ev.flags,
@@ -214,15 +259,17 @@ pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent) void {
     } } });
     const after_gen = moonwake.moonwake_current_gen(rt.engine);
     // Only cancel preflight / pause if the engine's conflict detector actually triggered a takeover/conflict.
-    if (!rt.opts.background_first or after_gen != before_gen) {
+    if (!rt.opts.background_first or after_gen != before_gen or bumped_gen != 0) {
         rt.cancelPreflight();
         if (!rt.opts.background_first and rt.agent.active() and rt.agent.phase != .paused) {
             rt.agent.takeover(sync.now());
+            _ = rt.tracker.pause(.takeover, "You took over.");
             rt.bumpStats("takeovers", 1);
             rt.takeover_active = true;
             rt.setCapture(0);
+            rt.publishSnapshot();
         }
-        if (!rt.opts.background_first and rt.local.active) rt.finishLocal(false, "Stopped: you took over.");
+        if (!rt.opts.background_first and rt.local.active) rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
     }
 }
 

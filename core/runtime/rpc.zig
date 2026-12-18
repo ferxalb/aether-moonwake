@@ -54,14 +54,17 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         drain(rt);
         // A running task is corrected (auto); otherwise the instruction always goes to the model, even when it
         // happens to parse as a local command ("type hello" is a goal here, not a keystroke request).
-        rt.submit(instr, if (new_task or !rt.busy()) .task else .auto);
-        return waitFinished(rt, @intCast(@max(wait_s, 1)), w, progress, false);
+        const mode: rtm.SubmitMode = if (new_task or !rt.busy()) .task else .auto;
+        const admit = rt.submitWithResult(instr, mode);
+        if (admit.status != .accepted) return textResult(w, "task rejected (runtime busy or not running)", true);
+        return waitFinished(rt, @intCast(@max(wait_s, 1)), w, progress, false, if (mode == .task) admit.task_id else 0);
     }
     if (std.mem.eql(u8, name, "moonwake_local")) {
         const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
         drain(rt);
-        rt.submit(cmd, .local);
-        return waitFinished(rt, 10, w, progress, true);
+        const admit = rt.submitWithResult(cmd, .local);
+        if (admit.status != .accepted) return textResult(w, "command rejected", true);
+        return waitFinished(rt, 10, w, progress, true, admit.task_id);
     }
     if (std.mem.eql(u8, name, "moonwake_desk")) {
         const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
@@ -79,7 +82,7 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         if (std.mem.startsWith(u8, cmd, "proc ") and !std.mem.startsWith(u8, cmd, "proc list") and !std.mem.startsWith(u8, cmd, "proc info") and !std.mem.startsWith(u8, cmd, "proc drop")) {
             drain(rt);
             const res = rt.deskProc(cmd[5..], img_buf[0..@min(img_buf.len, 4096)]);
-            return textResult(w, res, std.mem.startsWith(u8, res, "refused") or std.mem.startsWith(u8, res, "failed") or std.mem.startsWith(u8, res, "usage") or std.mem.startsWith(u8, res, "unknown") or std.mem.startsWith(u8, res, "cannot") or std.mem.startsWith(u8, res, "bad"));
+            return textResult(w, res, std.mem.startsWith(u8, res, "refused") or std.mem.startsWith(u8, res, "failed") or std.mem.startsWith(u8, res, "usage") or std.mem.startsWith(u8, res, "unknown") or std.mem.startsWith(u8, res, "cannot") or std.mem.startsWith(u8, res, "bad") or std.mem.eql(u8, res, "stopped"));
         }
         if (refresh) _ = rt.deskRefresh(1500);
         const out = img_buf[0..@min(img_buf.len, 64 * 1024)];
@@ -100,19 +103,19 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         return true;
     }
     if (std.mem.eql(u8, name, "moonwake_cancel")) {
-        rt.cancel();
+        _ = rt.stopWithResult();
         return textResult(w, "cancelled", false);
     }
     if (std.mem.eql(u8, name, "moonwake_pause")) {
-        rt.pause();
-        return textResult(w, "paused", false);
+        const r = rt.pauseWithResult();
+        return textResult(w, if (r.status == .accepted) "paused" else "not pausable", r.status != .accepted);
     }
     if (std.mem.eql(u8, name, "moonwake_resume")) {
-        rt.resumeTask();
-        return textResult(w, "resume requested", false);
+        const r = rt.resumeWithResult();
+        return textResult(w, if (r.status == .accepted) "resume requested" else "not paused", r.status != .accepted);
     }
     if (std.mem.eql(u8, name, "moonwake_status")) {
-        var sb: [1024]u8 = undefined;
+        var sb: [1536]u8 = undefined;
         return textResult(w, statusText(rt, &sb), false);
     }
     return textResult(w, "unknown tool", true);
@@ -121,22 +124,31 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
 pub fn statusText(rt: *Runtime, buf: []u8) []const u8 {
     const s = rt.statsSnapshot();
     const e = rt.engineStats();
-    return std.fmt.bufPrint(buf,
-        \\{{"tasks":{d},"requests":{d},"steps":{d},"actions_posted":{d},"actions_rejected":{d},"actions_stale":{d},"takeovers":{d},"observations":{d},"tokens_in":{d},"tokens_cached":{d},"tokens_out":{d},"last_first_event_ms":{d:.1},"last_first_action_ms":{d:.1},"last_settle_ms":{d:.1},"last_screenshot_bytes":{d},"transport":"{s}","ws_connects":{d},"engine_gen":{d},"engine_elements":{d},"busy":{},"capture":"{s}","frames_redacted":{d},"injection_taints":{d},"map_deltas":{d},"map_bytes_saved":{d},"rungs":{{"accessibility":{d},"window":{d},"foreground":{d}}}}}
+    const snap = rt.snapshot();
+    var w = json.Writer.init(buf);
+    w.print(
+        \\{{"tasks":{d},"requests":{d},"steps":{d},"actions_posted":{d},"actions_rejected":{d},"actions_stale":{d},"takeovers":{d},"observations":{d},"tokens_in":{d},"tokens_cached":{d},"tokens_out":{d},"last_first_event_ms":{d:.1},"last_first_action_ms":{d:.1},"last_settle_ms":{d:.1},"last_screenshot_bytes":{d},"transport":"{s}","ws_connects":{d},"engine_gen":{d},"engine_elements":{d},"busy":{},
     , .{
-        s.tasks,                                       s.requests,                                   s.steps,            s.actions_posted,
-        s.actions_rejected,                            s.actions_stale,                              s.takeovers,        s.observations,
-        s.tokens_in,                                   s.tokens_cached,                              s.tokens_out,       @as(f64, @floatFromInt(s.last_ttfe_ns)) / 1e6,
+        s.tasks,                                       s.requests,                                   s.steps,          s.actions_posted,
+        s.actions_rejected,                            s.actions_stale,                              s.takeovers,      s.observations,
+        s.tokens_in,                                   s.tokens_cached,                              s.tokens_out,     @as(f64, @floatFromInt(s.last_ttfe_ns)) / 1e6,
         @as(f64, @floatFromInt(s.last_ttfa_ns)) / 1e6, @as(f64, @floatFromInt(s.last_obs_ns)) / 1e6, s.last_obs_bytes,
         switch (s.transport) {
             1 => "websocket",
             2 => "http",
             else => "none",
         },
-        s.ws_connects,                                 e.gen,                                        e.elements,         rt.busy(),
-        rt.cap.backendName(),                          s.frames_redacted,                            s.injection_taints, s.map_deltas,
-        s.map_bytes_saved,                             s.rung_ax,                                    s.rung_window,      s.rung_foreground,
-    }) catch "{}";
+        s.ws_connects,                                 e.gen,                                        e.elements,       snap.caps.is_active,
+    });
+    w.print(
+        \\"task_id":{d},"task_phase":"{s}","task_revision":{d},"can_stop":{},"can_pause":{},"can_resume":{},"needs_confirm":{},"capture":"{s}","frames_redacted":{d},"injection_taints":{d},"map_deltas":{d},"map_bytes_saved":{d},"rungs":{{"accessibility":{d},"window":{d},"foreground":{d}}}}}
+    , .{
+        snap.task_id,        @tagName(snap.phase), snap.revision,           snap.caps.can_stop,
+        snap.caps.can_pause, snap.caps.can_resume, snap.caps.needs_confirm, rt.cap.backendName(),
+        s.frames_redacted,   s.injection_taints,   s.map_deltas,            s.map_bytes_saved,
+        s.rung_ax,           s.rung_window,        s.rung_foreground,
+    });
+    return if (w.ok()) w.slice() else "{}";
 }
 
 fn drain(rt: *Runtime) void {
@@ -151,9 +163,9 @@ fn textResult(w: *json.Writer, text: []const u8, is_error: bool) bool {
     return !is_error;
 }
 
-/// Collects events until the task (or local command) finishes or `wait_s` elapses. The summary lists the actions
-/// taken and the final message.
-fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, local: bool) bool {
+/// Collects events until the task (or local command) finishes or `wait_s` elapses. Filters terminal events
+/// by `expected_task_id` when non-zero so stale completions from prior tasks cannot terminate the wait.
+fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, local: bool, expected_task_id: u64) bool {
     const deadline = sync.now() + wait_s * std.time.ns_per_s;
     var log_buf: [16 * 1024]u8 = undefined;
     var log = json.Writer.init(&log_buf);
@@ -176,7 +188,8 @@ fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, l
             },
             else => {},
         }
-        if (ev.kind == .finished or (local and ev.kind == .local_result)) {
+        const task_matches = expected_task_id == 0 or ev.task_id == 0 or ev.task_id == expected_task_id;
+        if (task_matches and (ev.kind == .finished or (local and ev.kind == .local_result))) {
             final_len = @min(t.len, final.len);
             @memcpy(final[0..final_len], t[0..final_len]);
             if (ev.kind == .finished and ev.id != @backingInt(moonwake.agent.Outcome.done)) ok = false;

@@ -153,4 +153,16 @@ pub const Tap = struct {
         t.last_x = -1;
         t.armed.store(on, .release);
     }
+
+    pub fn stop(t: *Tap) void {
+        t.armed.store(false, .release);
+        if (t.port) |p| cf.CGEventTapEnable(p, false);
+        if (t.run_loop) |rl| cf.CFRunLoopStop(rl);
+        if (t.thread) |th| {
+            th.join();
+            t.thread = null;
+        }
+        t.run_loop = null;
+        t.port = null;
+    }
 };

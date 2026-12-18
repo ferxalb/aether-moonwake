@@ -45,7 +45,9 @@ pub const AuxJob = struct {
     fn_index: u8 = 0,
     local: bool = false,
     from_task: bool = false,
-    gen: u32 = 0, // engine generation when queued: open_app launches nothing after a bump (see app_launch)
+    task_id: u64 = 0,
+    op_id: u64 = 0,
+    gen: u32 = 0, // engine generation when queued: open_app/proc launches nothing after a bump
     text: [256]u8 = undefined,
     len: u16 = 0,
 };
@@ -53,6 +55,9 @@ pub const AuxJob = struct {
 pub const ConfirmJob = struct {
     kind: enum { action, safety, quit },
     id: u64 = 0,
+    task_id: u64 = 0,
+    confirm_id: u64 = 0,
+    gen: u32 = 0,
     text: [512]u8 = undefined,
     len: u16 = 0,
 };
@@ -67,6 +72,9 @@ pub const LinkJob = struct {
 pub const LocalCmd = struct {
     active: bool = false,
     from_task: bool = false,
+    desk_internal: bool = false,
+    task_id: u64 = 0,
+    op_id: u64 = 0,
     kind: u32 = 0,
     arg: u32 = 0,
     query: [256]u8 = undefined,
