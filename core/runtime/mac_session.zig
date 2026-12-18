@@ -172,6 +172,7 @@ fn destroyRuntime() void {
         sess.rt = null;
     }
     sess.last_rev = 0;
+    sess.pending_id = 0; // the identity belonged to the destroyed runtime
 }
 
 fn loadKey(buf: *[256]u8) ?[]const u8 {
@@ -248,8 +249,8 @@ fn syncFromRuntime() void {
 
 fn onSettingsChanged() void {
     hud.refreshBadge();
-    if (sess.rt) |rt| {
-        if (!rt.busy()) {
+    if (sess.rt != null) {
+        if (!tracking()) {
             const was_visible = hud.isVisible();
             const prev_mode = hud.currentMode();
             destroyRuntime();
@@ -359,7 +360,7 @@ fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
     const text = ev.textSlice();
     // Transient diagnostics with no lifecycle transition (e.g. "voice: transcription failed" while idle) are
     // announced here; transitions are announced by syncFromRuntime from the snapshot, never twice.
-    if ((ev.kind == .warning or ev.kind == .error_) and model.announceDiagnostic(&rt.snapshot(), text)) {
+    if ((ev.kind == .warning or ev.kind == .error_) and model.announceDiagnostic(&rt.snapshot(), sess.last_rev, text)) {
         a11y.announce(text);
     }
     if (!hud.isVisible()) return; // no bubbles while hidden

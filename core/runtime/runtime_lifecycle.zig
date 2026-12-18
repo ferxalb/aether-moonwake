@@ -71,7 +71,8 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     errdefer gpa.free(dmem);
     const dsess = moonwake.deskapi.Session.create(dcfg, dmem, null) catch return error.InvalidConfig;
     const rt = try gpa.create(Runtime);
-    errdefer gpa.destroy(rt);
+    var initialized = false;
+    errdefer if (!initialized) gpa.destroy(rt);
     const frame_bytes = @as(usize, display.model_w) * display.model_h * 4;
     const tiles = ((display.model_w + 15) / 16) * ((display.model_h + 15) / 16);
     rt.* = .{
@@ -91,6 +92,10 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
         .input = mac.Input.init(),
         .req_bufs = .{ try gpa.alloc(u8, 8 * 1024 * 1024), try gpa.alloc(u8, 8 * 1024 * 1024) },
     };
+    // From here every later failure (including a thread that cannot be spawned) unwinds through destroy(), which
+    // joins only the workers that did start and frees everything created so far.
+    initialized = true;
+    errdefer rt.destroy();
     rt.agent.cfg.max_steps = opts.max_steps;
     @import("runtime_redact.zig").configure(&rt.redaction);
     if (opts.target_pid > 0 or opts.target_title.len > 0) rt.ax.setTarget(opts.target_pid, opts.target_title);
@@ -126,19 +131,21 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
 pub fn destroy(rt: *Runtime) void {
     if (rt.voice.load(.acquire)) |v| v.stop();
     rt.running.store(false, .release);
-    _ = moonwake.moonwake_cancel(rt.engine);
-    _ = rt.stop_epoch.fetchAdd(1, .acq_rel);
+    _ = rt.requestStopUpto(null);
     rt.tap.stop();
     rt.inbox.close();
     rt.mon.wake();
     rt.cap_mutex.lock();
     rt.cap_cond.signal();
     rt.cap_mutex.unlock();
-    _ = rt.ax_q.push(.quit);
-    _ = rt.input_q.push(.{ .gen = 0, .id = 0, .post = .{}, .text = undefined, .quit = true });
-    _ = rt.aux_q.push(.{ .kind = .quit });
-    _ = rt.confirm_q.push(.{ .kind = .quit });
-    _ = rt.link_q.push(.{ .kind = .quit });
+    // Close admission on every worker queue instead of pushing a quit token: a saturated queue would reject the
+    // token and leave its consumer blocked forever. A closed queue refuses new work, lets the consumer drain what is
+    // queued (generation-checked, so it is skipped) and then ends its loop.
+    rt.ax_q.close();
+    rt.input_q.close();
+    rt.aux_q.close();
+    rt.confirm_q.close();
+    rt.link_q.close();
     rt.link_wake.wake();
     // Every worker is joined. A system confirmation alert polls `running` every 250 ms and is withdrawn (deny), so
     // the confirm worker ends within one poll instead of waiting for a person or the full confirmation timeout.

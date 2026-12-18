@@ -99,5 +99,6 @@ test {
     _ = tests_engine_c;
     _ = tests_engine_d;
     _ = tests_engine_self_press;
+    _ = @import("tests_engine_self_press_b.zig");
     _ = @import("task_lifecycle_test.zig");
 }

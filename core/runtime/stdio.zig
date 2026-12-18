@@ -33,6 +33,11 @@ pub const LineReader = struct {
     dropping: bool = false,
     dropped: u64 = 0,
     eof: bool = false,
+    /// When set, a blocked read is abandoned (end of input) within `poll_ms` of the flag being raised, so the
+    /// owning thread can be joined instead of left blocked on a descriptor it cannot cancel.
+    stop: ?*const std.atomic.Value(bool) = null,
+
+    pub const poll_ms = 50;
 
     pub fn init(fd: c.fd_t, buf: []u8) LineReader {
         return .{ .fd = fd, .buf = buf };
@@ -67,6 +72,14 @@ pub const LineReader = struct {
                 r.dropping = true;
                 r.dropped += 1;
                 r.end = 0;
+            }
+            if (r.stop) |flag| {
+                var fds = [_]c.pollfd{.{ .fd = r.fd, .events = c.POLL.IN, .revents = 0 }};
+                if (flag.load(.acquire)) {
+                    r.eof = true;
+                    continue;
+                }
+                if (c.poll(&fds, 1, poll_ms) == 0) continue; // timeout: re-check the flag
             }
             const n = c.read(r.fd, r.buf.ptr + r.end, r.buf.len - r.end);
             if (n < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;

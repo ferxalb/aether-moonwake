@@ -208,6 +208,18 @@ pub const TapEvent = struct {
     flags: u32 = 0,
 };
 
+/// Pointer takeover flags for one sample against the previous one. `prev_x < 0` means no baseline (first sample after arming
+/// or after an Escape-only stretch): the sample only establishes it and reports nothing.
+pub fn pointerFlags(prev_x: i32, prev_y: i32, prev_mask: u32, rx: i32, ry: i32, mask: u32) u32 {
+    if (prev_x < 0) return 0;
+    var flags: u32 = 0;
+    const moved = @abs(rx - prev_x) + @abs(ry - prev_y) >= 6;
+    const clicked = (mask & 0x700) != 0 and (prev_mask & 0x700) == 0;
+    if (moved) flags |= moonwake.abi.UserInputFlag.pointer;
+    if (clicked) flags |= moonwake.abi.UserInputFlag.click | moonwake.abi.UserInputFlag.pointer;
+    return flags;
+}
+
 pub const Tap = struct {
     on_input: *const fn (ctx: ?*anyopaque, ev: TapEvent) void,
     ctx: ?*anyopaque,
@@ -238,6 +250,12 @@ pub const Tap = struct {
     pub fn arm(t: *Tap, on: bool) void {
         t.escape_only.store(false, .release);
         t.armed.store(on, .release);
+    }
+
+    /// Disarms only the running mode a delayed input callback observed; an Escape-only mode set by a Pause that
+    /// already happened is left intact. Stop uses `arm(false)`, which clears every mode.
+    pub fn disarmRunning(t: *Tap) void {
+        _ = t.armed.cmpxchgStrong(true, false, .acq_rel, .acquire);
     }
 
     /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
@@ -278,17 +296,17 @@ pub const Tap = struct {
                 keys_init = false;
                 continue;
             }
+            // Escape-only polling skips the pointer query: drop the baseline so movement during Pause is never
+            // reported as takeover after Resume.
+            if (escape_only) prev_x = -1;
             var rx: i32 = 0;
             var ry: i32 = 0;
             var mask: u32 = 0;
             var win_id: u64 = 0;
             var pid: i32 = 0;
             if (!escape_only and odl_query_pointer(x11, &rx, &ry, &mask, &win_id, &pid) != 0) {
-                var flags: u32 = 0;
-                const moved = prev_x >= 0 and (@abs(rx - prev_x) + @abs(ry - prev_y) >= 6);
-                const clicked = (mask & 0x700) != 0 and (prev_mask & 0x700) == 0;
-                if (moved) flags |= moonwake.abi.UserInputFlag.pointer;
-                if (clicked) flags |= moonwake.abi.UserInputFlag.click | moonwake.abi.UserInputFlag.pointer;
+                var flags = pointerFlags(prev_x, prev_y, prev_mask, rx, ry, mask);
+                const clicked = (flags & moonwake.abi.UserInputFlag.click) != 0;
                 prev_x = rx;
                 prev_y = ry;
                 prev_mask = mask;
@@ -328,3 +346,12 @@ pub const Tap = struct {
 };
 
 // ------------------------------------------------------------------------------------------------ capabilities & helpers
+
+test "pointer sample without a baseline never reports movement" {
+    // After an Escape-only stretch the baseline is invalid: the first sample must not report the pointer travel.
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(-1, -1, 0, 900, 700, 0));
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(-1, -1, 0, 900, 700, 0x100));
+    try std.testing.expect(pointerFlags(10, 10, 0, 40, 10, 0) & moonwake.abi.UserInputFlag.pointer != 0);
+    try std.testing.expect(pointerFlags(10, 10, 0, 10, 10, 0x100) & moonwake.abi.UserInputFlag.click != 0);
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(10, 10, 0, 12, 11, 0));
+}

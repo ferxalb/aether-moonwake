@@ -243,9 +243,13 @@ pub fn onTapInput(ctx: ?*anyopaque, ev: mac.TapEvent) void {
     const rt: *Runtime = @ptrCast(@alignCast(ctx.?));
     const emergency = (ev.flags & abi.UserInputFlag.emergency) != 0;
     // Escape on a paused task (reported only by an Escape-only tap) is an emergency Stop of that task.
-    if (emergency and rt.snapshot().phase == .paused) {
-        _ = rt.stopWithResult();
-        return;
+    // The Stop is bound to the task this tap observed: if that task was replaced meanwhile, nothing is stopped.
+    if (emergency) {
+        const s = rt.snapshot();
+        if (s.phase == .paused) {
+            if (rt.stopIfOwner(s.task_id)) |t| _ = rt.inbox.pushControl(.{ .kind = .stop, .a = t.epoch, .gen = t.gen });
+            return;
+        }
     }
     var bumped = false;
     var bumped_gen: u32 = 0;
@@ -262,7 +266,7 @@ pub fn onTapInput(ctx: ?*anyopaque, ev: mac.TapEvent) void {
         owner = tc.task_id;
         owner_desk = tc.desk_req;
         bumped = true;
-        rt.tap.arm(false);
+        rt.tap.disarmRunning(); // a delayed callback must not clear a newer Escape-only mode
     }
     if (!rt.inbox.pushControl(.{ .kind = .user_input, .tap_ev = ev, .flag = bumped, .gen = bumped_gen, .task_id = owner, .op_id = owner_desk }) and bumped) {
         _ = rt.takeover_target_gen.cmpxchgStrong(@as(u64, bumped_gen) + 1, 0, .acq_rel, .monotonic);

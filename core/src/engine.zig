@@ -54,6 +54,8 @@ pub const Action = struct {
     state: ActState,
     committed: bool, // first slice posted: preconditions are no longer re-checked
     deadline: u64,
+    /// ax_press: target identity, generation and invalidation epoch captured at dispatch (engine_self_press.zig).
+    ax_ticket: self_press.Ticket = .{},
 };
 
 const Inflight = struct { id: u64, deadline: u64 };
@@ -104,6 +106,8 @@ pub const Engine = struct {
     takeover: bool = false,
     /// Verified self-induced presses (engine_self_press.zig): damage they explain is spared an AX strike.
     self_press: self_press.Ring = .{},
+    /// Strikes and audit counts of the latest AX verification, applied once when its observation completes.
+    ax_fx: engine_ax_cover.Effects = .{},
 
     tiles: damage.TileMap,
     scratch: []damage.TRect,
@@ -349,6 +353,7 @@ pub const Engine = struct {
     pub const struckEl = engine_ax_cover.struckEl;
     pub const describes = engine_ax_cover.describes;
     pub const axCoverVerify = engine_ax_cover.axCoverVerify;
+    pub const commitAxEffects = engine_ax_cover.commitEffects;
     pub const isCosmetic = engine_ax_cover.isCosmetic;
     pub const axCoverOn = engine_ax_cover.axCoverOn;
     pub const impliedDamage = engine_ax_cover.impliedDamage;

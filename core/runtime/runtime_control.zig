@@ -34,11 +34,6 @@ pub fn busy(rt: *Runtime) bool {
     return rt.snapshot().caps.is_active;
 }
 
-/// True while an accepted submission with this id is still queued for the decision thread (not yet handled).
-pub fn admissionPending(rt: *const Runtime, id: u64) bool {
-    return id != 0 and rt.handled_admission.load(.acquire) < id and rt.running.load(.acquire);
-}
-
 pub fn postControl(rt: *Runtime, m: Msg) bool {
     var tries: u32 = 0;
     while (!rt.inbox.pushControl(m)) : (tries += 1) {
@@ -48,19 +43,20 @@ pub fn postControl(rt: *Runtime, m: Msg) bool {
     return true;
 }
 
-/// Reserves a task id from the single id space shared by admissions and decision-thread tasks.
-pub fn reserveTaskId(rt: *Runtime) u64 {
-    return rt.next_reserved_task_id.fetchAdd(1, .acq_rel);
-}
-
 pub fn submitWithResult(rt: *Runtime, text: []const u8, mode: SubmitMode) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return .{ .status = .rejected_empty };
-    const tid = rt.reserveTaskId();
+    // Admission linearization point: the id is reserved and registered as pending in one step. A full pending set
+    // is explicit backpressure; a failed enqueue withdraws the registration so nothing is left dangling.
+    const tid = rt.admit();
+    if (tid == 0) return .{ .status = .rejected_queue_full };
     var m: Msg = .{ .kind = .submit, .a = @backingInt(mode), .task_id = tid };
     m.setText(trimmed);
-    if (!rt.postControl(m)) return .{ .status = .rejected_queue_full };
+    if (!rt.postControl(m)) {
+        rt.settlePending(tid);
+        return .{ .status = .rejected_queue_full };
+    }
     const s = rt.snapshot();
     return .{
         .status = .accepted,
@@ -70,19 +66,10 @@ pub fn submitWithResult(rt: *Runtime, text: []const u8, mode: SubmitMode) tl.Adm
     };
 }
 
-/// Records a stop request: the generation bump halts input at once; the watermark limits the stop to tasks admitted
-/// before it, and the epoch lets the decision thread apply it exactly once even if the queued message is lost.
-pub fn requestStop(rt: *Runtime) struct { epoch: u32, gen: u32 } {
-    const new_gen = moonwake.moonwake_cancel(rt.engine);
-    _ = rt.stop_watermark.fetchMax(rt.next_reserved_task_id.load(.acquire), .acq_rel);
-    const ep = rt.stop_epoch.fetchAdd(1, .acq_rel) +% 1;
-    return .{ .epoch = ep, .gen = new_gen };
-}
-
 pub fn stopWithResult(rt: *Runtime) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
     const s = rt.snapshot();
-    const req = rt.requestStop();
+    const req = rt.requestStopUpto(null);
     _ = rt.inbox.pushControl(.{ .kind = .stop, .a = req.epoch, .gen = req.gen });
     return .{ .status = .accepted, .task_id = s.task_id, .gen = req.gen, .revision = s.revision };
 }
@@ -192,6 +179,7 @@ pub fn safetyAnswerWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, appro
 pub fn finishTracked(rt: *Runtime, task_id: u64, outcome: tl.TerminalOutcome, text: []const u8) bool {
     const now = sync.now();
     const res = rt.tracker.finish(task_id, outcome, now, text) orelse return false;
+    rt.releaseOwner(task_id);
     rt.publishSnapshot();
     rt.emitCorrelated(.finished, outcome.toLegacyOutcome(), res.task_id, 0, res.revision, res.gen, @backingInt(outcome), text);
     return true;
@@ -218,25 +206,39 @@ pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_i
     e.revision = revision;
     e.gen = gen;
     e.outcome = outcome;
-    const n = @min(text.len, e.text.len);
-    if (n > 0) @memcpy(e.text[0..n], text[0..n]);
-    e.len = @intCast(n);
+    const kept = @import("runtime_results.zig").utf8Prefix(text, e.text.len);
+    if (kept.len > 0) @memcpy(e.text[0..kept.len], kept);
+    e.len = @intCast(kept.len);
     rt.ev_len += 1;
     // Results a waiter needs are also retained apart from the ring (bounded; see runtime_results.zig).
     switch (kind) {
-        .finished => rt.results.put(task_id, .finished, 0, id, outcome, text),
-        .local_result => rt.results.put(task_id, .local_result, 0, id, outcome, text),
-        .admitted => rt.results.put(id, .admitted, task_id, 0, 0, text),
+        .finished => rt.results.put(sync.now(), task_id, .finished, 0, id, outcome, text),
+        .local_result => rt.results.put(sync.now(), task_id, .local_result, 0, id, outcome, text),
+        .admitted => rt.results.put(sync.now(), id, .admitted, task_id, 0, 0, text),
         else => {},
     }
     rt.ev_cond.broadcast();
+}
+
+/// Thread-safe. A waiter pins `id` so its outcome survives journal overflow until it unpins. False when all pins
+/// are taken: the waiter then relies on its own deadline.
+pub fn pinResult(rt: *Runtime, id: u64) bool {
+    rt.ev_mutex.lock();
+    defer rt.ev_mutex.unlock();
+    return rt.results.pin(id);
+}
+
+pub fn unpinResult(rt: *Runtime, id: u64) void {
+    rt.ev_mutex.lock();
+    defer rt.ev_mutex.unlock();
+    rt.results.unpin(id);
 }
 
 /// Thread-safe. How the request or task `id` ended (or which task it joined), if still retained.
 pub fn resultOf(rt: *Runtime, id: u64) ?@import("runtime_results.zig").Record {
     rt.ev_mutex.lock();
     defer rt.ev_mutex.unlock();
-    return rt.results.get(id);
+    return rt.results.get(sync.now(), id);
 }
 
 pub fn nextEvent(rt: *Runtime, deadline_ns: u64, out: *runtime.Event) bool {
@@ -269,10 +271,15 @@ pub fn screenshot(rt: *Runtime, out: []u8) ?[]const u8 {
     return out[0..n];
 }
 
+/// Data-lane post with bounded backpressure. On failure the message is dropped and any provider scratch buffer it
+/// carried is returned to the pool here, so a failed enqueue can never leak pool capacity.
 pub fn post(rt: *Runtime, m: Msg) void {
     var tries: u32 = 0;
     while (!rt.inbox.push(m)) : (tries += 1) {
-        if (tries > 200 or !rt.running.load(.acquire)) return;
+        if (tries > 200 or !rt.running.load(.acquire)) {
+            if (m.scratch) |s| rt.releaseScratch(s);
+            return;
+        }
         sync.sleepNs(std.time.ns_per_ms);
     }
 }

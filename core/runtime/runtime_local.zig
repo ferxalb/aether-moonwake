@@ -41,7 +41,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
     const raw = text; // intent offsets are relative to `text` (trimmed input)
     const payload = if (it.arg_len > 0) raw[it.arg_off .. it.arg_off + it.arg_len] else "";
     const K = intent.IntentKind;
-    const begun = rt.beginTracked(reserved_task_id, .local, text);
+    const begun = rt.beginTracked(reserved_task_id, .local, text) orelse return;
     const gen = begun.gen;
     const op_id = rt.tracker.allocOp();
     rt.publishSnapshot();

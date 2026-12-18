@@ -16,10 +16,13 @@ const SubmitMode = runtime.SubmitMode;
 const applyStopEpoch = decision.applyStopEpoch;
 
 pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_task_id: u64) void {
-    // Published after the handler, once any task it started is visible in the snapshot.
-    defer _ = rt.handled_admission.fetchMax(reserved_task_id, .acq_rel);
+    // Settled after the handler, once any task it started is visible in the snapshot; exact id, any order.
+    defer rt.settlePending(reserved_task_id);
     const text = std.mem.trim(u8, text_in, " \t\r\n");
     if (text.len == 0) return;
+    // Apply any Stop that is already recorded before choosing what this request joins: a request admitted after a
+    // Stop must not become a correction of a task that Stop is about to end.
+    applyStopEpoch(rt, sync.now());
     const it = intent.parse(text);
     // Accepted before a Stop (applied or still pending): settle it under its reserved id; it never starts work,
     // resumes a task or joins one as a correction. Requests reserved after the Stop, and a text stop, are unaffected.
@@ -28,7 +31,8 @@ pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_ta
     // never create, supersede or end an unrelated task.
     switch (it.kind) {
         intent.IntentKind.stop => {
-            _ = rt.requestStop();
+            // The Stop covers requests admitted before it; requests queued behind it still run.
+            _ = rt.requestStopUpto(if (reserved_task_id == 0) null else reserved_task_id);
             applyStopEpoch(rt, sync.now());
             rt.ackCommand(reserved_task_id, false, "Stopped.");
             return;
@@ -75,7 +79,7 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
     const now = sync.now();
     if (!rt.hasApiKey()) {
         const msg = if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: moonwake key set). Nothing was sent. Local commands still work; type help.";
-        const tid = if (escalated) rt.tracker.task_id else rt.beginTracked(reserved_task_id, .model, text).task_id;
+        const tid = if (escalated) rt.tracker.task_id else (rt.beginTracked(reserved_task_id, .model, text) orelse return).task_id;
         rt.emit(.error_, 0, msg);
         // A failed MODEL task closes the follow-up window: a later request must not continue an earlier task.
         if (rt.finishTracked(tid, .failed, "no API key")) {
@@ -95,6 +99,9 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         const ev: abi.Event = .{ .kind = abi.Ev.correction, .u = .{ .correction = .{ .mode = 0, .text = .{ .ptr = text.ptr, .len = @intCast(@min(text.len, 256)) } } } };
         rt.feedOne(ev);
         rt.cancelPreflight();
+        // The abandoned provider request owned any outstanding function operation: its late result must never
+        // enter the corrected turn.
+        rt.revokeFnOps();
         const gen = moonwake.moonwake_current_gen(rt.engine);
         rt.agent.instruct(now, gen, text);
         _ = rt.tracker.noteCorrection(gen, text);
@@ -106,7 +113,7 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
     }
     // The generation the task was admitted under (read with its ownership token), never a later re-read: a
     // cancellation that landed in between must still cancel this task.
-    const gen = if (escalated) rt.tracker.gen else rt.beginTracked(reserved_task_id, .model, text).gen;
+    const gen = if (escalated) rt.tracker.gen else (rt.beginTracked(reserved_task_id, .model, text) orelse return).gen;
     rt.cancelPreflight();
     rt.bumpStats("tasks", 1);
     rt.task_start_ns = now;

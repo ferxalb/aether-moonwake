@@ -16,6 +16,9 @@ const Msg = runtime.Msg;
 
 // ============================================================================================ decision loop
 
+/// Messages handled per decision iteration before the epoch, safety net and pump run.
+pub const drain_budget: u32 = 64;
+
 pub fn decisionLoop(rt: *Runtime) void {
     var engine_deadline: u64 = std.math.maxInt(u64);
     while (rt.running.load(.acquire)) {
@@ -28,7 +31,13 @@ pub fn decisionLoop(rt: *Runtime) void {
 /// One non-blocking decision iteration: drain the inbox (control before data), apply stops, run the safety net,
 /// pump engine and agent, publish. Returns the engine's next deadline.
 pub fn decisionTick(rt: *Runtime) u64 {
-    while (rt.inbox.tryPop()) |m2| rt.handle(&m2);
+    // Bounded drain: continuous producers can never starve the Stop epoch, the safety net, the pump or the snapshot.
+    // Control messages come first; whatever remains is handled on the next iteration.
+    var budget: u32 = drain_budget;
+    while (budget > 0) : (budget -= 1) {
+        const m2 = rt.inbox.tryPop() orelse break;
+        rt.handle(&m2);
+    }
     const now = sync.now();
     // Authoritative stop epoch: even if the control queue saturated, an explicit stop is never lost. The epoch
     // and the queued message name the same request, so it is applied exactly once.
@@ -63,10 +72,9 @@ fn unmarkedBump(rt: *Runtime, ref: u32) bool {
 
 /// Applies every stop request not yet applied (decision thread). Requests are identified by epoch.
 pub fn applyStopEpoch(rt: *Runtime, now: u64) void {
-    const se = rt.stop_epoch.load(.acquire);
-    if (se == rt.seen_stop_epoch) return;
-    rt.seen_stop_epoch = se;
-    stopActive(rt, now, rt.stop_watermark.load(.acquire), "Stopped.");
+    const t = rt.pendingStop() orelse return;
+    rt.seen_stop_epoch = t.epoch;
+    stopActive(rt, now, t.watermark, "Stopped.");
 }
 
 /// Runs engine and agent to quiescence; returns the engine's next deadline.
@@ -146,12 +154,16 @@ pub const Begun = struct { task_id: u64, gen: u32 };
 
 /// Decision thread: supersedes active work, then begins a tracked task under its admitted id (a fresh id from the
 /// shared space when none was reserved). The returned generation is read after the supersession bump.
-pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text: []const u8) Begun {
+pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text: []const u8) ?Begun {
     const now = sync.now();
     supersede(rt, now);
     const tid = if (reserved_task_id != 0) reserved_task_id else rt.reserveTaskId();
-    // Ownership and generation together: an input-tap cancel is ordered before this read or names this task.
-    const gen = rt.publishOwner(tid, 0);
+    // Activation step (runtime_owner.zig): Stop coverage, ownership and the generation read are one atomic step. A
+    // request a Stop covers settles as stopped under its reserved id and never starts.
+    const gen = rt.activate(reserved_task_id, tid, 0) orelse {
+        rt.settleCovered(reserved_task_id);
+        return null;
+    };
     const beg = rt.tracker.beginTask(tid, kind, gen, now, text);
     if (beg.superseded) |sup| rt.emitSuperseded(sup);
     rt.publishSnapshot();
@@ -164,8 +176,7 @@ pub fn ackCommand(rt: *Runtime, reserved_task_id: u64, failed: bool, text: []con
 }
 
 fn stopSeen(rt: *const Runtime, epoch: u32) bool {
-    const d: i32 = @bitCast(epoch -% rt.seen_stop_epoch);
-    return d <= 0;
+    return !moonwake.sequencer.Seq.epochAfter(epoch, rt.seen_stop_epoch);
 }
 
 pub fn handle(rt: *Runtime, m: *const Msg) void {

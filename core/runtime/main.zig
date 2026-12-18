@@ -16,6 +16,7 @@ const rtm = @import("runtime.zig");
 const mac = @import("platform.zig");
 const sync = @import("sync.zig");
 const signals = @import("main_signal.zig");
+const pump_mod = @import("main_pump.zig");
 const io = @import("stdio.zig");
 const mcp = @import("mcp.zig");
 const service = @import("service.zig");
@@ -236,7 +237,9 @@ pub fn main(init: std.process.Init) u8 {
         const task = std.mem.join(init.arena.allocator(), " ", f.positional[0..f.n_pos]) catch return 3;
         rt.submit(task, .task);
         // stdin lines ("resume", "stop", corrections) reach the running task, as the pause message promises.
-        _ = sync.spawn(stdinToRuntime, .{rt}) catch null;
+        var pump: pump_mod.Pump = .{};
+        defer pump.join(); // before the runtime is destroyed: the reader holds it
+        pump.startStdin(rt, submitLine);
         return printUntilFinished(rt, &f, false);
     }
     if (eq(cmd, "do")) {
@@ -319,15 +322,9 @@ fn printUntilFinished(rt: *rtm.Runtime, f: *const Flags, local: bool) u8 {
     return 1;
 }
 
-fn stdinToRuntime(rt: *rtm.Runtime) void {
-    var line_buf: [4096]u8 = undefined;
-    var reader = io.LineReader.init(0, &line_buf);
-    while (reader.next()) |line| {
-        const t = std.mem.trim(u8, line, " \t");
-        if (t.len == 0) continue;
-        signals.count.store(0, .monotonic);
-        rt.submit(t, .auto);
-    }
+fn submitLine(rt: *rtm.Runtime, line: []const u8) void {
+    signals.count.store(0, .monotonic);
+    rt.submit(line, .auto);
 }
 
 fn printStats(rt: *rtm.Runtime) void {
@@ -347,15 +344,10 @@ fn chat(gpa: std.mem.Allocator, rt: *rtm.Runtime, f: *const Flags) u8 {
         if (voice != null) io.print(2, "voice: listening (speak a task; say \"stop\" to stop)\n", .{});
     }
     defer if (voice) |v| v.stop();
-    // Printer thread: events stream while stdin blocks.
-    const printer = sync.spawn(struct {
-        fn run(r: *rtm.Runtime, fl: *const Flags) void {
-            const t0 = sync.now();
-            var ev: rtm.Event = undefined;
-            while (r.nextEvent(std.math.maxInt(u64), &ev)) printEvent(&ev, fl, t0);
-        }
-    }.run, .{ rt, f }) catch return 3;
-    _ = printer;
+    // Printer thread: events stream while stdin blocks. Joined before return, so the caller may destroy the runtime.
+    var pump: pump_mod.Pump = .{};
+    pump.startPrinter(rt, f, printEvent) catch return 3;
+    defer pump.join();
     var line_buf: [4096]u8 = undefined;
     var reader = io.LineReader.init(0, &line_buf);
     while (reader.next()) |line| {
@@ -413,5 +405,5 @@ fn keyCmd(f: *const Flags) u8 {
 test {
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = .{ @import("mac.zig"), @import("mac_float_place.zig"), @import("mac_float_history.zig"), @import("mac_hotkey.zig"), @import("mac_hud_test.zig") };
-    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig") };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig"), @import("lifecycle_linearize_test.zig") };
 }
