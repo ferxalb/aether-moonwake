@@ -3,6 +3,7 @@ const std = @import("std");
 const objc = @import("mac_objc.zig");
 const prefs = @import("model_preferences.zig");
 const session = @import("mac_session.zig");
+const hotkey = @import("mac_hotkey.zig");
 
 const Id = objc.Id;
 const Z = objc.Z;
@@ -40,9 +41,11 @@ pub fn run() u8 {
     objc.set(btn, "setToolTip:", objc.str("AETHER Moonwake"));
 
     if (!session.init(syncMenuState)) return 3;
+    // Option-Space summons the bar from any app; without it the menu bar item still works.
+    const has_hotkey = hotkey.register(session.toggleFloating);
 
     const menu = objc.get(objc.cls("NSMenu"), "new") orelse return 3;
-    if (!buildMenus(app, menu)) return 3;
+    if (!buildMenus(app, menu, has_hotkey)) return 3;
     objc.set(item, "setMenu:", menu);
     syncMenuState();
 
@@ -54,7 +57,7 @@ pub fn run() u8 {
     return 0;
 }
 
-fn buildMenus(app: Id, menu: Id) bool {
+fn buildMenus(app: Id, menu: Id, has_hotkey: bool) bool {
     const cls_id = objc.objc_allocateClassPair(objc.cls("NSObject"), "MoonwakeMenuTarget", 0) orelse return false;
     const methods = [_]struct { name: Z, func: objc.Action }{
         .{ .name = "toggleFloating:", .func = onToggleFloating },
@@ -70,7 +73,9 @@ fn buildMenus(app: Id, menu: Id) bool {
     objc.objc_registerClassPair(cls_id);
     const target = objc.get(cls_id, "new") orelse return false;
 
-    ui.toggle_item = objc.menuItem(menu, "Start Floating Voice", "toggleFloating:", " ") orelse return false;
+    ui.toggle_item = objc.menuItem(menu, "Start Floating Voice", "toggleFloating:", if (has_hotkey) " " else "") orelse return false;
+    const option_mask: usize = 1 << 19; // NSEventModifierFlagOption: the menu shows the global shortcut
+    if (has_hotkey) objc.setUInt(ui.toggle_item, "setKeyEquivalentModifierMask:", option_mask);
     objc.set(ui.toggle_item, "setTarget:", target);
 
     const prompt_item = objc.menuItem(menu, "Open Floating Prompt…", "openPrompt:", "k") orelse return false;

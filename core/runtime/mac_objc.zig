@@ -29,6 +29,7 @@ pub const level_status: isize = 25;
 
 pub const collection_join_all_spaces: usize = 1 << 0;
 pub const collection_stationary: usize = 1 << 4;
+pub const collection_ignores_cycle: usize = 1 << 6;
 pub const collection_full_screen_aux: usize = 1 << 8;
 
 pub const effect_material_hud: isize = 13;
@@ -242,7 +243,10 @@ pub fn clipboardText(out: []u8) ?[]const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
+/// A repeating main-run-loop timer with 20% tolerance, so the system can coalesce its wakeups with others.
 pub fn scheduleTimer(interval_s: f64, target: Id, action: Z) Id {
     const make: *const fn (Id, Id, f64, Id, Id, Id, u8) callconv(.c) Id = @ptrCast(&objc_msgSend);
-    return make(cls("NSTimer"), sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), interval_s, target, sel(action), null, 1);
+    const timer = make(cls("NSTimer"), sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), interval_s, target, sel(action), null, 1) orelse return null;
+    setF64(timer, "setTolerance:", interval_s * 0.2);
+    return timer;
 }

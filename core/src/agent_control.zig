@@ -108,14 +108,23 @@ pub fn stop(a: *Agent, now: u64) void {
 
 /// The human took over (untagged input or kill switch). Everything in flight is abandoned.
 pub fn takeover(a: *Agent, now: u64) void {
+    suspendTask(a, now, "interrupted by human takeover", "Paused: you took over. Say or type \"resume\" to continue.");
+}
+
+/// The user paused the task from the interface. Same state as a takeover, so `resumeTask` continues it.
+pub fn pause(a: *Agent, now: u64) void {
+    suspendTask(a, now, "interrupted by user pause", "Paused. Say or type \"resume\", or press play, to continue.");
+}
+
+fn suspendTask(a: *Agent, now: u64, reason: []const u8, note: []const u8) void {
     a.now = now;
     if (a.phase == .idle or a.phase == .paused) return;
-    a.reconcileUncertainOutcomes("interrupted by human takeover");
+    a.reconcileUncertainOutcomes(reason);
     a.abandonRequest();
     a.dropExecution();
     a.phase = .paused;
     a.deadline = std.math.maxInt(u64);
-    a.pushNote(.warning, "Paused: you took over. Say or type \"resume\" to continue.");
+    a.pushNote(.warning, note);
 }
 
 pub fn resumeTask(a: *Agent, now: u64, gen: u32) void {

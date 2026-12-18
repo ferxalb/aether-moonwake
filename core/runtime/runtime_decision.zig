@@ -51,6 +51,7 @@ pub fn decisionLoop(rt: *Runtime) void {
         // Safety net: a generation bump the agent did not take part in (moonwake_cancel from a signal, the C API
         // or any thread) stops the task. Corrections and takeovers update the agent's generation themselves.
         if (rt.agent.active() and rt.agent.phase != .paused and !rt.takeover_pending.load(.acquire) and
+            !rt.pause_pending.load(.acquire) and
             moonwake.moonwake_current_gen(rt.engine) != rt.agent.gen)
         {
             rt.agent.stop(now);
@@ -97,6 +98,16 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
             rt.takeover_active = false;
             rt.tap.arm(false);
             rt.setCapture(0);
+        },
+        .pause => {
+            defer rt.pause_pending.store(false, .release);
+            if (rt.local.active) rt.finishLocal(false, "Stopped.");
+            if (rt.agent.active() and rt.agent.phase != .paused) {
+                rt.agent.pause(now);
+                rt.setCapture(0);
+                rt.tap.arm(false);
+                rt.emit(.takeover, 1, "Paused.");
+            }
         },
         .resume_task => {
             if (rt.agent.phase == .paused) {

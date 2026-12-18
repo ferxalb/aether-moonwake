@@ -29,7 +29,7 @@ Most MCP clients accept a command and its arguments. Use the absolute path of th
 | `moonwake_local` | no | Deterministic command: `open <app>`, `click <query>`, `type <text>`, `press <keys>`, `scroll up/down` |
 | `moonwake_capabilities` | no | Platform capabilities (JSON) |
 | `moonwake_screenshot` | no | Compressed screenshot of the main display (PNG on Linux) returned to the MCP client |
-| `moonwake_status`, `moonwake_cancel`, `moonwake_resume` | no | Session statistics and control |
+| `moonwake_status`, `moonwake_cancel`, `moonwake_pause`, `moonwake_resume` | no | Session statistics and control |
 | `moonwake_task` | only when needed | Natural-language task. Simple intents and trusted procedures run locally. Other tasks escalate to the configured model provider. See [PRIVACY.md](../../PRIVACY.md). |
 
 Every action is reported as `Done.` only after its effect is observed. `Unverified: ...` means the input was sent but no effect was confirmed. `Not executed ...` means the engine refused the action. Each of these sets `isError` in the result.

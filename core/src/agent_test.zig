@@ -294,3 +294,22 @@ test "agent: per-turn context goes in the input so the instructions stay a cache
     try testing.expectEqualStrings("fixed", json.rawStr(w.slice(), "instructions").?);
     try testing.expect(std.mem.indexOf(u8, json.get(w.slice(), "input").?, "MAP button 7") != null);
 }
+
+test "agent: a user pause suspends like a takeover, ignores repeats and resumes with a fresh observation" {
+    var a: Agent = .{};
+    a.start(0, 1, "goal");
+    _ = try expectCmd(&a, .capture);
+    a.observed(1, 1);
+    _ = try expectCmd(&a, .send);
+    a.requestSent(1);
+    a.pause(2);
+    try testing.expectEqual(Phase.paused, a.phase);
+    try testing.expectEqual(std.math.maxInt(u64), a.deadline);
+    _ = drain(&a, &.{});
+    a.pause(3); // already paused: no second note, no state change
+    var cmds: [4]Cmd = undefined;
+    try testing.expectEqual(@as(usize, 0), drain(&a, &cmds));
+    a.resumeTask(4, 2);
+    try testing.expectEqual(@as(u32, 2), a.gen);
+    _ = try expectCmd(&a, .capture);
+}

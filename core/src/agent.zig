@@ -188,6 +188,7 @@ pub const Agent = struct {
     pub const instruct = agent_control.instruct;
     pub const stop = agent_control.stop;
     pub const takeover = agent_control.takeover;
+    pub const pause = agent_control.pause;
     pub const resumeTask = agent_control.resumeTask;
     pub const actionPosted = agent_control.actionPosted;
     pub const writeSteer = agent_control.writeSteer;

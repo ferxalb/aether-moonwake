@@ -1,5 +1,6 @@
 //! Live macOS floating session controller: bridges Runtime, native Voice, HUD and Quick Settings.
 const std = @import("std");
+const moonwake = @import("moonwake");
 const rtm = @import("runtime.zig");
 const mac = @import("platform.zig");
 const mac_mic = @import("mac_mic.zig");
@@ -7,8 +8,13 @@ const sync = @import("sync.zig");
 const objc = @import("mac_objc.zig");
 const prefs = @import("model_preferences.zig");
 const hud = @import("mac_float_hud.zig");
+const a11y = @import("mac_a11y.zig");
 const settings = @import("mac_settings_panel.zig");
 const Voice = @import("voice.zig").Voice;
+
+/// `finished` event outcomes (`Event.id`).
+const outcome_done: u64 = @backingInt(moonwake.agent.Outcome.done);
+const outcome_failed: u64 = @backingInt(moonwake.agent.Outcome.failed);
 
 const Id = objc.Id;
 const Z = objc.Z;
@@ -35,10 +41,10 @@ pub fn init(on_ui_sync: ?OnUiSync) bool {
     if (sess.initialized) return true;
     const ok = hud.init(.{
         .on_submit = onSubmit,
-        .on_toggle_mode = onToggleMode,
         .on_toggle_mic = onToggleMic,
         .on_open_settings = onOpenSettings,
         .on_stop = onStop,
+        .on_pause_resume = onPauseResume,
     });
     if (!ok) return false;
 
@@ -262,6 +268,18 @@ fn onStop() void {
     stopAndHide();
 }
 
+fn onPauseResume() void {
+    const rt = sess.rt orelse return;
+    switch (hud.cornerKind()) {
+        .pausable => rt.pause(),
+        .resumable => {
+            rt.resumeTask();
+            hud.setState(.working, "Resuming…");
+        },
+        .hidden => {},
+    }
+}
+
 fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     const rt = sess.rt orelse return;
     if (sess.voice) |v| {
@@ -309,17 +327,34 @@ fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
             }
         },
         .takeover => {
-            hud.setState(.paused, "Paused — you took over");
+            const by_user = ev.id == 1; // paused from the corner control, not by your input
+            hud.setState(.paused, if (by_user) "Paused" else "Paused — you took over");
+            a11y.announce(if (by_user) "Paused." else if (text.len > 0) text else "Moonwake paused. You took over.");
             if (text.len > 0) hud.showBubble(text, null, null);
             sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
         },
         .warning, .error_ => {
-            hud.setState(.err, "Attention needed");
+            // A paused task reports why it paused as a warning; keep the paused state so it can be resumed.
+            if (ev.kind == .error_ or hud.currentState() != .paused) {
+                hud.setState(.err, "Attention needed");
+                a11y.announce(if (text.len > 0) text else "Moonwake needs your attention.");
+            }
             if (text.len > 0) hud.showBubble(text, null, null);
             sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
         },
         .finished => {
             hud.setState(if (sess.voice_on) .listening else .idle, if (sess.voice_on) "Listening…" else "Ready");
+            switch (ev.id) {
+                outcome_done => {
+                    hud.flashSuccess();
+                    a11y.announce(if (text.len > 0) text else "Done.");
+                },
+                outcome_failed => {
+                    hud.setState(.err, "Could not finish");
+                    a11y.announce(if (text.len > 0) text else "Moonwake could not finish the task.");
+                },
+                else => {},
+            }
             if (text.len > 0) {
                 hud.showBubble(text, null, null);
                 sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;

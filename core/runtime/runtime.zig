@@ -164,6 +164,8 @@ pub const Runtime = struct {
     tap: mac.Tap = undefined,
     takeover_active: bool = false,
     takeover_pending: std.atomic.Value(bool) = .init(false),
+    /// A user pause bumped the generation and its message is still queued; the decision loop must not stop the task.
+    pause_pending: std.atomic.Value(bool) = .init(false),
 
     // ---- decision-thread state
     agent_ids_from: u64 = 1 << 40, // action ids >= this belong to local commands
@@ -306,6 +308,13 @@ pub const Runtime = struct {
 
     pub fn resumeTask(rt: *Runtime) void {
         rt.post(.{ .kind = .resume_task });
+    }
+
+    /// Thread-safe. Halts input at once (generation bump) and suspends the task so `resumeTask` can continue it.
+    pub fn pause(rt: *Runtime) void {
+        rt.pause_pending.store(true, .release);
+        _ = moonwake.moonwake_cancel(rt.engine);
+        rt.post(.{ .kind = .pause });
     }
 
     pub fn confirm(rt: *Runtime, action_id: u64, approved: bool) void {

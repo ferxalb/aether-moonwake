@@ -70,7 +70,7 @@ pub const EventKind = enum(u32) {
 
 pub const Event = struct {
     kind: EventKind,
-    /// confirm_request: action id; finished: outcome (1 done, 2 failed, 3 stopped)
+    /// confirm_request: action id; finished: outcome (1 done, 2 failed, 3 stopped); takeover: 1 for a user pause
     id: u64 = 0,
     t_ns: u64 = 0,
     text: [1024]u8 = undefined,
@@ -142,6 +142,7 @@ pub const Msg = struct {
         desk_act,
         cancel,
         resume_task,
+        pause,
         stop,
         confirm,
         safety_answer,

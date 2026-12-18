@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/ferxalb/aether-moonwake/main/instal
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-- **macOS** — Run `moonwake permissions` to grant Accessibility and Screen Recording to AETHER Moonwake. For voice or typed tasks, open **Moonwake.app** and configure your OpenAI key in Settings.
+- **macOS** — Run `moonwake permissions` to grant Accessibility and Screen Recording to AETHER Moonwake. For voice or typed tasks, open **Moonwake.app** and configure your OpenAI key in Settings. While it runs, **⌥Space** opens the floating bar from any app.
 - **Linux** — Install any [missing libraries](docs/reference.md#installation) reported by the installer. Use the demo below to try Moonwake on a private display.
 
 ### Find a control without clicking it

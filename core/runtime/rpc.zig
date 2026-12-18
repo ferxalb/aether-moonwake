@@ -15,7 +15,8 @@ pub const tools_json = stripNewlines(
     \\{"name":"moonwake_capabilities","description":"Inspect platform desktop capabilities (session type: x11/xwayland/wayland/macos/headless, XDamage, XComposite, AT-SPI 2, XDG Desktop Portals, PipeWire, and permissions).","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"moonwake_screenshot","description":"Capture the main display as a compressed image (PNG on Linux, JPEG on macOS) at model resolution.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"moonwake_cancel","description":"Stop the running task immediately (pending input is discarded).","inputSchema":{"type":"object","properties":{}}},
-    \\{"name":"moonwake_resume","description":"Resume a task paused by a human takeover.","inputSchema":{"type":"object","properties":{}}},
+    \\{"name":"moonwake_pause","description":"Pause the running task at once; moonwake_resume continues it with a fresh screenshot.","inputSchema":{"type":"object","properties":{}}},
+    \\{"name":"moonwake_resume","description":"Resume a task paused by moonwake_pause or a human takeover.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"moonwake_status","description":"Engine and session statistics (requests, actions, tokens, latency).","inputSchema":{"type":"object","properties":{}}}]
 );
 
@@ -101,6 +102,10 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
     if (std.mem.eql(u8, name, "moonwake_cancel")) {
         rt.cancel();
         return textResult(w, "cancelled", false);
+    }
+    if (std.mem.eql(u8, name, "moonwake_pause")) {
+        rt.pause();
+        return textResult(w, "paused", false);
     }
     if (std.mem.eql(u8, name, "moonwake_resume")) {
         rt.resumeTask();

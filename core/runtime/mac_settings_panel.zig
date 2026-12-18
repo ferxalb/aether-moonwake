@@ -172,17 +172,17 @@ fn syncFromDisk() void {
 fn refreshKeyBadge() void {
     if (std.c.getenv("OPENAI_API_KEY") != null) {
         objc.set(state.key_badge, "setStringValue:", objc.str("● Env key active"));
-        objc.set(state.key_badge, "setTextColor:", objc.colorRGBA(0.22, 0.78, 0.45, 1.0));
+        objc.set(state.key_badge, "setTextColor:", objc.get(objc.cls("NSColor"), "systemGreenColor"));
         return;
     }
     var buf: [256]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
     if (mac_sys.keychainLoad("openai_api_key", &buf) != null) {
         objc.set(state.key_badge, "setStringValue:", objc.str("● Keychain ready"));
-        objc.set(state.key_badge, "setTextColor:", objc.colorRGBA(0.22, 0.78, 0.45, 1.0));
+        objc.set(state.key_badge, "setTextColor:", objc.get(objc.cls("NSColor"), "systemGreenColor"));
     } else {
         objc.set(state.key_badge, "setStringValue:", objc.str("● No API key"));
-        objc.set(state.key_badge, "setTextColor:", objc.colorRGBA(0.95, 0.62, 0.22, 1.0));
+        objc.set(state.key_badge, "setTextColor:", objc.get(objc.cls("NSColor"), "systemOrangeColor"));
     }
 }
 
@@ -198,7 +198,7 @@ fn updateNoneAvailability(model_idx: usize) void {
 
 fn setStatus(msg: Z, is_err: bool) void {
     objc.set(state.status_label, "setStringValue:", objc.str(msg));
-    const col = if (is_err) objc.colorRGBA(0.96, 0.36, 0.34, 1.0) else objc.get(objc.cls("NSColor"), "secondaryLabelColor");
+    const col = if (is_err) objc.get(objc.cls("NSColor"), "systemRedColor") else objc.get(objc.cls("NSColor"), "secondaryLabelColor");
     objc.set(state.status_label, "setTextColor:", col);
 }
 
