@@ -8,7 +8,7 @@ Automate desktop apps by naming the controls you want to use. Moonwake can press
 
 ## Get started
 
-**Research preview · 0.0.1.rc-03** for macOS (Apple silicon and Intel) and Linux (x86_64, glibc 2.36+, X11 or XWayland). macOS support is experimental. [Check limitations](#limitations) or [migrate from OpenDive](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive).
+**Research preview · 0.0.1.rc-04** for macOS (Apple silicon and Intel) and Linux (x86_64, glibc 2.36+, X11 or XWayland). macOS support is experimental. [Check limitations](#limitations) or [migrate from OpenDive](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive).
 
 Run the [installer](install.sh) in a terminal. It checks the release archive’s SHA-256 checksum before installing.
 

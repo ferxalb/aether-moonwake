@@ -4,6 +4,8 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+## [0.0.1.rc-04] — Preview
+
 ### Added
 
 - Pause and resume. While a task runs, a glass pause button appears in the top-right corner of the screen on macOS. It halts input at once (generation bump) and suspends the task in the same state as a human takeover, then turns into a play button that resumes it from a fresh screenshot. The MCP server gains `moonwake_pause`, and `moonwake_resume` continues tasks paused either way. A takeover event carries id 1 when the user paused.
@@ -132,7 +134,8 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-03...HEAD
+[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-04...HEAD
+[0.0.1.rc-04]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-03...v0.0.1.rc-04
 [0.0.1.rc-03]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-02...v0.0.1.rc-03
 [0.0.1.rc-02]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...v0.0.1.rc-02
 [0.0.1.rc-01]: https://github.com/ferxalb/aether-moonwake/releases/tag/v0.0.1.rc-01

@@ -41,7 +41,7 @@ const link = @import("runtime_link.zig");
 const runtime_redact = @import("runtime_redact.zig");
 const runtime_guard = @import("runtime_guard.zig");
 
-pub const version = "0.0.1.rc-03";
+pub const version = "0.0.1.rc-04";
 
 pub const ConfirmMode = types.ConfirmMode;
 pub const Options = types.Options;
