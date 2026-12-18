@@ -7,6 +7,7 @@ const net = @import("net.zig");
 const press_seq = @import("press_seq.zig");
 const app_launch = @import("app_launch.zig");
 const runtime = @import("runtime.zig");
+const runtime_redact = @import("runtime_redact.zig");
 
 const abi = moonwake.abi;
 const Engine = moonwake.engine.Engine;
@@ -100,6 +101,7 @@ pub fn captureLoop(rt: *Runtime) void {
         var want_pre = rt.cap_preflight_req != rt.cap_preflight_done;
         var want_shot = rt.cap_shot_req != rt.cap_shot_done;
         if (interval == 0 and !want_obs and !want_pre and !want_shot) {
+            if (@hasDecl(mac.Capturer, "idle")) rt.cap.idle(); // stop the capture stream while nobody needs frames
             rt.cap_cond.wait(&rt.cap_mutex); // zero idle work: no capture without a consumer
             rt.cap_mutex.unlock();
             continue;
@@ -142,6 +144,8 @@ pub fn captureLoop(rt: *Runtime) void {
             rt.cap_preflight_done = pre_req;
             rt.cap_mutex.unlock();
             want_pre = false;
+        } else if (rt.cap.unchanged) {
+            stable_frames += 1; // the stream reported no new frame: nothing to difference
         } else if (rt.cap.have_prev) {
             const nd = moonwake.framediff.diffTiles(rt.cap.previous(), rt.cap.current(), w, h, rt.cap.stride, 16, rt.dirty);
             if (nd > 0) {
@@ -161,7 +165,7 @@ pub fn captureLoop(rt: *Runtime) void {
             const overdue = t0 - settle_start >= rt.opts.settle_max_ns;
             if (quiet or overdue) {
                 const te = sync.now();
-                const jpg = rt.cap.encode(.jpeg, rt.opts.jpeg_quality, rt.obs_jpeg);
+                const jpg = runtime_redact.encodeForEgress(rt, rt.obs_jpeg);
                 rt.obs_jpeg_len = if (jpg) |j| j.len else 0;
                 @memcpy(rt.obs_frame, rt.cap.current());
                 m.flag = true;
@@ -174,7 +178,7 @@ pub fn captureLoop(rt: *Runtime) void {
             }
         }
         if (want_shot) {
-            const jpg = rt.cap.encode(.jpeg, rt.opts.jpeg_quality, rt.obs_jpeg);
+            const jpg = runtime_redact.encodeForEgress(rt, rt.obs_jpeg);
             rt.cap_mutex.lock();
             rt.obs_jpeg_len = if (jpg) |j| j.len else 0;
             rt.cap_shot_done = shot_req;
@@ -224,10 +228,14 @@ pub fn doAxSnapshot(rt: *Runtime) void {
         c.n += 1;
     }
     rt.ax_mutex.lock();
+    runtime_redact.publish(rt, c);
     rt.ax_copy_ready = @intCast(write_idx + 1);
     rt.ax_mutex.unlock();
     rt.post(.{ .kind = .ax_ready });
 }
+
+/// ODL_AX_EV_WINDOW | ODL_AX_EV_BOUNDS (linux_pal_types.h, mac_observer.Ev).
+const ax_ev_window_or_bounds: u32 = (1 << 3) | (1 << 4);
 
 pub fn axLoop(rt: *Runtime) void {
     const has_events = @hasDecl(mac.Ax, "pumpEvents") and !rt.opts.simulate;
@@ -265,6 +273,8 @@ pub fn axLoop(rt: *Runtime) void {
         if (has_events) {
             const ev = rt.ax.pumpEvents();
             if (ev.count > 0) pending_ax_ev = true;
+            // A window opened, moved or resized: list windows now instead of at the next poll (macOS monitor).
+            if (ev.flags & ax_ev_window_or_bounds != 0) rt.kickMonitor();
             if (pending_ax_ev) {
                 const now = sync.now();
                 if (now -| last_ev_snap_ns >= 30 * std.time.ns_per_ms) {

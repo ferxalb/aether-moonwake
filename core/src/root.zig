@@ -26,6 +26,10 @@ pub const resolve = @import("resolve.zig");
 pub const procedure = @import("procedure.zig");
 pub const observe = @import("observe.zig");
 pub const deskapi = @import("deskapi.zig");
+pub const redact = @import("redact.zig");
+pub const injection = @import("injection.zig");
+pub const action_ladder = @import("action_ladder.zig");
+pub const map_delta = @import("map_delta.zig");
 const Engine = engine.Engine;
 
 /// The core never prints or touches the OS, even when a safety check fails: it traps, without formatting a message
@@ -229,6 +233,10 @@ test {
     _ = @import("procedure.zig");
     _ = @import("observe.zig");
     _ = @import("deskapi.zig");
+    _ = @import("redact.zig");
+    _ = @import("injection.zig");
+    _ = @import("action_ladder.zig");
+    _ = @import("map_delta.zig");
     _ = @import("tests.zig");
 }
 

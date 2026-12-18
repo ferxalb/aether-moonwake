@@ -6,6 +6,7 @@ const mac = @import("platform.zig");
 const net = @import("net.zig");
 const press_seq = @import("press_seq.zig");
 const runtime = @import("runtime.zig");
+const guard = @import("runtime_guard.zig");
 
 const abi = moonwake.abi;
 const Engine = moonwake.engine.Engine;
@@ -114,6 +115,14 @@ pub fn sendRequest(rt: *Runtime, req_id: u32) void {
         if (rt.desk_s.desk.seq > 0) moonwake.resolve.contextText(rt.desk_s.desk, .{}, &bw);
         if (bw.len > 0) ctx = ctx_buf[0 .. map_head.len + bw.len];
     }
+    // Screen text is data: a map that tries to instruct the agent taints the task. On a chained conversation the
+    // model already holds last turn's map, so only the changes go.
+    if (ctx.len > 0) {
+        guard.scanContext(rt, ctx[map_head.len..]);
+        const chained = rt.agent.head_len > 0 and !rt.httpTransport();
+        const m = guard.mapForTurn(rt, ctx[map_head.len..], chained, rt.agent.head[0..rt.agent.head_len]);
+        if (m.ptr != ctx[map_head.len..].ptr) ctx = m;
+    }
     var w = json.Writer.init(rt.req_bufs[bi]);
     rt.agent.writeRequest(&w, .{
         .transport = if (rt.httpTransport()) .http else .websocket,
@@ -208,6 +217,7 @@ pub fn runFunction(rt: *Runtime, i: u8) void {
             p.kind = abi.ActionKind.set_value;
             p.text = .{ .ptr = txt.ptr, .len = @intCast(@min(txt.len, 256)) };
         } else p.kind = abi.ActionKind.ax_press;
+        guard.applyTaint(rt, &p);
         rt.trackFnAction(p.action_id, i, 0, 0);
         rt.emitf(.action, 0, "{s} \"{s}\"", .{ name, label });
         rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
@@ -301,6 +311,7 @@ pub fn proposePress(rt: *Runtime, i: u8, k: u8) void {
     const seq = &rt.press_seqs[i];
     var p = rt.press_targets[i][k].propose(rt);
     p.kind = abi.ActionKind.ax_press;
+    guard.applyTaint(rt, &p);
     rt.trackFnAction(p.action_id, i, 1, k);
     rt.emitf(.action, 0, "press_elements[{d}] \"{s}\"", .{ k, seq.labels[k][0..seq.label_lens[k]] });
     rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
@@ -347,13 +358,6 @@ pub fn flushProposals(rt: *Runtime) void {
                     if (el.geom_ver <= p.planned_at) p.target = id;
                 }
             }
-            // Background-first: a plain click on a pressable control runs as its accessibility press (no pointer,
-            // no focus change, no foreground authorization; verified through AT-SPI state).
-            if (rt.opts.background_first and p.kind == abi.ActionKind.click and p.target != 0) {
-                if (rt.engine.store.get(p.target)) |el| {
-                    if (moonwake.press_policy.clickAsPress(el.role, el.flags, p.arg & 0xFFFF, p.arg >> 16)) p.kind = abi.ActionKind.ax_press;
-                }
-            }
         }
         if (p.kind == abi.ActionKind.type_text and p.target == 0) {
             // Typing goes to the focused element: bind it so secure fields are protected.
@@ -363,6 +367,11 @@ pub fn flushProposals(rt: *Runtime) void {
                 }
             }
         }
+        // Background-first: the least intrusive rung that does the same thing (a click on a pressable control is
+        // its accessibility press, typing into an empty focused field is setting its value, keys go to the
+        // window), then the injection taint.
+        guard.lower(rt, &p);
+        guard.applyTaint(rt, &p);
         rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
     }
     rt.n_pending_props = 0;

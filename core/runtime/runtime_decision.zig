@@ -258,6 +258,7 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode) void {
     if (mode != .task and rt.last_finish == .done and rt.agent.goal_len > 0 and now - rt.task_start_ns < 10 * 60 * std.time.ns_per_s) {
         rt.agent.instruct(now, gen, text);
     } else {
+        @import("runtime_guard.zig").resetTask(&rt.guard);
         rt.agent.start(now, gen, text);
     }
     rt.emitf(.status, 0, "Task: {s}", .{text});

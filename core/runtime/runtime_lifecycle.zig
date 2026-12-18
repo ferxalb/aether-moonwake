@@ -92,6 +92,7 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
         .req_bufs = .{ try gpa.alloc(u8, 8 * 1024 * 1024), try gpa.alloc(u8, 8 * 1024 * 1024) },
     };
     rt.agent.cfg.max_steps = opts.max_steps;
+    @import("runtime_redact.zig").configure(&rt.redaction);
     if (opts.target_pid > 0 or opts.target_title.len > 0) rt.ax.setTarget(opts.target_pid, opts.target_title);
     try rt.ax_ids.ensureTotalCapacity(gpa, 1100);
     try rt.ax_seen.ensureTotalCapacity(gpa, 1100);

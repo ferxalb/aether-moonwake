@@ -38,6 +38,8 @@ const engine_cmds = @import("runtime_engine.zig");
 const observe = @import("runtime_observe.zig");
 const workers = @import("runtime_workers.zig");
 const link = @import("runtime_link.zig");
+const runtime_redact = @import("runtime_redact.zig");
+const runtime_guard = @import("runtime_guard.zig");
 
 pub const version = "0.0.1.rc-03";
 
@@ -116,6 +118,10 @@ pub const Runtime = struct {
     mon_last_active_win: u64 = 0,
     mon_mutex: sync.Mutex = .{},
     desk_op_mu: sync.Mutex = .{}, // serializes synchronous deskActRun / deskProc across concurrent callers
+
+    // ---- egress redaction (AX worker publishes, capture worker applies) and decision-thread model guards
+    redaction: runtime_redact.State = .{},
+    guard: runtime_guard.State = .{},
 
     // ---- ax worker
     ax: mac.Ax,

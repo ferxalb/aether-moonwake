@@ -44,7 +44,11 @@ pub const Capturer = struct {
     x11: ?*OdlX11 = null,
     overlay: overlay_x11.Overlay = .{},
     bufs: [2][]align(64) u8,
+    /// scratch copy for redacted encoding (the frames used for local pixel checks stay intact)
+    redact_buf: []align(64) u8,
     png_scratch: []u8,
+    /// always false: X11 capture has no "no new frame" signal (XDamage drives change detection instead)
+    unchanged: bool = false,
     cur: u1 = 0,
     have_prev: bool = false,
     stride: u32,
@@ -62,6 +66,8 @@ pub const Capturer = struct {
         const b0 = try gpa.alignedAlloc(u8, .@"64", frame_len);
         errdefer gpa.free(b0);
         const b1 = try gpa.alignedAlloc(u8, .@"64", frame_len);
+        errdefer gpa.free(b1);
+        const red = try gpa.alignedAlloc(u8, .@"64", frame_len);
         @memset(b0, 0);
         @memset(b1, 0);
         const x11 = odl_x11_open(enable_overlay);
@@ -70,6 +76,7 @@ pub const Capturer = struct {
             .x11 = x11,
             .overlay = if (enable_overlay != 0 and x11 != null) overlay_x11.Overlay.init(gpa, x11.?) else .{},
             .bufs = .{ b0, b1 },
+            .redact_buf = red,
             .png_scratch = png_scratch,
             .stride = stride,
         };
@@ -160,6 +167,20 @@ pub const Capturer = struct {
         return if (n > 0) out[0..n] else null;
     }
 
+    /// Encodes the current frame with `rects` painted opaque (core redact.zig) on a scratch copy. Without rects
+    /// the frame is encoded directly, without a copy.
+    pub fn encodeRedacted(c: *Capturer, fmt: Format, quality: f32, rects: []const moonwake.abi.Rect, out: []u8) ?[]u8 {
+        if (rects.len == 0) return c.encode(fmt, quality, out);
+        @memcpy(c.redact_buf, c.bufs[c.cur]);
+        _ = moonwake.redact.apply(c.redact_buf, c.display.model_w, c.display.model_h, c.stride, rects);
+        const n = odl_encode_png_bgra(c.redact_buf.ptr, c.stride, c.display.model_w, c.display.model_h, c.png_scratch.ptr, c.png_scratch.len, out.ptr, out.len);
+        return if (n > 0) out[0..n] else null;
+    }
+
+    pub fn backendName(_: *const Capturer) []const u8 {
+        return "x11";
+    }
+
     /// Encode a clipped sub-rectangle of the current frame as compressed PNG.
     pub fn encodeRegion(c: *Capturer, r: moonwake.abi.Rect, out: []u8) ?[]u8 {
         if (r.w <= 0 or r.h <= 0) return null;
@@ -238,6 +259,13 @@ pub const Input = struct {
     pub fn click(in: *const Input, p: Point, button: u32, count: u32, _: u32, _: i64) void {
         noteEcho(p);
         odl_fg_click(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), button, count);
+    }
+
+    /// What background input `window_id` can take (core action_ladder.Caps): X11 window-targeted events for every
+    /// kind. Toolkits that ignore synthetic events end as unverified, and the guard then stops using the window rung.
+    pub fn backgroundCaps(in: *const Input, window_id: u64) moonwake.action_ladder.Caps {
+        const ok = in.x11 != null and window_id != 0;
+        return .{ .bg_click = ok, .bg_scroll = ok, .bg_key = ok, .bg_type = ok };
     }
 
     pub fn bgClick(in: *const Input, window_id: u64, p: Point, button: u32, count: u32) bool {

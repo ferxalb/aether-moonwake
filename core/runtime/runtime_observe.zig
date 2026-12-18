@@ -47,6 +47,7 @@ pub fn setCapture(rt: *Runtime, interval: u64) void {
 
 pub fn requestObservation(rt: *Runtime) void {
     rt.obs_waiting = true;
+    rt.kickMonitor(); // fresh window positions for redaction and the map before the frame settles
     rt.cap_mutex.lock();
     rt.cap_obs_req +%= 1;
     rt.cap_cond.signal();

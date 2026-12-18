@@ -117,18 +117,20 @@ pub fn statusText(rt: *Runtime, buf: []u8) []const u8 {
     const s = rt.statsSnapshot();
     const e = rt.engineStats();
     return std.fmt.bufPrint(buf,
-        \\{{"tasks":{d},"requests":{d},"steps":{d},"actions_posted":{d},"actions_rejected":{d},"actions_stale":{d},"takeovers":{d},"observations":{d},"tokens_in":{d},"tokens_cached":{d},"tokens_out":{d},"last_first_event_ms":{d:.1},"last_first_action_ms":{d:.1},"last_settle_ms":{d:.1},"last_screenshot_bytes":{d},"transport":"{s}","ws_connects":{d},"engine_gen":{d},"engine_elements":{d},"busy":{}}}
+        \\{{"tasks":{d},"requests":{d},"steps":{d},"actions_posted":{d},"actions_rejected":{d},"actions_stale":{d},"takeovers":{d},"observations":{d},"tokens_in":{d},"tokens_cached":{d},"tokens_out":{d},"last_first_event_ms":{d:.1},"last_first_action_ms":{d:.1},"last_settle_ms":{d:.1},"last_screenshot_bytes":{d},"transport":"{s}","ws_connects":{d},"engine_gen":{d},"engine_elements":{d},"busy":{},"capture":"{s}","frames_redacted":{d},"injection_taints":{d},"map_deltas":{d},"map_bytes_saved":{d},"rungs":{{"accessibility":{d},"window":{d},"foreground":{d}}}}}
     , .{
-        s.tasks,                                       s.requests,                                   s.steps,          s.actions_posted,
-        s.actions_rejected,                            s.actions_stale,                              s.takeovers,      s.observations,
-        s.tokens_in,                                   s.tokens_cached,                              s.tokens_out,     @as(f64, @floatFromInt(s.last_ttfe_ns)) / 1e6,
+        s.tasks,                                       s.requests,                                   s.steps,            s.actions_posted,
+        s.actions_rejected,                            s.actions_stale,                              s.takeovers,        s.observations,
+        s.tokens_in,                                   s.tokens_cached,                              s.tokens_out,       @as(f64, @floatFromInt(s.last_ttfe_ns)) / 1e6,
         @as(f64, @floatFromInt(s.last_ttfa_ns)) / 1e6, @as(f64, @floatFromInt(s.last_obs_ns)) / 1e6, s.last_obs_bytes,
         switch (s.transport) {
             1 => "websocket",
             2 => "http",
             else => "none",
         },
-        s.ws_connects,                                 e.gen,                                        e.elements,       rt.busy(),
+        s.ws_connects,                                 e.gen,                                        e.elements,         rt.busy(),
+        rt.cap.backendName(),                          s.frames_redacted,                            s.injection_taints, s.map_deltas,
+        s.map_bytes_saved,                             s.rung_ax,                                    s.rung_window,      s.rung_foreground,
     }) catch "{}";
 }
 

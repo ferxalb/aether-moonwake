@@ -16,7 +16,7 @@ Without an API key (`OPENAI_API_KEY`, or the Keychain on macOS), AETHER Moonwake
 
 ## What AETHER Moonwake can access
 
-- **Screen pixels.** Linux uses X11 (XComposite window capture, root-window region capture) and XDamage change notifications. macOS uses CoreGraphics. Frames are kept in memory only and reused in fixed buffers.
+- **Screen pixels.** Linux uses X11 (XComposite window capture, root-window region capture) and XDamage change notifications. macOS uses a ScreenCaptureKit stream while frames are needed, with CoreGraphics as the fallback. Frames are kept in memory only and reused in fixed buffers.
 - **Accessibility tree.** Linux uses AT-SPI 2 and macOS uses the Accessibility API. AETHER Moonwake reads window titles, application names, element roles, labels, values, states and geometry for up to 8 tracked windows. It does not read values of secure (password) fields: the map shows them as `secure` with no value.
 - **Window list (macOS).** The window server's list of on-screen windows: application name, process id, window geometry and stacking, and the window title only when Screen Recording is granted. macOS shows no prompt for this list. It is kept in memory only.
 - **Input.** Linux uses XTest for foreground input, X events sent to a specific window for background input, and AT-SPI actions. macOS uses CoreGraphics events. Synthetic input is tagged so the engine can tell it apart from human input.
@@ -42,8 +42,12 @@ A model request happens only when all of the following are true: an API key is c
 
 1. Your task text and corrections.
 2. Fixed operating instructions.
-3. A **compact desktop map**, at most about 1.5 KB: application and window names, plus roles, labels and non-secure values of visible controls.
-4. A **compressed screenshot of the main display** at up to 1280 px wide, plus further screenshots after actions while the task runs. **Screenshots are not redacted.** Anything visible on the main display may be included, even though secure-field values are left out of the structured map. Close or move sensitive windows before you escalate a task.
+3. A **compact desktop map**, at most about 1.5 KB: application and window names, plus roles, labels and non-secure values of visible controls. On a chained conversation later turns carry only the lines that changed.
+4. A **compressed screenshot of the main display** at up to 1280 px wide, plus further screenshots after actions while the task runs. **Screenshots are redacted, but only in part.** Before encoding, AETHER Moonwake paints opaque boxes over:
+   - the secure (password) fields of the tracked application, padded, and following their window if it moved after the accessibility snapshot;
+   - every window of an excluded application. By default these are Passwords, Keychain Access, 1Password, Bitwarden, KeePassXC, Dashlane and Enpass. Add more with `MOONWAKE_REDACT_APPS="Signal, Messages"` (exact application names) or remove the defaults with `MOONWAKE_REDACT_DEFAULTS=0`.
+
+   Everything else visible on the main display may be included: other applications' secure fields, documents, notifications and messages. Close or move sensitive windows, or exclude their applications, before you escalate a task. The same redaction applies to screenshots returned to MCP clients.
 5. Results of earlier steps in the same task, such as "done", "unverified" or a refusal reason.
 
 How long the provider keeps this data and how it uses it are governed by your agreement with that provider.
@@ -51,6 +55,8 @@ How long the provider keeps this data and how it uses it are governed by your ag
 ## Safety controls that apply to every mode
 
 - Consequential actions (send, delete, purchase, credentials, system settings) require human confirmation, whether they come from a labelled control (English, Spanish, Portuguese, French, German or Italian), a key combination, or a Return, Enter or Space press that would activate such a control. Labels in non-Latin scripts are not recognised yet. Use `--confirm deny` to refuse them automatically when no person is present.
+- Text on the screen is treated as data. If the desktop map contains text that addresses an AI agent and tries to override its instructions (for example "ignore previous instructions" or "si eres una IA"), the task is tainted. Every further step that types, presses or submits then needs your confirmation, and the model is told to follow only your task. This is a tripwire, not a guarantee: injected text that avoids the known phrases, or appears only in pixels, is not detected.
+- The confirmation lexicon also covers "approve" and its translations.
 - Human input on the agent's target window stops pending actions immediately. In legacy mode, any human input stops them.
 - An action is reported as `Done.` only after its effect is observed. Otherwise it is reported as `Unverified` or refused.
 - Only connect trusted MCP clients. A connected client can observe and control your desktop through the tools listed in [examples/mcp](examples/mcp/README.md).

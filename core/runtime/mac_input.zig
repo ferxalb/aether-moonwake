@@ -218,6 +218,13 @@ pub const Input = struct {
 
     /// Owner pid of a window that may receive background keyboard input: a real CGWindowID (not a fallback id)
     /// that is currently the frontmost window of its process.
+    /// What background input `window_id` can take now (core action_ladder.Caps): keys and text only, and only while
+    /// the window is its process's frontmost window. No background pointer input on macOS.
+    pub fn backgroundCaps(_: *const Input, window_id: u64) @import("moonwake").action_ladder.Caps {
+        const ok = backgroundPid(window_id) != null;
+        return .{ .bg_key = ok, .bg_type = ok };
+    }
+
     fn backgroundPid(window_id: u64) ?i32 {
         if (window_id == 0 or window_id > std.math.maxInt(u32)) return null;
         var l: mac_win.List = .{};

@@ -125,7 +125,7 @@ pub fn build(b: *std.Build) void {
         if (target.result.os.tag == .macos) {
             const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
             rt_mod.linkSystemLibrary("objc", .{});
-            for ([_][]const u8{ "CoreFoundation", "CoreGraphics", "ApplicationServices", "ImageIO", "Security", "AudioToolbox", "CoreAudio" }) |fw| {
+            for ([_][]const u8{ "CoreFoundation", "CoreGraphics", "ApplicationServices", "ImageIO", "Security", "AudioToolbox", "CoreAudio", "ScreenCaptureKit", "CoreMedia", "CoreVideo" }) |fw| {
                 rt_mod.linkFramework(fw, .{});
                 capi_mod.linkFramework(fw, .{});
             }

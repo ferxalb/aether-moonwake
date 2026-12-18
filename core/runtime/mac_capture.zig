@@ -1,8 +1,10 @@
-//! macOS display geometry and capture: CoreGraphics display capture scaled to model space, ImageIO encoding.
+//! macOS display geometry and capture: a ScreenCaptureKit stream scaled to model space by the system
+//! (mac_sck.zig), CoreGraphics display capture as the fallback, ImageIO encoding with egress redaction.
 const std = @import("std");
 const moonwake = @import("moonwake");
 const cf = @import("cf.zig");
 const sync = @import("sync.zig");
+const sck = @import("mac_sck.zig");
 
 pub const Display = struct {
     id: cf.CGDirectDisplayID,
@@ -61,18 +63,32 @@ pub const Capturer = struct {
     stride: u32,
     frames: u64 = 0,
     last_capture_ns: u64 = 0,
+    /// scratch copy for redacted encoding (the frames used for local pixel checks stay intact)
+    scratch: []align(64) u8,
+    scratch_ctx: cf.CGContextRef,
+    /// the last `capture` found the screen unchanged (ScreenCaptureKit delivered no new frame): nothing swapped
+    unchanged: bool = false,
+    /// ScreenCaptureKit enabled for this capturer (MOONWAKE_CAPTURE=cg forces the CoreGraphics path)
+    use_sck: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, display: Display) !Capturer {
         const cs = cf.CGColorSpaceCreateDeviceRGB() orelse return error.ColorSpace;
         const stride = display.model_w * 4;
-        var c: Capturer = .{ .display = display, .cs = cs, .bufs = undefined, .ctxs = undefined, .stride = stride };
+        var c: Capturer = .{ .display = display, .cs = cs, .bufs = undefined, .ctxs = undefined, .stride = stride, .scratch = undefined, .scratch_ctx = undefined };
+        if (std.c.getenv("MOONWAKE_CAPTURE")) |v| c.use_sck = !std.mem.eql(u8, std.mem.span(v), "cg");
         for (0..2) |i| {
             c.bufs[i] = try gpa.alignedAlloc(u8, .@"64", @as(usize, stride) * display.model_h);
             @memset(c.bufs[i], 0);
-            c.ctxs[i] = cf.CGBitmapContextCreate(c.bufs[i].ptr, display.model_w, display.model_h, 8, stride, cs, cf.kCGImageAlphaNoneSkipFirst | cf.kCGBitmapByteOrder32Little) orelse return error.BitmapContext;
+            c.ctxs[i] = try bitmap(c.bufs[i], display, cs);
             cf.CGContextSetInterpolationQuality(c.ctxs[i], cf.kCGInterpolationMedium);
         }
+        c.scratch = try gpa.alignedAlloc(u8, .@"64", @as(usize, stride) * display.model_h);
+        c.scratch_ctx = try bitmap(c.scratch, display, cs);
         return c;
+    }
+
+    fn bitmap(buf: []u8, display: Display, cs: cf.CGColorSpaceRef) !cf.CGContextRef {
+        return cf.CGBitmapContextCreate(buf.ptr, display.model_w, display.model_h, 8, display.model_w * 4, cs, cf.kCGImageAlphaNoneSkipFirst | cf.kCGBitmapByteOrder32Little) orelse error.BitmapContext;
     }
 
     pub fn current(c: *const Capturer) []const u8 {
@@ -82,9 +98,34 @@ pub const Capturer = struct {
         return c.bufs[c.cur ^ 1];
     }
 
-    /// Captures a new frame into the next buffer. Without Screen Recording permission macOS returns only the
-    /// desktop and menu bar (no other windows); callers check `screenRecordingGranted` first.
+    /// Captures a new frame into the next buffer: from the ScreenCaptureKit stream when it is usable (an unchanged
+    /// screen costs nothing: `unchanged` is set and no buffer is swapped), else from CoreGraphics. Without Screen
+    /// Recording permission macOS returns only the desktop and menu bar; callers check `screenRecordingGranted`.
     pub fn capture(c: *Capturer) !void {
+        c.unchanged = false;
+        if (c.use_sck and sck.usable()) {
+            const was_running = sck.running();
+            if (sck.start(c.display.id, c.display.model_w, c.display.model_h)) {
+                const next = c.cur ^ 1;
+                // A fresh stream delivers its first frame shortly after it starts: wait for it, do not fall back.
+                const wait: u64 = if (!was_running or c.frames == 0) 500 * std.time.ns_per_ms else 0;
+                switch (sck.take(c.bufs[next], wait)) {
+                    .new => {
+                        c.have_prev = c.frames > 0;
+                        c.cur = next;
+                        c.frames += 1;
+                        c.last_capture_ns = sync.now();
+                        return;
+                    },
+                    .unchanged => if (c.frames > 0) {
+                        c.unchanged = true;
+                        c.last_capture_ns = sync.now();
+                        return;
+                    },
+                    .failed => {},
+                }
+            }
+        }
         const img = cf.CGDisplayCreateImage(c.display.id) orelse return error.CaptureFailed;
         defer cf.CGImageRelease(img);
         const next = c.cur ^ 1;
@@ -99,6 +140,7 @@ pub const Capturer = struct {
     /// Test mode: draws a synthetic frame instead of capturing (a marker whose position encodes `version`), so the
     /// full loop, differencing and settle detection run without Screen Recording permission or a real desktop.
     pub fn synthetic(c: *Capturer, version: u32) void {
+        c.unchanged = false;
         const next = c.cur ^ 1;
         const buf = c.bufs[next];
         const w = c.display.model_w;
@@ -125,9 +167,33 @@ pub const Capturer = struct {
     pub const Format = enum { jpeg, png };
     pub const default_mime = "image/jpeg";
 
-    /// Encodes the current frame; returns the bytes copied into `out` (null if `out` is too small).
+    /// The capture worker has no consumer: stop the stream, so nothing is captured (and the system recording
+    /// indicator goes away) until the next request.
+    pub fn idle(_: *Capturer) void {
+        sck.stop();
+    }
+
+    pub fn backendName(c: *const Capturer) []const u8 {
+        return if (c.use_sck and sck.usable()) "screencapturekit" else "coregraphics";
+    }
+
+    /// Encodes the current frame; returns the bytes copied into `out` (null if `out` is too small). Local use
+    /// only: frames that leave the process go through `encodeRedacted`.
     pub fn encode(c: *Capturer, fmt: Format, quality: f32, out: []u8) ?[]u8 {
-        const img = cf.CGBitmapContextCreateImage(c.ctxs[c.cur]) orelse return null;
+        return encodeCtx(c.ctxs[c.cur], fmt, quality, out);
+    }
+
+    /// Encodes the current frame with `rects` painted opaque (core redact.zig) on a scratch copy. Without rects
+    /// the frame is encoded directly, without a copy.
+    pub fn encodeRedacted(c: *Capturer, fmt: Format, quality: f32, rects: []const moonwake.abi.Rect, out: []u8) ?[]u8 {
+        if (rects.len == 0) return c.encode(fmt, quality, out);
+        @memcpy(c.scratch, c.bufs[c.cur]);
+        _ = moonwake.redact.apply(c.scratch, c.display.model_w, c.display.model_h, c.stride, rects);
+        return encodeCtx(c.scratch_ctx, fmt, quality, out);
+    }
+
+    fn encodeCtx(ctx: cf.CGContextRef, fmt: Format, quality: f32, out: []u8) ?[]u8 {
+        const img = cf.CGBitmapContextCreateImage(ctx) orelse return null;
         defer cf.CGImageRelease(img);
         const data = cf.CFDataCreateMutable(null, 0) orelse return null;
         defer cf.CFRelease(data);

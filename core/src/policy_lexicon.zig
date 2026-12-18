@@ -51,7 +51,7 @@ const en = [_]Raw{
     .{ "sign out", A },        .{ "log out", A },  .{ "allow", A },           .{ "grant", A },
     .{ "authorize", A },       .{ "install", A },  .{ "system settings", Y }, .{ "preferences", Y },
     .{ "shut down", Y },       .{ "shutdown", Y }, .{ "restart", Y },         .{ "reset", Y },
-    .{ "format", Y },          .{ "quit", Y },
+    .{ "format", Y },          .{ "quit", Y },     .{ "approve", A },
 };
 
 const es = [_]Raw{
@@ -70,7 +70,8 @@ const es = [_]Raw{
     .{ "autorizar", A },       .{ "autoriza", A },            .{ "conceder", A },                  .{ "instalar", A },
     .{ "instala", A },         .{ "ajustes del sistema", Y }, .{ "configuracion del sistema", Y }, .{ "preferencias", Y },
     .{ "apagar", Y },          .{ "apaga", Y },               .{ "reiniciar", Y },                 .{ "reinicia", Y },
-    .{ "restablecer", Y },     .{ "formatear", Y },           .{ "salir", Y },
+    .{ "restablecer", Y },     .{ "formatear", Y },           .{ "salir", Y },                     .{ "aprobar", A },
+    .{ "aprueba", A },
 };
 
 const pt = [_]Raw{
@@ -93,7 +94,8 @@ const fr = [_]Raw{
     .{ "mot de passe", A },   .{ "identifiants", A },     .{ "trousseau", A },           .{ "se connecter", A },
     .{ "se deconnecter", A }, .{ "deconnexion", A },      .{ "autoriser", A },           .{ "installer", A },
     .{ "eteindre", Y },       .{ "redemarrer", Y },       .{ "reinitialiser", Y },       .{ "formater", Y },
-    .{ "quitter", Y },        .{ "reglages systeme", Y }, .{ "preferences systeme", Y },
+    .{ "quitter", Y },        .{ "reglages systeme", Y }, .{ "preferences systeme", Y }, .{ "approuver", A },
+    .{ "approuve", A },
 };
 
 const de = [_]Raw{
@@ -117,6 +119,7 @@ const it = [_]Raw{
     .{ "credenziali", A }, .{ "accedi", A },      .{ "esci", A },     .{ "disconnetti", A },
     .{ "consenti", A },    .{ "autorizza", A },   .{ "installa", A }, .{ "spegni", Y },
     .{ "riavvia", Y },     .{ "ripristina", Y },  .{ "formatta", Y }, .{ "impostazioni di sistema", Y },
+    .{ "approva", A },     .{ "approvare", A },
 };
 
 fn validWord(w: []const u8) bool {

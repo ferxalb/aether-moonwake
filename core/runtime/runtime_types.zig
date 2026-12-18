@@ -109,6 +109,14 @@ pub const Stats = struct {
     last_obs_ns: u64 = 0,
     last_obs_bytes: u64 = 0,
     ws_connects: u64 = 0,
+    /// egress redaction and model guards (runtime_redact.zig, runtime_guard.zig)
+    frames_redacted: u64 = 0,
+    injection_taints: u64 = 0,
+    map_deltas: u64 = 0,
+    map_bytes_saved: u64 = 0,
+    rung_ax: u64 = 0,
+    rung_window: u64 = 0,
+    rung_foreground: u64 = 0,
     transport: u8 = 0, // 0 none, 1 websocket, 2 http
 };
 

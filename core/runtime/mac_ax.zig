@@ -6,6 +6,7 @@ const sync = @import("sync.zig");
 const mac_win = @import("mac_win.zig");
 const attr = @import("mac_ax_attr.zig");
 const OdlAxWin = @import("mac_types.zig").OdlAxWin;
+const Observer = @import("mac_observer.zig").Observer;
 
 const Role = attr.Role;
 const Node = attr.Node;
@@ -52,6 +53,8 @@ pub const Ax = struct {
     target_pid: i32 = 0,
     target_title: [128]u8 = @splat(0),
     cg: mac_win.List = .{},
+    /// accessibility notifications of the snapshotted application (mac_observer.zig), pumped by the AX worker
+    observer: Observer = .{},
 
     pub fn init(gpa: std.mem.Allocator, cap: usize) !Ax {
         return .{ .nodes = try gpa.alloc(Node, cap) };
@@ -62,6 +65,14 @@ pub const Ax = struct {
         @memset(&a.target_title, 0);
         const n = @min(title.len, a.target_title.len - 1);
         @memcpy(a.target_title[0..n], title[0..n]);
+    }
+
+    /// Services accessibility notifications of the snapshotted application (the explicit target before the first
+    /// snapshot). Non-blocking; the AX worker snapshots when `count` > 0. Same shape as the Linux PAL's pump.
+    pub fn pumpEvents(a: *Ax) struct { count: u32, flags: u32, pid: i32 } {
+        a.observer.watch(if (a.pid > 0) a.pid else a.target_pid);
+        const r = a.observer.pump();
+        return .{ .count = r.count, .flags = r.flags, .pid = r.pid };
     }
 
     fn targetTitle(a: *const Ax) []const u8 {

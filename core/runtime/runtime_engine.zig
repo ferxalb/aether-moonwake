@@ -158,6 +158,7 @@ pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
         }
         return;
     }
+    @import("runtime_guard.zig").onOutcome(rt, id, reason, detail);
     rt.agent.actionOutcome(now, id, reason, detail);
 }
 
