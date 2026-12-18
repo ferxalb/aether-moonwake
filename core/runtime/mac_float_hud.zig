@@ -1,8 +1,6 @@
 //! Native macOS floating bar built from system controls: a Liquid Glass capsule (macOS 26+, behind-window blur
-//! before) that follows the light or dark appearance, holding an always-editable prompt field and a
-//! microphone accessory button. While a task runs, the capsule widens to reveal a stop button, and a glass
-//! droplet with the system spinner slides out beneath it; on Liquid Glass the two surfaces share a merge
-//! container, so the droplet visibly separates from the bar. Steady state does no per-frame work.
+//! before) that renders exclusively from authoritative `mac_hud_model.ViewModel` state and capabilities.
+//! Steady state does no per-frame work.
 const std = @import("std");
 const cf = @import("cf.zig");
 const objc = @import("mac_objc.zig");
@@ -12,6 +10,7 @@ const bubble = @import("mac_float_bubble.zig");
 const place = @import("mac_float_place.zig");
 const view = @import("mac_float_hud_view.zig");
 const corner = @import("mac_float_corner.zig");
+const model = @import("mac_hud_model.zig");
 const History = @import("mac_float_history.zig").History;
 
 const Id = objc.Id;
@@ -19,27 +18,16 @@ const Z = objc.Z;
 
 pub const Mode = enum { voice, prompt };
 
-pub const VisualState = enum {
-    idle,
-    listening,
-    working,
-    paused,
-    err,
-};
-
 pub const Callbacks = struct {
     on_submit: *const fn ([]const u8) void,
     on_toggle_mic: *const fn () void,
     on_open_settings: *const fn () void,
     on_stop: *const fn () void,
-    /// The corner control was clicked; `cornerKind` says whether it offered pause or resume.
+    on_hide: *const fn () void,
     on_pause_resume: *const fn () void,
 };
 
-const bar_w = view.bar_w;
-const bar_w_busy = view.bar_w_busy;
 const win_h = view.win_h;
-const btn = view.btn;
 const rise: f64 = 8; // points the bar travels while appearing and disappearing
 const success_s: f64 = 1.2; // how long the bar stays green after a task completes
 
@@ -50,9 +38,11 @@ const Hud = struct {
     ready: bool = false,
     visible: bool = false,
     mode: Mode = .voice,
-    vstate: VisualState = .idle,
     has_mic: bool = true,
-    busy: bool = false,
+    show_stop: bool = false,
+    show_spinner: bool = false,
+    bar_tint_kind: model.BarTint = .none,
+    mic_visual: model.MicVisual = .off,
     cbs: ?Callbacks = null,
 
     target: Id = null,
@@ -66,16 +56,14 @@ const Hud = struct {
     stop_btn: Id = null,
     menu_badge: Id = null,
     menu_mode: Id = null,
+    menu_stop: Id = null,
     mic_on: Id = null,
     mic_off: Id = null,
     mic_none: Id = null,
 
-    /// Last applied audio step; `audio_steps + 1` forces the next update.
     audio_step: u32 = audio_steps + 1,
-    state_applied: bool = false,
-    /// Origin of the last programmatic placement, to tell a user drag apart from our own moves.
+    applied_once: bool = false,
     placed: cf.CGPoint = .{ .x = 0, .y = 0 },
-    /// Where the user dragged the bar this session; reused the next time it opens.
     pin: ?place.Pin = null,
 };
 
@@ -100,6 +88,7 @@ pub fn init(cbs: Callbacks) bool {
     hud.stop_btn = v.stop_btn;
     hud.menu_badge = v.menu_badge;
     hud.menu_mode = v.menu_mode;
+    hud.menu_stop = v.menu_stop;
     if (!bubble.init("MoonwakeFloatPanel")) return false;
     if (!corner.init("MoonwakeFloatPanel", hud.target, "onPauseResume:")) return false;
     objc.set(hud.prompt_field, "setDelegate:", hud.target);
@@ -114,7 +103,7 @@ pub fn show(mode: Mode, has_mic: bool) void {
     hud.mode = if (has_mic) mode else .prompt;
     const was_visible = hud.visible;
     hud.visible = true;
-    applyMode();
+    applyMicChrome();
     if (was_visible) {
         layout(true);
     } else {
@@ -124,17 +113,21 @@ pub fn show(mode: Mode, has_mic: bool) void {
         glass.present(hud.win, frame, rise);
     }
     focusPrompt();
-    applyState();
 }
 
 pub fn hide() void {
-    if (!hud.ready) return;
-    if (!hud.visible) return;
+    if (!hud.ready or !hud.visible) return;
     hud.visible = false;
+    glass.cancelPerform(hud.target, "onRestoreTint:");
     const cur = objc.getRect(hud.win, "frame");
     if (place.dragged(cur.origin, hud.placed)) hud.pin = place.pinOf(cur);
     glass.dismiss(hud.win, rise);
-    objc.set(hud.drop_spinner, "stopAnimation:", null);
+    if (hud.show_spinner) {
+        hud.show_spinner = false;
+        setDroplet(false);
+    } else {
+        objc.set(hud.drop_spinner, "stopAnimation:", null);
+    }
     corner.update(.hidden);
     hideBubble();
 }
@@ -147,38 +140,62 @@ pub fn currentMode() Mode {
     return hud.mode;
 }
 
-pub fn currentState() VisualState {
-    return hud.vstate;
-}
-
-pub fn cornerKind() corner.Kind {
-    return corner.current();
-}
-
 pub fn setMode(mode: Mode, has_mic: bool) void {
     hud.has_mic = has_mic;
     hud.mode = if (has_mic) mode else .prompt;
     if (!hud.ready or !hud.visible) return;
-    applyMode();
+    applyMicChrome();
     focusPrompt();
 }
 
-pub fn setState(vstate: VisualState, text: []const u8) void {
-    const changed = vstate != hud.vstate;
-    hud.vstate = vstate;
+/// Renders exclusively from an authoritative `mac_hud_model.ViewModel`.
+pub fn applyViewModel(vm: model.ViewModel) void {
     if (!hud.ready) return;
-    if (vstate == .idle) {
-        setPlaceholder(defaultPlaceholder());
-    } else if (text.len > 0) {
-        setPlaceholder(objc.strSlice(text));
+
+    if (vm.placeholder.len > 0) {
+        objc.set(hud.prompt_field, "setPlaceholderString:", objc.strSlice(vm.placeholder));
     }
-    if (changed or !hud.state_applied) applyState();
+    if (vm.a11y_status.len > 0) {
+        objc.set(hud.bar.root, "setAccessibilityValue:", objc.strSlice(vm.a11y_status));
+    }
+
+    if (vm.mic_visual != hud.mic_visual or !hud.applied_once) {
+        hud.mic_visual = vm.mic_visual;
+        applyMicChrome();
+    }
+
+    if (vm.flash_success) {
+        hud.bar_tint_kind = vm.bar_tint;
+        flashSuccess();
+    } else if (vm.bar_tint != hud.bar_tint_kind or !hud.applied_once) {
+        glass.cancelPerform(hud.target, "onRestoreTint:");
+        hud.bar_tint_kind = vm.bar_tint;
+        glass.applyTint(hud.bar, hud.bar_tint, tintFor(vm.bar_tint));
+    }
+
+    if (vm.show_stop != hud.show_stop or !hud.applied_once) {
+        hud.show_stop = vm.show_stop;
+        objc.setBool(hud.menu_stop, "setEnabled:", vm.show_stop);
+        if (hud.visible) layout(false) else placeControls(false);
+    }
+
+    if (vm.show_spinner != hud.show_spinner or !hud.applied_once) {
+        hud.show_spinner = vm.show_spinner;
+        setDroplet(vm.show_spinner and hud.visible);
+    }
+
+    const ck: corner.Kind = switch (vm.corner) {
+        .hidden => .hidden,
+        .pausable => .pausable,
+        .resumable => .resumable,
+    };
+    corner.update(if (hud.visible) ck else .hidden);
+    hud.applied_once = true;
 }
 
-/// Drives the microphone glyph from RMS while listening. Called at the session tick rate; does nothing
-/// unless the quantized level changes.
+/// Drives the microphone glyph from RMS independently of task state while voice is active.
 pub fn setAudioLevel(rms: u32) void {
-    if (!hud.ready or !hud.visible or hud.vstate != .listening) return;
+    if (!hud.ready or !hud.visible or hud.mic_visual != .listening) return;
     const full_scale: u32 = 4500;
     const step = @min(rms, full_scale) * audio_steps / full_scale;
     if (step == hud.audio_step) return;
@@ -203,8 +220,7 @@ pub fn hideBubble() void {
     bubble.hide();
 }
 
-/// Completion feedback: the bar turns green briefly, then returns to the tint of the current state.
-pub fn flashSuccess() void {
+fn flashSuccess() void {
     if (!hud.ready or !hud.visible) return;
     glass.applyTint(hud.bar, hud.bar_tint, glass.withAlpha(glass.systemColor("systemGreenColor"), 0.30));
     glass.performLater(hud.target, "onRestoreTint:", success_s);
@@ -220,13 +236,13 @@ fn registerClasses() bool {
         .{ .name = "onToggleMic:", .func = onToggleMic },
         .{ .name = "onSettings:", .func = onSettings },
         .{ .name = "onStop:", .func = onStop },
+        .{ .name = "onHide:", .func = onHide },
         .{ .name = "onRestoreTint:", .func = onRestoreTint },
         .{ .name = "onPauseResume:", .func = onPauseResume },
     };
     for (methods) |m| {
         if (objc.class_addMethod(act_cls, objc.sel(m.name), m.func, "v@:@") == 0) return false;
     }
-    // NSTextFieldDelegate: Up and Down recall earlier prompts.
     const add_cmd: *const fn (Id, Id, CommandFn, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
     if (add_cmd(act_cls, objc.sel("control:textView:doCommandBySelector:"), doCommand, "c@:@@:") == 0) return false;
     objc.objc_registerClassPair(act_cls);
@@ -238,8 +254,6 @@ fn retained(obj: Id) Id {
     return if (obj != null) objc.get(obj, "retain") else null;
 }
 
-/// Activates Moonwake and makes the bar the key window with the caret in the field, so typing goes here at once.
-/// The bar is opened on purpose (shortcut, menu or launch), so taking focus is expected.
 fn focusPrompt() void {
     const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
     if (glass.respondsTo(app, "activate")) {
@@ -251,29 +265,25 @@ fn focusPrompt() void {
     objc.set(hud.win, "makeFirstResponder:", hud.prompt_field);
 }
 
-/// Where the bar opens: the user's pinned spot, near the pointer for a typed prompt without a microphone,
-/// or top-center.
 fn homeFrame() cf.CGRect {
-    const w: f64 = if (hud.busy) bar_w_busy else bar_w;
+    const f = model.layoutControls(hud.show_stop);
     const anchor: place.Anchor = if (hud.pin) |p|
         .{ .pinned = p }
     else if (hud.mode == .prompt and !hud.has_mic)
         .{ .pointer = objc.getPoint(objc.cls("NSEvent"), "mouseLocation") }
     else
         .top_center;
-    return place.frameFor(objc.mainScreenVisibleFrame(), w, win_h, view.top_gap, anchor);
+    return place.frameFor(objc.mainScreenVisibleFrame(), f.bar_width, win_h, view.top_gap, anchor);
 }
 
-/// Places and sizes the window. Width changes keep the bar's center and animate through the window animator
-/// (asynchronous, never the blocking `setFrame:display:animate:`); text views follow autoresizing masks.
 fn layout(reposition: bool) void {
+    const f = model.layoutControls(hud.show_stop);
     var frame: cf.CGRect = undefined;
     if (reposition) {
         frame = homeFrame();
     } else {
-        const w: f64 = if (hud.busy) bar_w_busy else bar_w;
         const cur = objc.getRect(hud.win, "frame");
-        frame = .{ .origin = .{ .x = cur.origin.x + (cur.size.width - w) * 0.5, .y = cur.origin.y }, .size = .{ .width = w, .height = win_h } };
+        frame = .{ .origin = .{ .x = cur.origin.x + (cur.size.width - f.bar_width) * 0.5, .y = cur.origin.y }, .size = .{ .width = f.bar_width, .height = win_h } };
     }
     const animate = !reposition and !glass.reduceMotion();
     objc.setWindowFrame(animated(hud.win, animate), frame, true);
@@ -281,13 +291,13 @@ fn layout(reposition: bool) void {
     placeControls(animate);
 }
 
-/// Microphone and stop button for the current width: the microphone slides left to make room for stop.
+/// Non-overlapping frames for prompt field, microphone button and stop button.
 fn placeControls(animate: bool) void {
-    const w: f64 = if (hud.busy) bar_w_busy else bar_w;
-    const mic_x = w - btn - 10 - (if (hud.busy) btn + 4 else 0);
-    objc.setFrame(animated(hud.mic_btn, animate), .{ .origin = .{ .x = mic_x, .y = 8 }, .size = .{ .width = btn, .height = btn } });
-    objc.setFrame(hud.stop_btn, .{ .origin = .{ .x = w - btn - 8, .y = 8 }, .size = .{ .width = btn, .height = btn } });
-    objc.setBool(hud.stop_btn, "setHidden:", !hud.busy);
+    const f = model.layoutControls(hud.show_stop);
+    objc.setFrame(animated(hud.prompt_field, animate), .{ .origin = .{ .x = f.prompt.x, .y = f.prompt.y }, .size = .{ .width = f.prompt.w, .height = f.prompt.h } });
+    objc.setFrame(animated(hud.mic_btn, animate), .{ .origin = .{ .x = f.mic.x, .y = f.mic.y }, .size = .{ .width = f.mic.w, .height = f.mic.h } });
+    objc.setFrame(hud.stop_btn, .{ .origin = .{ .x = f.stop.x, .y = f.stop.y }, .size = .{ .width = f.stop.w, .height = f.stop.h } });
+    objc.setBool(hud.stop_btn, "setHidden:", f.stop_hidden);
 }
 
 fn animated(obj: Id, animate: bool) Id {
@@ -295,55 +305,30 @@ fn animated(obj: Id, animate: bool) Id {
     return objc.get(obj, "animator") orelse obj;
 }
 
-fn applyMode() void {
-    const is_prompt = hud.mode == .prompt;
-    if (is_prompt or hud.vstate == .idle) setPlaceholder(defaultPlaceholder());
-    const on = hud.has_mic and !is_prompt;
-    const img = if (on) hud.mic_on else if (hud.has_mic) hud.mic_off else hud.mic_none;
+fn applyMicChrome() void {
+    const on = hud.mic_visual == .listening;
+    const avail = hud.mic_visual != .unavailable;
+    const img = if (on) hud.mic_on else if (avail) hud.mic_off else hud.mic_none;
     if (img != null) objc.set(hud.mic_btn, "setImage:", img);
-    objc.set(hud.mic_btn, "setContentTintColor:", micInk());
-    objc.set(hud.mic_btn, "setToolTip:", objc.str(if (!hud.has_mic) "No microphone detected" else if (on) "Listening — click to stop the microphone" else "Click to speak"));
+    const ink = glass.systemColor(if (!avail) "tertiaryLabelColor" else if (on) "controlAccentColor" else "secondaryLabelColor");
+    objc.set(hud.mic_btn, "setContentTintColor:", ink);
+    objc.set(hud.mic_btn, "setToolTip:", objc.str(if (!avail) "No microphone detected" else if (on) "Listening — click to stop the microphone" else "Click to speak"));
+    objc.set(hud.mic_btn, "setAccessibilityValue:", objc.str(if (!avail) "Unavailable" else if (on) "Listening" else "Off"));
     objc.set(hud.menu_mode, "setTitle:", objc.str(if (on) "Type Instead" else "Speak Instead"));
-    objc.setBool(hud.menu_mode, "setEnabled:", hud.has_mic);
+    objc.setBool(hud.menu_mode, "setEnabled:", avail);
     hud.audio_step = audio_steps + 1;
 }
 
-/// Listening is the accent color, available is secondary, no microphone is tertiary: the same hierarchy as
-/// accessory buttons in system search fields.
-fn micInk() Id {
-    return glass.systemColor(if (!hud.has_mic) "tertiaryLabelColor" else if (hud.mode == .voice) "controlAccentColor" else "secondaryLabelColor");
-}
-
-fn tintFor(vstate: VisualState) Id {
-    return switch (vstate) {
+fn tintFor(kind: model.BarTint) Id {
+    return switch (kind) {
+        .success => glass.withAlpha(glass.systemColor("systemGreenColor"), 0.30),
         .paused => glass.withAlpha(glass.systemColor("systemOrangeColor"), 0.30),
-        .err => glass.withAlpha(glass.systemColor("systemRedColor"), 0.30),
-        else => null, // plain system glass, following the light or dark appearance
+        .unverified, .confirm => glass.withAlpha(glass.systemColor("systemYellowColor"), 0.28),
+        .failed => glass.withAlpha(glass.systemColor("systemRedColor"), 0.30),
+        .none => null,
     };
 }
 
-/// Applies tint, width, droplet and motion for the current state. Runs on state changes only.
-fn applyState() void {
-    glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.vstate));
-    hud.audio_step = audio_steps + 1;
-    if (hud.vstate != .listening) objc.set(hud.mic_btn, "setContentTintColor:", micInk());
-
-    const busy = hud.vstate == .working;
-    if (busy != hud.busy) {
-        hud.busy = busy;
-        layout(false);
-        setDroplet(busy);
-    }
-    corner.update(if (!hud.visible) .hidden else switch (hud.vstate) {
-        .working => .pausable,
-        .paused => .resumable,
-        else => .hidden,
-    });
-    hud.state_applied = true;
-}
-
-/// Slides the droplet out of (or back into) the bar. On Liquid Glass the merge container renders the
-/// separation; the system spinner runs while a task runs.
 fn setDroplet(out: bool) void {
     const motion = !glass.reduceMotion();
     const cur = objc.getRect(hud.drop.root, "frame");
@@ -379,8 +364,12 @@ fn onStop(_: Id, _: Id, _: Id) callconv(.c) void {
     if (hud.cbs) |cbs| cbs.on_stop();
 }
 
+fn onHide(_: Id, _: Id, _: Id) callconv(.c) void {
+    if (hud.cbs) |cbs| cbs.on_hide();
+}
+
 fn onRestoreTint(_: Id, _: Id, _: Id) callconv(.c) void {
-    glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.vstate));
+    glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
 }
 
 fn onPauseResume(_: Id, _: Id, _: Id) callconv(.c) void {
@@ -389,8 +378,12 @@ fn onPauseResume(_: Id, _: Id, _: Id) callconv(.c) void {
 
 const CommandFn = *const fn (Id, Id, Id, Id, Id) callconv(.c) u8;
 
-/// Up shows the previous prompt, Down the next one (then an empty field). Returns 1 when handled.
+/// Up/Down recall earlier prompts; Esc (`cancelOperation:`) stops a running task or hides the bar.
 fn doCommand(_: Id, _: Id, _: Id, text_view: Id, cmd: Id) callconv(.c) u8 {
+    if (cmd == objc.sel("cancelOperation:")) {
+        if (hud.cbs) |cbs| cbs.on_stop();
+        return 1;
+    }
     const recalled = if (cmd == objc.sel("moveUp:"))
         history.older()
     else if (cmd == objc.sel("moveDown:"))
@@ -401,12 +394,4 @@ fn doCommand(_: Id, _: Id, _: Id, text_view: Id, cmd: Id) callconv(.c) u8 {
     objc.set(hud.prompt_field, "setStringValue:", objc.strSlice(text));
     objc.set(text_view, "moveToEndOfDocument:", null);
     return 1;
-}
-
-fn defaultPlaceholder() Id {
-    return objc.str(if (!hud.has_mic) "No microphone — type a command" else if (hud.mode == .voice) "Speak or type to control your Mac" else "Control computer");
-}
-
-fn setPlaceholder(text: Id) void {
-    objc.set(hud.prompt_field, "setPlaceholderString:", text);
 }

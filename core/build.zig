@@ -158,6 +158,14 @@ pub fn build(b: *std.Build) void {
         const rt_step = b.step("test-runtime", "Run runtime tests");
         rt_step.dependOn(&b.addRunArtifact(rt_test).step);
 
+        // Runtime C ABI consumer: proves include/moonwake.h and libmoonwake.a agree from C11.
+        const rt_c_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        rt_c_mod.addCSourceFile(.{ .file = b.path("tests/c_runtime_abi_test.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+        rt_c_mod.addIncludePath(b.path("include"));
+        rt_c_mod.linkLibrary(rt_lib);
+        const rt_c_exe = b.addExecutable(.{ .name = "c_runtime_abi_test", .root_module = rt_c_mod, .use_llvm = true });
+        rt_step.dependOn(&b.addRunArtifact(rt_c_exe).step);
+
         const net_mod = b.createModule(.{
             .root_source_file = b.path("runtime/net.zig"),
             .target = target,

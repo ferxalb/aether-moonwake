@@ -70,9 +70,15 @@ pub const EventKind = enum(u32) {
 
 pub const Event = struct {
     kind: EventKind,
-    /// confirm_request: action id; finished: outcome (1 done, 2 failed, 3 stopped); takeover: 1 for a user pause
+    /// confirm_request: action id; finished: legacy outcome (1 done, 2 failed, 3 stopped); takeover: 1 for a user pause
     id: u64 = 0,
     t_ns: u64 = 0,
+    task_id: u64 = 0,
+    op_id: u64 = 0,
+    revision: u64 = 0,
+    gen: u32 = 0,
+    /// terminal outcome for finished events (1 done, 2 failed, 3 stopped, 4 unverified)
+    outcome: u32 = 0,
     text: [1024]u8 = undefined,
     len: u16 = 0,
 
@@ -128,6 +134,10 @@ pub const Msg = struct {
     kind: Kind,
     a: u64 = 0,
     b: u64 = 0,
+    task_id: u64 = 0,
+    op_id: u64 = 0,
+    confirm_id: u64 = 0,
+    gen: u32 = 0,
     flag: bool = false,
     n_rects: u8 = 0,
     rects: [16]abi.Rect = undefined,

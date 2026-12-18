@@ -237,6 +237,15 @@ pub const Tap = struct {
         t.armed.store(on, .release);
     }
 
+    pub fn stop(t: *Tap) void {
+        t.armed.store(false, .release);
+        t.running.store(false, .release);
+        if (t.thread) |th| {
+            th.join();
+            t.thread = null;
+        }
+    }
+
     fn run(t: *Tap) void {
         const x11 = odl_x11_open(0) orelse {
             t.ok.store(2, .release);

@@ -39,10 +39,11 @@ pub const DeskKind = enum(u8) { press, click, set_value, key, scroll };
 /// Decision thread: attempt to match a natural-language or structured request against the local desktop map
 /// (spatial queries like "set Name to alice", "click Open right of Delta") or a trusted learned procedure.
 /// Returns true if handled locally (0 model requests); false to escalate to the configured model.
-pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: bool) bool {
+pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: bool, reserved_task_id: u64) bool {
     // Reject compound multi-step natural language so the model plans it properly.
     if (moonwake.policy.containsIgnoreCase(text, " and ") or moonwake.policy.containsIgnoreCase(text, " then ")) return false;
 
+    const now = sync.now();
     // 1. Check trusted, valid, compatible learned procedure by exact name or "run <name> [k=v...]"
     {
         const trimmed = if (moonwake.policy.startsWithIgnoreCase(text, "run ")) std.mem.trim(u8, text[4..], " \t") else text;
@@ -58,14 +59,30 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
         } else false;
         rt.desk_mu.unlock();
         if (can_run) {
+            const gen = moonwake.moonwake_current_gen(rt.engine);
+            const beg = rt.tracker.beginTask(reserved_task_id, .procedure, gen, now, trimmed);
+            if (beg.superseded) |sup| rt.emitSuperseded(sup);
+            const op_id = rt.tracker.allocOp();
+            rt.proc_active = true;
+            rt.proc_task_id = beg.task_id;
+            rt.proc_op_id = op_id;
+            rt.proc_gen = gen;
+            rt.publishSnapshot();
             // Run blocking procedure replay off the decision thread on auxLoop so decision thread stays responsive.
-            var j: AuxJob = .{ .kind = .desk_proc_run, .from_task = from_task };
+            var j: AuxJob = .{
+                .kind = .desk_proc_run,
+                .from_task = from_task,
+                .task_id = beg.task_id,
+                .op_id = op_id,
+                .gen = gen,
+            };
             const n = @min(trimmed.len, j.text.len);
             @memcpy(j.text[0..n], trimmed[0..n]);
             j.len = @intCast(n);
             if (rt.aux_q.push(j)) return true;
+            rt.proc_active = false;
             rt.emit(.local_result, 1, "Busy; try again.");
-            if (from_task) rt.emitFinished(.failed, "Busy; try again.");
+            _ = rt.finishTracked(beg.task_id, .failed, "Busy; try again.");
             return true;
         }
     }
@@ -115,8 +132,20 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
         }
         rt.desk_mu.unlock();
         if (elem_id != 0 and !secure) {
-            if (rt.local.active) rt.finishLocal(false, "Superseded.");
-            rt.local = .{ .active = true, .from_task = from_task, .kind = intent.IntentKind.type_text };
+            if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
+            const gen = moonwake.moonwake_current_gen(rt.engine);
+            const beg = rt.tracker.beginTask(reserved_task_id, .local, gen, now, text);
+            if (beg.superseded) |sup| rt.emitSuperseded(sup);
+            const op_id = rt.tracker.allocOp();
+            rt.publishSnapshot();
+            rt.local = .{
+                .active = true,
+                .from_task = from_task,
+                .task_id = beg.task_id,
+                .op_id = op_id,
+                .kind = intent.IntentKind.type_text,
+                .gen = gen,
+            };
             rt.localPropose(.{
                 .kind = abi.ActionKind.set_value,
                 .target = elem_id,
@@ -157,8 +186,21 @@ pub fn needAxBeforeInput(_: *const Runtime, win_id: u64) bool {
 /// Decision thread: execute a desk-resolved step through the normal engine action path, so policy, confirmation,
 /// staleness and disabled-target checks all still apply. The desk only chooses the target; it never decides risk.
 pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
-    if (rt.local.active) rt.finishLocal(false, "Superseded.");
-    rt.local = .{ .active = true, .from_task = false, .kind = intent.IntentKind.click };
+    const cur_gen = moonwake.moonwake_current_gen(rt.engine);
+    if (m.gen != 0 and m.gen != cur_gen) {
+        rt.local_ok.store(false, .release);
+        rt.local_unverified.store(false, .release);
+        _ = rt.local_seq.fetchAdd(1, .release);
+        return;
+    }
+    if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
+    rt.local = .{
+        .active = true,
+        .from_task = false,
+        .desk_internal = true,
+        .kind = intent.IntentKind.click,
+        .gen = if (m.gen != 0) m.gen else cur_gen,
+    };
     const kb: u8 = @truncate(m.b);
     if (kb > @backingInt(DeskKind.scroll)) return rt.finishLocal(false, "Bad step.");
     const kind: DeskKind = @fromBackingInt(@intCast(kb));
@@ -219,9 +261,19 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
 pub const StepOutcome = enum { done, unverified, not_executed };
 
 pub fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) StepOutcome {
+    return deskStepWithGen(rt, kind, id, label, value, key, force, 0);
+}
+
+pub fn deskStepWithGen(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool, expected_gen: u32) StepOutcome {
     if (label.len > 255 or 1 + label.len + value.len > text_cap) return .not_executed;
+    if (expected_gen != 0 and moonwake.moonwake_current_gen(rt.engine) != expected_gen) return .not_executed;
     const extra: u64 = if (kind == .scroll) (@as(u64, key) << 16) else 0;
-    var m: Msg = .{ .kind = .desk_act, .a = if (kind == .key) key else id, .b = @as(u64, @backingInt(kind)) | (if (force) @as(u64, 0x100) else 0) | extra };
+    var m: Msg = .{
+        .kind = .desk_act,
+        .a = if (kind == .key) key else id,
+        .b = @as(u64, @backingInt(kind)) | (if (force) @as(u64, 0x100) else 0) | extra,
+        .gen = expected_gen,
+    };
     m.text[0] = @intCast(label.len);
     @memcpy(m.text[1..][0..label.len], label);
     @memcpy(m.text[1 + label.len ..][0..value.len], value);
@@ -231,6 +283,8 @@ pub fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value:
     const wait: u64 = if (force) 90 * std.time.ns_per_s else 15 * std.time.ns_per_s;
     const deadline = sync.now() + wait;
     while (rt.local_seq.load(.acquire) == s0) {
+        if (!rt.running.load(.acquire)) return .not_executed;
+        if (expected_gen != 0 and moonwake.moonwake_current_gen(rt.engine) != expected_gen) return .not_executed;
         if (sync.now() > deadline) return .unverified; // no result in time: the step may still be in flight
         sync.sleepNs(2 * std.time.ns_per_ms);
     }

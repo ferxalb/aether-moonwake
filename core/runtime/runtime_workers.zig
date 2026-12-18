@@ -114,6 +114,7 @@ pub fn captureLoop(rt: *Runtime) void {
             continue;
         }
         const obs_req = rt.cap_obs_req;
+        const obs_op = rt.cap_obs_op_id;
         const pre_req = rt.cap_preflight_req;
         const shot_req = rt.cap_shot_req;
         rt.cap_mutex.unlock();
@@ -127,7 +128,7 @@ pub fn captureLoop(rt: *Runtime) void {
                 rt.cap_mutex.lock();
                 rt.cap_obs_done = obs_req;
                 rt.cap_mutex.unlock();
-                rt.post(.{ .kind = .frame, .flag = true });
+                rt.post(.{ .kind = .frame, .flag = true, .op_id = obs_op });
             }
             sync.sleepNs(100 * std.time.ns_per_ms);
             continue;
@@ -140,6 +141,7 @@ pub fn captureLoop(rt: *Runtime) void {
             const nd = moonwake.framediff.diffTiles(rt.obs_frame, rt.cap.current(), w, h, rt.cap.stride, 16, rt.dirty);
             if (nd > 0) m.n_rects = @intCast(moonwake.framediff.tilesToRects(rt.dirty, w, h, 16, &m.rects));
             m.a = 2;
+            m.op_id = pre_req;
             rt.cap_mutex.lock();
             rt.cap_preflight_done = pre_req;
             rt.cap_mutex.unlock();
@@ -169,6 +171,7 @@ pub fn captureLoop(rt: *Runtime) void {
                 rt.obs_jpeg_len = if (jpg) |j| j.len else 0;
                 @memcpy(rt.obs_frame, rt.cap.current());
                 m.flag = true;
+                m.op_id = obs_op;
                 m.b = sync.now() - settle_start;
                 _ = te;
                 rt.cap_mutex.lock();
@@ -356,20 +359,37 @@ pub fn auxLoop(rt: *Runtime) void {
                 var rb: [moonwake.app_name.max_name]u8 = undefined;
                 // Fuzzy matching only for what a person typed: the model names apps itself and gets its exact request.
                 const still: GenCheck = .{ .rt = rt, .gen = job.gen };
+                if (!still.ok()) continue;
                 const opened: ?[]const u8 = if (rt.opts.simulate) name else app_launch.open(name, 3 * std.time.ns_per_s, &rb, job.local, still);
                 const ok = opened != null;
                 // Give the app a moment to take focus before the next observation.
-                if (ok) sync.sleepNs(250 * std.time.ns_per_ms);
-                var m: Msg = .{ .kind = .function_done, .a = job.fn_index, .b = @intFromBool(job.local), .flag = ok };
+                if (ok and still.ok()) sync.sleepNs(250 * std.time.ns_per_ms);
+                var m: Msg = .{
+                    .kind = .function_done,
+                    .a = job.fn_index,
+                    .b = @intFromBool(job.local),
+                    .task_id = job.task_id,
+                    .op_id = job.op_id,
+                    .gen = job.gen,
+                    .flag = ok,
+                };
                 var b: [300]u8 = undefined;
                 m.setText(if (opened == null and !still.ok()) "cancelled" else openedText(&b, opened, name));
                 rt.post(m);
             },
             .desk_proc_run => {
                 var out: [512]u8 = undefined;
-                const res = rt.deskRun(job.text[0..job.len], &out);
+                const res = rt.deskRunWithGen(job.text[0..job.len], &out, job.gen);
                 const ok = std.mem.startsWith(u8, res, "ok ");
-                var m: Msg = .{ .kind = .function_done, .a = @intFromBool(job.from_task), .b = 2, .flag = ok };
+                var m: Msg = .{
+                    .kind = .function_done,
+                    .a = @intFromBool(job.from_task),
+                    .b = 2,
+                    .task_id = job.task_id,
+                    .op_id = job.op_id,
+                    .gen = job.gen,
+                    .flag = ok,
+                };
                 m.setText(res);
                 rt.post(m);
             },
@@ -382,8 +402,15 @@ pub fn confirmLoop(rt: *Runtime) void {
         switch (job.kind) {
             .quit => return,
             .action, .safety => {
+                // Never show a confirmation dialog for an already-cancelled or superseded generation.
+                if (job.gen != 0 and job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
                 const ok = mac.confirmAlert("AETHER Moonwake needs your confirmation", job.text[0..job.len], rt.opts.confirm_timeout_s);
-                if (job.kind == .safety) rt.post(.{ .kind = .safety_answer, .flag = ok }) else rt.post(.{ .kind = .confirm, .a = job.id, .flag = ok });
+                if (job.gen != 0 and job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
+                if (job.kind == .safety) {
+                    _ = rt.postControl(.{ .kind = .safety_answer, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok });
+                } else {
+                    _ = rt.postControl(.{ .kind = .confirm, .a = job.id, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok });
+                }
             },
         }
     }

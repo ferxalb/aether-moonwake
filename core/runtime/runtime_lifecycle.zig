@@ -127,6 +127,8 @@ pub fn destroy(rt: *Runtime) void {
     if (rt.voice) |v| v.stop();
     rt.running.store(false, .release);
     _ = moonwake.moonwake_cancel(rt.engine);
+    _ = rt.stop_epoch.fetchAdd(1, .acq_rel);
+    rt.tap.stop();
     rt.inbox.close();
     rt.mon.wake();
     rt.cap_mutex.lock();
@@ -138,12 +140,18 @@ pub fn destroy(rt: *Runtime) void {
     _ = rt.confirm_q.push(.{ .kind = .quit });
     _ = rt.link_q.push(.{ .kind = .quit });
     rt.link_wake.wake();
-    // Join workers except confirm (a blocking system alert may be on screen; the process is exiting anyway).
+    // Join workers except confirm in .dialog mode (a blocking system alert may be on screen).
     for (rt.threads[0..5]) |t| if (t) |th| th.join();
+    if (rt.opts.confirm != .dialog) {
+        if (rt.threads[5]) |th| th.join();
+    }
     if (rt.threads[6]) |th| th.join();
     if (rt.threads[7]) |th| th.join();
+    rt.link_wake.close();
     rt.mon.close();
     if (@hasDecl(mac.Ax, "deinit")) rt.ax.deinit(); // AX worker (threads[2]) has been joined above
+    rt.ax_ids.deinit(rt.gpa);
+    rt.ax_seen.deinit(rt.gpa);
     rt.ev_mutex.lock();
     rt.ev_cond.broadcast();
     rt.ev_mutex.unlock();

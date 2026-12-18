@@ -40,6 +40,7 @@ const workers = @import("runtime_workers.zig");
 const link = @import("runtime_link.zig");
 const runtime_redact = @import("runtime_redact.zig");
 const runtime_guard = @import("runtime_guard.zig");
+const control = @import("runtime_control.zig");
 
 pub const version = "0.0.1.rc-04";
 
@@ -52,6 +53,10 @@ pub const Stats = types.Stats;
 pub const Msg = types.Msg;
 pub const text_cap = types.text_cap;
 pub const rejectName = engine_cmds.rejectName;
+pub const Snapshot = moonwake.task_lifecycle.Snapshot;
+pub const AdmitResult = moonwake.task_lifecycle.AdmitResult;
+pub const AdmitStatus = moonwake.task_lifecycle.AdmitStatus;
+pub const TerminalOutcome = moonwake.task_lifecycle.TerminalOutcome;
 
 // ================================================================================================ runtime
 
@@ -73,14 +78,22 @@ pub const Runtime = struct {
     desk_mu: sync.Mutex = .{},
     agent: Agent = .{},
 
-    // Decision-thread inbox. Overflow: producers retry briefly (workers) or drop with a counter (tap/frames:
-    // the next frame carries the union of damage because capture keeps diffing against the last *delivered*
-    // frame).
-    inbox: sync.Queue(Msg, 128) = .{},
+    // Decision-thread dual-lane inbox: critical control transitions (stop/pause/resume/confirm/takeover/submit)
+    // use the priority control lane and are never starved by high-frequency frames or events.
+    inbox: sync.PriorityInbox(Msg, 64, 128) = .{},
     threads: [8]?std.Thread = @splat(null),
     running: std.atomic.Value(bool) = .init(true),
     /// Set by the link thread when the endpoint has no WebSocket mode; requests are then written for HTTP.
     http_fallback: std.atomic.Value(bool) = .init(false),
+
+    // Authoritative task lifecycle (single writer: decision thread) and thread-safe published snapshot.
+    tracker: moonwake.task_lifecycle.Tracker = .{},
+    snap_mu: sync.Mutex = .{},
+    snap: moonwake.task_lifecycle.Snapshot = .{},
+    next_reserved_task_id: std.atomic.Value(u64) = .init(1),
+    voice_active: std.atomic.Value(bool) = .init(false),
+    stop_epoch: std.atomic.Value(u32) = .init(0),
+    seen_stop_epoch: u32 = 0,
 
     // UI events. Overflow: the oldest event is dropped (counted).
     events: [256]Event = undefined,
@@ -100,6 +113,7 @@ pub const Runtime = struct {
     cap_interval: u64 = 0,
     cap_obs_req: u32 = 0, // incremented per observation request
     cap_obs_done: u32 = 0,
+    cap_obs_op_id: u64 = 0,
     cap_preflight_req: u32 = 0,
     cap_preflight_done: u32 = 0,
     cap_shot_req: u32 = 0, // MCP screenshot (no settle)
@@ -160,12 +174,11 @@ pub const Runtime = struct {
     send_ns: u64 = 0,
     first_action_seen: bool = false,
 
-    // ---- takeover
+    // ---- takeover & generation-scoped pause markers (never orphaned across generations)
     tap: mac.Tap = undefined,
     takeover_active: bool = false,
-    takeover_pending: std.atomic.Value(bool) = .init(false),
-    /// A user pause bumped the generation and its message is still queued; the decision loop must not stop the task.
-    pause_pending: std.atomic.Value(bool) = .init(false),
+    takeover_target_gen: std.atomic.Value(u32) = .init(0),
+    pause_target_gen: std.atomic.Value(u32) = .init(0),
 
     // ---- decision-thread state
     agent_ids_from: u64 = 1 << 40, // action ids >= this belong to local commands
@@ -174,18 +187,28 @@ pub const Runtime = struct {
     n_pending_props: usize = 0,
     awaiting_preflight: bool = false,
     preflight_seq: u32 = 0,
+    preflight_task_id: u64 = 0,
+    preflight_gen: u32 = 0,
     obs_waiting: bool = false,
+    obs_op_id: u64 = 0,
+    obs_task_id: u64 = 0,
+    obs_gen: u32 = 0,
     shot_waiting: u8 = 0,
     /// Function-tool actions awaiting an outcome. what: 0 = single press/set_text, 1 = press_elements member at pos.
-    fn_actions: [24]struct { action_id: u64, fn_index: u8, what: u8, pos: u8 } = undefined,
+    fn_actions: [24]struct { action_id: u64, fn_index: u8, what: u8, pos: u8, task_id: u64 = 0, gen: u32 = 0 } = undefined,
     press_seqs: [4]press_seq.Seq = @splat(.{}),
     press_targets: [4][press_seq.max_labels]LabelTarget = undefined,
     n_fn_actions: usize = 0,
     local: LocalCmd = .{},
+    proc_active: bool = false,
+    proc_task_id: u64 = 0,
+    proc_op_id: u64 = 0,
+    proc_gen: u32 = 0,
     confirm_text: [512]u8 = undefined,
     ui_confirm_pending: u64 = 0,
     session_on: bool = false,
     last_finish: moonwake.agent.Outcome = .none,
+    last_finish_ns: u64 = 0,
     task_start_ns: u64 = 0,
     voice: ?*@import("voice.zig").Voice = null,
     sim_version: std.atomic.Value(u32) = .init(0),
@@ -210,9 +233,24 @@ pub const Runtime = struct {
     pub const onSubmit = decision.onSubmit;
     pub const startModel = decision.startModel;
     pub const pump = decision.pump;
+    pub const snapshot = control.snapshot;
+    pub const publishSnapshot = control.publishSnapshot;
+    pub const setVoiceActive = control.setVoiceActive;
+    pub const busy = control.busy;
+    pub const postControl = control.postControl;
+    pub const submitWithResult = control.submitWithResult;
+    pub const stopWithResult = control.stopWithResult;
+    pub const pauseWithResult = control.pauseWithResult;
+    pub const resumeWithResult = control.resumeWithResult;
+    pub const confirmWithResult = control.confirmWithResult;
+    pub const safetyAnswerWithResult = control.safetyAnswerWithResult;
+    pub const finishTracked = control.finishTracked;
+    pub const emitSuperseded = control.emitSuperseded;
+    pub const emitCorrelated = control.emitCorrelated;
     pub const bgInputEnabled = desk_step.bgInputEnabled;
     pub const DeskKind = desk_step.DeskKind;
     pub const deskStep = desk_step.deskStep;
+    pub const deskStepWithGen = desk_step.deskStepWithGen;
     pub const indexOfAscCI = desk_step.indexOfAscCI;
     pub const needAxBeforeInput = desk_step.needAxBeforeInput;
     pub const onDeskAct = desk_step.onDeskAct;
@@ -221,9 +259,11 @@ pub const Runtime = struct {
     pub const deskActRun = desk_run.deskActRun;
     pub const deskProc = desk_run.deskProc;
     pub const deskRun = desk_run.deskRun;
+    pub const deskRunWithGen = desk_run.deskRunWithGen;
     pub const deskTarget = desk_run.deskTarget;
     pub const Target = desk_run.Target;
     pub const finishLocal = local.finishLocal;
+    pub const finishLocalOutcome = local.finishLocalOutcome;
     pub const keepLocalRequest = local.keepLocalRequest;
     pub const escalateLocal = local.escalateLocal;
     pub const localPropose = local.localPropose;
@@ -290,157 +330,58 @@ pub const Runtime = struct {
     // ============================================================================================ public API
 
     pub fn submit(rt: *Runtime, text: []const u8, mode: SubmitMode) void {
-        var m: Msg = .{ .kind = .submit, .a = @backingInt(mode) };
-        m.setText(text);
-        rt.post(m);
+        _ = rt.submitWithResult(text, mode);
     }
 
     /// Thread-safe, immediate: the generation bump is visible to the input thread before this returns.
     pub fn cancel(rt: *Runtime) void {
-        _ = moonwake.moonwake_cancel(rt.engine);
-        rt.post(.{ .kind = .cancel });
+        _ = rt.stopWithResult();
     }
 
     pub fn stop(rt: *Runtime) void {
-        _ = moonwake.moonwake_cancel(rt.engine);
-        rt.post(.{ .kind = .stop });
+        _ = rt.stopWithResult();
     }
 
     pub fn resumeTask(rt: *Runtime) void {
-        rt.post(.{ .kind = .resume_task });
+        _ = rt.resumeWithResult();
     }
 
     /// Thread-safe. Halts input at once (generation bump) and suspends the task so `resumeTask` can continue it.
     pub fn pause(rt: *Runtime) void {
-        rt.pause_pending.store(true, .release);
-        _ = moonwake.moonwake_cancel(rt.engine);
-        rt.post(.{ .kind = .pause });
+        _ = rt.pauseWithResult();
     }
 
     pub fn confirm(rt: *Runtime, action_id: u64, approved: bool) void {
-        rt.post(.{ .kind = .confirm, .a = action_id, .flag = approved });
+        _ = rt.confirmWithResult(0, 0, action_id, approved);
     }
 
     pub fn speechOnset(rt: *Runtime) void {
-        rt.post(.{ .kind = .speech_onset });
+        _ = rt.postControl(.{ .kind = .speech_onset });
     }
 
     pub fn transcript(rt: *Runtime, text: []const u8) void {
-        var m: Msg = .{ .kind = .transcript };
+        var m: Msg = .{ .kind = .transcript, .task_id = rt.next_reserved_task_id.fetchAdd(1, .acq_rel) };
         m.setText(text);
-        rt.post(m);
+        _ = rt.postControl(m);
     }
 
-    /// Pops the next UI event, waiting until `deadline_ns` (maxInt = forever). Null on timeout or shutdown.
-    pub fn nextEvent(rt: *Runtime, deadline_ns: u64, out: *Event) bool {
-        rt.ev_mutex.lock();
-        defer rt.ev_mutex.unlock();
-        while (rt.ev_len == 0) {
-            if (!rt.running.load(.acquire)) return false;
-            if (deadline_ns == std.math.maxInt(u64)) rt.ev_cond.wait(&rt.ev_mutex) else {
-                if (sync.now() >= deadline_ns) return false;
-                rt.ev_cond.waitUntil(&rt.ev_mutex, deadline_ns);
-            }
-        }
-        out.* = rt.events[rt.ev_head];
-        rt.ev_head = (rt.ev_head + 1) % rt.events.len;
-        rt.ev_len -= 1;
-        return true;
-    }
-
-    pub fn statsSnapshot(rt: *Runtime) Stats {
-        rt.stats_mutex.lock();
-        defer rt.stats_mutex.unlock();
-        return rt.stats;
-    }
-
-    pub fn engineStats(rt: *Runtime) abi.Stats {
-        return rt.engine.statsSnapshot();
-    }
-
-    pub fn busy(rt: *const Runtime) bool {
-        return rt.agent.active() or rt.local.active;
-    }
-
-    /// Captures and encodes the current screen (no settle), for MCP/inspection. Blocks the caller up to 2 s.
-    pub fn screenshot(rt: *Runtime, out: []u8) ?[]const u8 {
-        rt.cap_mutex.lock();
-        const want = rt.cap_shot_req +% 1;
-        rt.cap_shot_req = want;
-        rt.cap_cond.signal();
-        const deadline = sync.now() + 2 * std.time.ns_per_s;
-        while (rt.cap_shot_done != want and sync.now() < deadline) rt.cap_cond.waitUntil(&rt.cap_mutex, deadline);
-        defer rt.cap_mutex.unlock();
-        if (rt.cap_shot_done != want) return null;
-        const n = @min(rt.obs_jpeg_len, out.len);
-        @memcpy(out[0..n], rt.obs_jpeg[0..n]);
-        return out[0..n];
-    }
-
-    // ============================================================================================ internals
-
-    pub fn post(rt: *Runtime, m: Msg) void {
-        var tries: u32 = 0;
-        while (!rt.inbox.push(m)) : (tries += 1) {
-            if (tries > 200 or !rt.running.load(.acquire)) return; // drop after 200 ms (counted by the queue)
-            sync.sleepNs(std.time.ns_per_ms);
-        }
-    }
-
-    pub fn emit(rt: *Runtime, kind: EventKind, id: u64, text: []const u8) void {
-        rt.ev_mutex.lock();
-        defer rt.ev_mutex.unlock();
-        if (rt.ev_len == rt.events.len) {
-            rt.ev_head = (rt.ev_head + 1) % rt.events.len;
-            rt.ev_len -= 1;
-            rt.ev_dropped += 1;
-        }
-        const e = &rt.events[(rt.ev_head + rt.ev_len) % rt.events.len];
-        e.kind = kind;
-        e.id = id;
-        e.t_ns = sync.now();
-        const n = @min(text.len, e.text.len);
-        @memcpy(e.text[0..n], text[0..n]);
-        e.len = @intCast(n);
-        rt.ev_len += 1;
-        rt.ev_cond.broadcast();
-    }
-
-    pub fn emitWarning(rt: *Runtime, text: []const u8) void {
-        rt.emit(.warning, 0, text);
-    }
-
-    pub fn emitPartial(rt: *Runtime, text: []const u8) void {
-        rt.emit(.transcript_partial, 0, text);
-    }
-
-    pub fn emitf(rt: *Runtime, kind: EventKind, id: u64, comptime fmt: []const u8, args: anytype) void {
-        var buf: [1024]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
-        rt.emit(kind, id, s);
-    }
-
-    pub fn feedOne(rt: *Runtime, ev: abi.Event) void {
-        var acc: u32 = 0;
-        _ = rt.engine.feed(sync.now(), &.{ev}, &acc);
-    }
-
-    pub fn bumpStats(rt: *Runtime, comptime field: []const u8, v: u64) void {
-        rt.stats_mutex.lock();
-        @field(rt.stats, field) += v;
-        rt.stats_mutex.unlock();
-    }
-
-    pub fn setStat(rt: *Runtime, comptime field: []const u8, v: anytype) void {
-        rt.stats_mutex.lock();
-        @field(rt.stats, field) = v;
-        rt.stats_mutex.unlock();
-    }
+    pub const nextEvent = control.nextEvent;
+    pub const statsSnapshot = control.statsSnapshot;
+    pub const engineStats = control.engineStats;
+    pub const screenshot = control.screenshot;
+    pub const post = control.post;
+    pub const emit = control.emit;
+    pub const emitWarning = control.emitWarning;
+    pub const emitPartial = control.emitPartial;
+    pub const emitf = control.emitf;
+    pub const feedOne = control.feedOne;
+    pub const bumpStats = control.bumpStats;
+    pub const setStat = control.setStat;
 };
 
 test {
     // Run every module's tests and analyze every declaration, including ones the current target never calls.
-    inline for (.{ types, jobs, lifecycle, decision, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link }) |m| {
+    inline for (.{ types, jobs, lifecycle, decision, control, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link }) |m| {
         std.testing.refAllDecls(m);
     }
 }

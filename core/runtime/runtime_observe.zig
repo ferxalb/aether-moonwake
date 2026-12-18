@@ -46,10 +46,15 @@ pub fn setCapture(rt: *Runtime, interval: u64) void {
 }
 
 pub fn requestObservation(rt: *Runtime) void {
+    const op_id = rt.tracker.nextOpId();
     rt.obs_waiting = true;
+    rt.obs_op_id = op_id;
+    rt.obs_task_id = rt.tracker.task_id;
+    rt.obs_gen = rt.agent.gen;
     rt.kickMonitor(); // fresh window positions for redaction and the map before the frame settles
     rt.cap_mutex.lock();
     rt.cap_obs_req +%= 1;
+    rt.cap_obs_op_id = op_id;
     rt.cap_cond.signal();
     rt.cap_mutex.unlock();
 }
@@ -64,6 +69,11 @@ pub fn onFrame(rt: *Runtime, m: *const Msg) void {
     rt.bumpStats("captures", 1);
     const now = sync.now();
     if (m.flag and rt.obs_waiting) { // observation frame
+        if (m.op_id != 0 and m.op_id != rt.obs_op_id) return;
+        if (!rt.tracker.matchesTask(rt.obs_task_id, rt.obs_gen)) {
+            rt.obs_waiting = false;
+            return;
+        }
         rt.obs_waiting = false;
         rt.bumpStats("observations", 1);
         rt.setStat("last_obs_ns", m.b);
@@ -76,6 +86,11 @@ pub fn onFrame(rt: *Runtime, m: *const Msg) void {
         rt.agent.observed(now, rt.engine.seq);
     }
     if (m.a == 2 and rt.awaiting_preflight and m.len == 0) { // pre-action pixel check frame
+        if (m.op_id != 0 and m.op_id != rt.preflight_seq) return;
+        if (!rt.tracker.matchesTask(rt.preflight_task_id, rt.preflight_gen)) {
+            rt.cancelPreflight();
+            return;
+        }
         rt.flushProposals();
     }
 }
@@ -344,5 +359,11 @@ pub fn applyAx(rt: *Runtime) void {
     _ = rt.ax_applied.fetchAdd(1, .release);
     std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &rt.ax_ids, &rt.ax_seen);
     rt.ax_fresh_seq = rt.engine.seq;
-    if (rt.local.active and rt.local.waiting_ax) rt.resolveLocal();
+    if (rt.local.active and rt.local.waiting_ax) {
+        if (rt.local.gen != 0 and rt.local.gen != moonwake.moonwake_current_gen(rt.engine)) {
+            rt.finishLocalOutcome(.stopped, "Stopped.");
+        } else {
+            rt.resolveLocal();
+        }
+    }
 }

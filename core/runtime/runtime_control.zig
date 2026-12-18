@@ -1,0 +1,270 @@
+//! Thread-safe runtime control admission, priority control posting, and coherent lifecycle snapshots.
+const std = @import("std");
+const moonwake = @import("moonwake");
+const sync = @import("sync.zig");
+const runtime = @import("runtime.zig");
+
+const tl = moonwake.task_lifecycle;
+const Runtime = runtime.Runtime;
+const SubmitMode = runtime.SubmitMode;
+const Msg = runtime.Msg;
+const EventKind = runtime.EventKind;
+
+pub fn snapshot(rt: *Runtime) tl.Snapshot {
+    rt.snap_mu.lock();
+    var s = rt.snap;
+    rt.snap_mu.unlock();
+    s.voice_active = rt.voice_active.load(.acquire);
+    return s;
+}
+
+pub fn publishSnapshot(rt: *Runtime) void {
+    const s = rt.tracker.snapshot(rt.voice_active.load(.acquire));
+    rt.snap_mu.lock();
+    rt.snap = s;
+    rt.snap_mu.unlock();
+}
+
+pub fn setVoiceActive(rt: *Runtime, active: bool) void {
+    rt.voice_active.store(active, .release);
+}
+
+pub fn busy(rt: *Runtime) bool {
+    return rt.snapshot().caps.is_active;
+}
+
+pub fn postControl(rt: *Runtime, m: Msg) bool {
+    var tries: u32 = 0;
+    while (!rt.inbox.pushControl(m)) : (tries += 1) {
+        if (tries > 200 or !rt.running.load(.acquire)) return false;
+        sync.sleepNs(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+pub fn submitWithResult(rt: *Runtime, text: []const u8, mode: SubmitMode) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return .{ .status = .rejected_empty };
+    const tid = rt.next_reserved_task_id.fetchAdd(1, .acq_rel);
+    var m: Msg = .{ .kind = .submit, .a = @backingInt(mode), .task_id = tid };
+    m.setText(trimmed);
+    if (!rt.postControl(m)) return .{ .status = .rejected_queue_full };
+    const s = rt.snapshot();
+    return .{
+        .status = .accepted,
+        .task_id = tid,
+        .gen = moonwake.moonwake_current_gen(rt.engine),
+        .revision = s.revision,
+    };
+}
+
+pub fn stopWithResult(rt: *Runtime) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const new_gen = moonwake.moonwake_cancel(rt.engine);
+    _ = rt.stop_epoch.fetchAdd(1, .acq_rel);
+    rt.pause_target_gen.store(0, .release);
+    _ = rt.inbox.pushControl(.{ .kind = .stop, .gen = new_gen });
+    const s = rt.snapshot();
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = new_gen, .revision = s.revision };
+}
+
+pub fn pauseWithResult(rt: *Runtime) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const s = rt.snapshot();
+    if (!s.caps.can_pause) {
+        return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    const new_gen = moonwake.moonwake_cancel(rt.engine);
+    rt.pause_target_gen.store(new_gen, .release);
+    if (!rt.postControl(.{ .kind = .pause, .task_id = s.task_id, .gen = new_gen })) {
+        // Clear target gen so safety net cancels cleanly instead of stranding pause state.
+        _ = rt.pause_target_gen.cmpxchgStrong(new_gen, 0, .acq_rel, .monotonic);
+        return .{ .status = .rejected_queue_full, .task_id = s.task_id, .gen = new_gen, .revision = s.revision };
+    }
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = new_gen, .revision = s.revision };
+}
+
+pub fn resumeWithResult(rt: *Runtime) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const s = rt.snapshot();
+    if (!s.caps.can_resume) {
+        return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    if (!rt.postControl(.{ .kind = .resume_task, .task_id = s.task_id })) {
+        return .{ .status = .rejected_queue_full, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+}
+
+pub fn confirmWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, action_id: u64, approved: bool) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const s = rt.snapshot();
+    if (!s.caps.needs_confirm or s.confirm_kind != .action) {
+        return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    if ((task_id != 0 and task_id != s.task_id) or (confirm_id != 0 and confirm_id != s.confirm_id) or action_id != s.confirm_action_id) {
+        return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    if (!rt.postControl(.{
+        .kind = .confirm,
+        .a = action_id,
+        .task_id = if (task_id != 0) task_id else s.task_id,
+        .confirm_id = if (confirm_id != 0) confirm_id else s.confirm_id,
+        .gen = s.gen,
+        .flag = approved,
+    })) {
+        return .{ .status = .rejected_queue_full, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+}
+
+pub fn safetyAnswerWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, approved: bool) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const s = rt.snapshot();
+    if (!s.caps.needs_confirm or s.confirm_kind != .safety) {
+        return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    if ((task_id != 0 and task_id != s.task_id) or (confirm_id != 0 and confirm_id != s.confirm_id)) {
+        return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    if (!rt.postControl(.{
+        .kind = .safety_answer,
+        .task_id = if (task_id != 0) task_id else s.task_id,
+        .confirm_id = if (confirm_id != 0) confirm_id else s.confirm_id,
+        .gen = s.gen,
+        .flag = approved,
+    })) {
+        return .{ .status = .rejected_queue_full, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+    }
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+}
+
+/// Decision thread: finishes the tracked task with a single guaranteed terminal `.finished` event.
+pub fn finishTracked(rt: *Runtime, task_id: u64, outcome: tl.TerminalOutcome, text: []const u8) bool {
+    const now = sync.now();
+    const res = rt.tracker.finish(task_id, outcome, now, text) orelse return false;
+    rt.last_finish_ns = now;
+    rt.last_finish = switch (outcome) {
+        .done => .done,
+        .stopped => .stopped,
+        .failed, .unverified => .failed,
+        .none => .none,
+    };
+    rt.publishSnapshot();
+    rt.emitCorrelated(.finished, outcome.toLegacyOutcome(), res.task_id, 0, res.revision, res.gen, @backingInt(outcome), text);
+    return true;
+}
+
+/// Decision thread: emits a superseded `.finished(.stopped)` event for a displaced active task.
+pub fn emitSuperseded(rt: *Runtime, sup: tl.Superseded) void {
+    rt.emitCorrelated(.finished, tl.TerminalOutcome.stopped.toLegacyOutcome(), sup.task_id, 0, sup.revision, sup.gen, @backingInt(tl.TerminalOutcome.stopped), "Superseded.");
+}
+
+pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_id: u64, revision: u64, gen: u32, outcome: u32, text: []const u8) void {
+    rt.ev_mutex.lock();
+    defer rt.ev_mutex.unlock();
+    if (rt.ev_len == rt.events.len) {
+        rt.ev_head = (rt.ev_head + 1) % rt.events.len;
+        rt.ev_len -= 1;
+        rt.ev_dropped += 1;
+    }
+    const e = &rt.events[(rt.ev_head + rt.ev_len) % rt.events.len];
+    e.kind = kind;
+    e.id = id;
+    e.t_ns = sync.now();
+    e.task_id = task_id;
+    e.op_id = op_id;
+    e.revision = revision;
+    e.gen = gen;
+    e.outcome = outcome;
+    const n = @min(text.len, e.text.len);
+    if (n > 0) @memcpy(e.text[0..n], text[0..n]);
+    e.len = @intCast(n);
+    rt.ev_len += 1;
+    rt.ev_cond.broadcast();
+}
+
+pub fn nextEvent(rt: *Runtime, deadline_ns: u64, out: *runtime.Event) bool {
+    rt.ev_mutex.lock();
+    defer rt.ev_mutex.unlock();
+    while (rt.ev_len == 0) {
+        if (!rt.running.load(.acquire)) return false;
+        if (deadline_ns == std.math.maxInt(u64)) rt.ev_cond.wait(&rt.ev_mutex) else {
+            if (sync.now() >= deadline_ns) return false;
+            rt.ev_cond.waitUntil(&rt.ev_mutex, deadline_ns);
+        }
+    }
+    out.* = rt.events[rt.ev_head];
+    rt.ev_head = (rt.ev_head + 1) % rt.events.len;
+    rt.ev_len -= 1;
+    return true;
+}
+
+pub fn screenshot(rt: *Runtime, out: []u8) ?[]const u8 {
+    rt.cap_mutex.lock();
+    const want = rt.cap_shot_req +% 1;
+    rt.cap_shot_req = want;
+    rt.cap_cond.signal();
+    const deadline = sync.now() + 2 * std.time.ns_per_s;
+    while (rt.cap_shot_done != want and sync.now() < deadline) rt.cap_cond.waitUntil(&rt.cap_mutex, deadline);
+    defer rt.cap_mutex.unlock();
+    if (rt.cap_shot_done != want) return null;
+    const n = @min(rt.obs_jpeg_len, out.len);
+    @memcpy(out[0..n], rt.obs_jpeg[0..n]);
+    return out[0..n];
+}
+
+pub fn post(rt: *Runtime, m: Msg) void {
+    var tries: u32 = 0;
+    while (!rt.inbox.push(m)) : (tries += 1) {
+        if (tries > 200 or !rt.running.load(.acquire)) return;
+        sync.sleepNs(std.time.ns_per_ms);
+    }
+}
+
+pub fn emit(rt: *Runtime, kind: EventKind, id: u64, text: []const u8) void {
+    const s = rt.tracker.snapshot(rt.voice_active.load(.acquire));
+    rt.emitCorrelated(kind, id, s.task_id, 0, s.revision, s.gen, 0, text);
+}
+
+pub fn emitWarning(rt: *Runtime, text: []const u8) void {
+    rt.emit(.warning, 0, text);
+}
+
+pub fn emitPartial(rt: *Runtime, text: []const u8) void {
+    rt.emit(.transcript_partial, 0, text);
+}
+
+pub fn emitf(rt: *Runtime, kind: EventKind, id: u64, comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+    rt.emit(kind, id, s);
+}
+
+pub fn feedOne(rt: *Runtime, ev: moonwake.abi.Event) void {
+    var acc: u32 = 0;
+    _ = rt.engine.feed(sync.now(), &.{ev}, &acc);
+}
+
+pub fn statsSnapshot(rt: *Runtime) runtime.Stats {
+    rt.stats_mutex.lock();
+    defer rt.stats_mutex.unlock();
+    return rt.stats;
+}
+
+pub fn engineStats(rt: *Runtime) moonwake.abi.Stats {
+    return rt.engine.statsSnapshot();
+}
+
+pub fn bumpStats(rt: *Runtime, comptime field: []const u8, v: u64) void {
+    rt.stats_mutex.lock();
+    @field(rt.stats, field) += v;
+    rt.stats_mutex.unlock();
+}
+
+pub fn setStat(rt: *Runtime, comptime field: []const u8, v: anytype) void {
+    rt.stats_mutex.lock();
+    @field(rt.stats, field) = v;
+    rt.stats_mutex.unlock();
+}

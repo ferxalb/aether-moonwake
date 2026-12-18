@@ -3,22 +3,23 @@
 const cf = @import("cf.zig");
 const objc = @import("mac_objc.zig");
 const glass = @import("mac_glass.zig");
+const model = @import("mac_hud_model.zig");
 
 const Id = objc.Id;
 const Z = objc.Z;
 
-// Geometry in points (AppKit, bottom-left origin).
-pub const bar_h: f64 = 44;
-pub const bar_w: f64 = 300;
-pub const bar_w_busy: f64 = 336; // room for the stop button
-pub const drop_d: f64 = 30;
-pub const drop_gap: f64 = 36; // window area below the bar that hosts the droplet
-pub const win_h: f64 = bar_h + drop_gap;
-pub const top_gap: f64 = 10;
-pub const btn: f64 = 28;
-const text_x: f64 = 20;
+// Geometry in points (AppKit, bottom-left origin), shared with mac_hud_model.zig.
+pub const bar_h: f64 = model.bar_h;
+pub const bar_w: f64 = model.bar_w;
+pub const bar_w_busy: f64 = model.bar_w_busy;
+pub const drop_d: f64 = model.drop_d;
+pub const drop_gap: f64 = model.drop_gap;
+pub const win_h: f64 = model.win_h;
+pub const top_gap: f64 = model.top_gap;
+pub const btn: f64 = model.btn_size;
 
 const mask_width: usize = 1 << 1; // NSViewWidthSizable
+const mask_fill: usize = (1 << 1) | (1 << 4); // NSViewWidthSizable | NSViewHeightSizable
 const mask_center_x: usize = (1 << 0) | (1 << 2); // NSViewMinXMargin | NSViewMaxXMargin
 
 pub const Views = struct {
@@ -32,6 +33,7 @@ pub const Views = struct {
     stop_btn: Id,
     menu_badge: Id,
     menu_mode: Id,
+    menu_stop: Id,
 };
 
 pub fn dropY(out: bool) f64 {
@@ -42,13 +44,32 @@ fn canBecomeKey(_: Id, _: Id) callconv(.c) u8 {
     return 1;
 }
 
+/// Custom root view hitTest: clicks in the transparent drop_gap below the bar pass through to underlying apps.
+fn rootHitTest(self: Id, _: Id, pt: cf.CGPoint) callconv(.c) Id {
+    const bounds = objc.getRect(self, "bounds");
+    if (!model.pointInBar(pt.x, pt.y, bounds.size.width)) return null;
+    const Super = extern struct { receiver: Id, super_class: Id };
+    var sup: Super = .{ .receiver = self, .super_class = objc.cls("NSView") };
+    const send_super: *const fn (*Super, Id, cf.CGPoint) callconv(.c) Id = @ptrCast(&objc_msgSendSuper);
+    return send_super(&sup, objc.sel("hitTest:"), pt);
+}
+
+extern "c" fn objc_msgSendSuper(super: *anyopaque, sel: Id, ...) Id;
+
 /// The borderless panel class that may become key, so the prompt field accepts typing. Shared with the bubble.
 pub fn registerPanelClass() bool {
-    if (objc.cls("MoonwakeFloatPanel") != null) return true;
-    const panel_cls = objc.objc_allocateClassPair(objc.cls("NSPanel"), "MoonwakeFloatPanel", 0) orelse return false;
-    const add_bool: *const fn (Id, Id, *const fn (Id, Id) callconv(.c) u8, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
-    _ = add_bool(panel_cls, objc.sel("canBecomeKeyWindow"), canBecomeKey, "c@:");
-    objc.objc_registerClassPair(panel_cls);
+    if (objc.cls("MoonwakeFloatPanel") == null) {
+        const panel_cls = objc.objc_allocateClassPair(objc.cls("NSPanel"), "MoonwakeFloatPanel", 0) orelse return false;
+        const add_bool: *const fn (Id, Id, *const fn (Id, Id) callconv(.c) u8, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
+        _ = add_bool(panel_cls, objc.sel("canBecomeKeyWindow"), canBecomeKey, "c@:");
+        objc.objc_registerClassPair(panel_cls);
+    }
+    if (objc.cls("MoonwakeHudRootView") == null) {
+        const root_cls = objc.objc_allocateClassPair(objc.cls("NSView"), "MoonwakeHudRootView", 0) orelse return false;
+        const add_hit: *const fn (Id, Id, *const fn (Id, Id, cf.CGPoint) callconv(.c) Id, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
+        _ = add_hit(root_cls, objc.sel("hitTest:"), rootHitTest, "@@:{CGPoint=dd}");
+        objc.objc_registerClassPair(root_cls);
+    }
     return true;
 }
 
@@ -72,8 +93,12 @@ fn createFloatingPanel(w: f64, h: f64) Id {
 /// Builds the bar. `mic_img` is the initial microphone glyph.
 pub fn build(target: Id, mic_img: Id) ?Views {
     const win = createFloatingPanel(bar_w, win_h) orelse return null;
+    const root_view = objc.view("MoonwakeHudRootView", 0, 0, bar_w, win_h) orelse return null;
+    objc.set(win, "setContentView:", root_view);
+
     const merge = glass.mergeContainer(bar_w, win_h, 14) orelse return null;
-    objc.set(win, "setContentView:", merge.root);
+    objc.setUInt(merge.root, "setAutoresizingMask:", mask_fill);
+    objc.set(root_view, "addSubview:", merge.root);
 
     // The droplet goes first so the bar draws over it while it is tucked inside.
     const drop = glass.make((bar_w - drop_d) * 0.5, dropY(false), drop_d, drop_d, drop_d * 0.5, objc.effect_material_hud) orelse return null;
@@ -93,40 +118,37 @@ pub fn build(target: Id, mic_img: Id) ?Views {
     const tint = glass.tintFallback(bar, bar_h * 0.5);
     const content = bar.content;
 
+    const frames = model.layoutControls(false);
     const ink = glass.systemColor("labelColor");
-    const text_w = bar_w - text_x - btn - 16;
-    // The field is always present and editable: typing works in voice mode too, and voice status shows as its
-    // placeholder, so the bar never has a state where you cannot type.
-    const field = objc.view("NSTextField", text_x, 11, text_w, 22) orelse return null;
+    // Exact frame is managed by placeControls (no NSViewWidthSizable overlap with mic_btn).
+    const field = objc.view("NSTextField", frames.prompt.x, frames.prompt.y, frames.prompt.w, frames.prompt.h) orelse return null;
     objc.setBool(field, "setBordered:", false);
     objc.setBool(field, "setDrawsBackground:", false);
     objc.setInt(field, "setFocusRingType:", 1); // NSFocusRingTypeNone
     objc.set(field, "setFont:", objc.font(15.0, 0.0));
     objc.set(field, "setTextColor:", ink);
     objc.set(field, "setPlaceholderString:", objc.str("Control computer"));
+    objc.set(field, "setAccessibilityLabel:", objc.str("Moonwake command"));
     objc.set(field, "setTarget:", target);
-    objc.setUInt(field, "setAutoresizingMask:", mask_width);
     if (objc.get(field, "cell")) |cell| objc.setBool(cell, "setUsesSingleLineMode:", true);
     const set_act: *const fn (Id, Id, Id) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
     set_act(field, objc.sel("setAction:"), objc.sel("onSubmit:"));
     objc.set(content, "addSubview:", field);
 
-    // Accessory buttons inside the field are plain symbols, as in system search fields: glass on glass would
-    // stack two translucent layers.
-    const mic = glass.symbolButton(bar_w - btn - 10, 8, btn, mic_img, target, "onToggleMic:") orelse return null;
+    // Accessory buttons inside the field are plain symbols, as in system search fields.
+    const mic = glass.symbolButton(frames.mic.x, frames.mic.y, frames.mic.w, mic_img, target, "onToggleMic:") orelse return null;
     objc.set(mic, "setAccessibilityLabel:", objc.str("Microphone"));
     objc.set(content, "addSubview:", mic);
 
-    // Stop: a filled circle symbol in the label color, like the send button in Messages. Shown only while a task runs.
-    const stop = glass.symbolButton(bar_w_busy - btn - 8, 8, btn, objc.sfSymbol("stop.circle.fill", 22.0, 0.23), target, "onStop:") orelse return null;
+    // Stop: shown whenever cancellation is possible (working, paused, awaiting confirmation).
+    const stop = glass.symbolButton(frames.stop.x, frames.stop.y, frames.stop.w, objc.sfSymbol("stop.circle.fill", 22.0, 0.23), target, "onStop:") orelse return null;
     objc.set(stop, "setContentTintColor:", glass.systemColor("labelColor"));
     objc.set(stop, "setToolTip:", objc.str("Stop (Esc)"));
     objc.set(stop, "setAccessibilityLabel:", objc.str("Stop task"));
     objc.setBool(stop, "setHidden:", true);
     objc.set(content, "addSubview:", stop);
 
-    // Esc always answers: it stops a running task, otherwise it hides the bar. A zero-size button keeps the key
-    // equivalent alive while the visible stop button is hidden.
+    // Esc always answers: stops a cancellable task, otherwise hides the bar.
     const esc = objc.button(0, 0, 0, 0, "", target, "onStop:") orelse return null;
     objc.setBool(esc, "setBordered:", false);
     objc.set(esc, "setKeyEquivalent:", objc.str("\x1b"));
@@ -144,11 +166,12 @@ pub fn build(target: Id, mic_img: Id) ?Views {
         .stop_btn = stop,
         .menu_badge = menu.badge,
         .menu_mode = menu.mode,
+        .menu_stop = menu.stop,
     };
 }
 
-/// Secondary actions live in the capsule's context menu, keeping the bar itself to text and microphone.
-fn buildMenu(content: Id, target: Id) ?struct { badge: Id, mode: Id } {
+/// Secondary actions live in the capsule's context menu. Stop and Hide are separate actions.
+fn buildMenu(content: Id, target: Id) ?struct { badge: Id, mode: Id, stop: Id } {
     const menu = objc.get(objc.cls("NSMenu"), "new") orelse return null;
     objc.setBool(menu, "setAutoenablesItems:", false);
     const badge = objc.menuItem(menu, "Model", "onSettings:", "") orelse return null;
@@ -158,8 +181,11 @@ fn buildMenu(content: Id, target: Id) ?struct { badge: Id, mode: Id } {
     const mode = objc.menuItem(menu, "Type Instead", "onToggleMic:", "") orelse return null;
     objc.set(mode, "setTarget:", target);
     objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
-    const hide_item = objc.menuItem(menu, "Hide Moonwake", "onStop:", "") orelse return null;
+    const stop_item = objc.menuItem(menu, "Stop Task", "onStop:", "") orelse return null;
+    objc.set(stop_item, "setTarget:", target);
+    objc.setBool(stop_item, "setEnabled:", false);
+    const hide_item = objc.menuItem(menu, "Hide Moonwake", "onHide:", "") orelse return null;
     objc.set(hide_item, "setTarget:", target);
     objc.set(content, "setMenu:", menu);
-    return .{ .badge = badge, .mode = mode };
+    return .{ .badge = badge, .mode = mode, .stop = stop_item };
 }

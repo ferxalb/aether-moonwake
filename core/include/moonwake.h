@@ -103,6 +103,115 @@ int32_t odr_key_save(const char *ODR_NULLABLE key, size_t len);
 void odr_key_delete(void);
 uint32_t odr_key_stored(void);
 
+/* Additive lifecycle & control extensions (ABI 1, versioned by struct_size & abi_version). */
+enum {
+    ODR_TASK_NONE = 0,
+    ODR_TASK_LOCAL = 1,
+    ODR_TASK_PROCEDURE = 2,
+    ODR_TASK_MODEL = 3,
+    ODR_TASK_COMPOSITE = 4,
+};
+
+enum {
+    ODR_PHASE_IDLE = 0,
+    ODR_PHASE_STARTING = 1,
+    ODR_PHASE_WORKING = 2,
+    ODR_PHASE_AWAITING_CONFIRM = 3,
+    ODR_PHASE_PAUSED = 4,
+    ODR_PHASE_STOPPING = 5,
+    ODR_PHASE_COMPLETED = 6,
+    ODR_PHASE_UNVERIFIED = 7,
+    ODR_PHASE_FAILED = 8,
+    ODR_PHASE_STOPPED = 9,
+};
+
+enum {
+    ODR_OUTCOME_NONE = 0,
+    ODR_OUTCOME_DONE = 1,
+    ODR_OUTCOME_FAILED = 2,
+    ODR_OUTCOME_STOPPED = 3,
+    ODR_OUTCOME_UNVERIFIED = 4,
+};
+
+enum {
+    ODR_CAP_CAN_STOP = 1u << 0,
+    ODR_CAP_CAN_PAUSE = 1u << 1,
+    ODR_CAP_CAN_RESUME = 1u << 2,
+    ODR_CAP_NEEDS_CONFIRM = 1u << 3,
+    ODR_CAP_IS_ACTIVE = 1u << 4,
+    ODR_CAP_IS_WORKING = 1u << 5,
+    ODR_CAP_IS_TERMINAL = 1u << 6,
+};
+
+enum {
+    ODR_ADMIT_ACCEPTED = 0,
+    ODR_ADMIT_REJECTED_EMPTY = 1,
+    ODR_ADMIT_REJECTED_QUEUE_FULL = 2,
+    ODR_ADMIT_REJECTED_NOT_RUNNING = 3,
+    ODR_ADMIT_REJECTED_INVALID_STATE = 4,
+    ODR_ADMIT_REJECTED_STALE = 5,
+    ODR_ADMIT_REJECTED_BUSY = 6,
+};
+
+typedef struct odr_admit_result {
+    uint32_t struct_size; /* sizeof(odr_admit_result) */
+    uint32_t abi_version; /* ODR_ABI_VERSION */
+    uint32_t status;      /* ODR_ADMIT_* */
+    uint32_t gen;
+    uint64_t task_id;
+    uint64_t revision;
+} odr_admit_result;
+
+typedef struct odr_lifecycle_snapshot {
+    uint32_t struct_size; /* sizeof(odr_lifecycle_snapshot) */
+    uint32_t abi_version; /* ODR_ABI_VERSION */
+    uint64_t task_id;
+    uint64_t revision;
+    uint32_t gen;
+    uint32_t kind;         /* ODR_TASK_* */
+    uint32_t phase;        /* ODR_PHASE_* */
+    uint32_t outcome;      /* ODR_OUTCOME_* */
+    uint32_t pause_reason; /* 0 none, 1 user, 2 takeover, 3 conflict */
+    uint32_t capabilities; /* ODR_CAP_* bitmask */
+    uint64_t confirm_id;
+    uint32_t confirm_kind; /* 0 none, 1 action, 2 safety */
+    uint32_t voice_active; /* 0 or 1 */
+    uint64_t confirm_action_id;
+    uint64_t started_ns;
+    uint64_t finished_ns;
+    uint32_t summary_len;
+    uint32_t confirm_text_len;
+    char summary[256];
+    char confirm_text[512];
+} odr_lifecycle_snapshot;
+
+typedef struct odr_event_v2 {
+    uint32_t struct_size; /* sizeof(odr_event_v2) */
+    uint32_t abi_version; /* ODR_ABI_VERSION */
+    uint32_t kind;
+    uint32_t len;
+    uint64_t id;
+    uint64_t t_ns;
+    uint64_t task_id;
+    uint64_t op_id;
+    uint64_t revision;
+    uint32_t gen;
+    uint32_t outcome;
+    char text[1024];
+} odr_event_v2;
+
+int32_t odr_snapshot(odr_runtime *ODR_NULLABLE rt, odr_lifecycle_snapshot *ODR_NULLABLE out);
+int32_t odr_submit_v2(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE text, size_t len, uint32_t mode,
+                      odr_admit_result *ODR_NULLABLE out);
+int32_t odr_pause(odr_runtime *ODR_NULLABLE rt, odr_admit_result *ODR_NULLABLE out);
+int32_t odr_resume_v2(odr_runtime *ODR_NULLABLE rt, odr_admit_result *ODR_NULLABLE out);
+int32_t odr_stop_v2(odr_runtime *ODR_NULLABLE rt, odr_admit_result *ODR_NULLABLE out);
+int32_t odr_confirm_v2(odr_runtime *ODR_NULLABLE rt, uint64_t task_id, uint64_t confirm_id, uint64_t action_id,
+                       uint32_t approved, odr_admit_result *ODR_NULLABLE out);
+int32_t odr_safety_answer_v2(odr_runtime *ODR_NULLABLE rt, uint64_t task_id, uint64_t confirm_id, uint32_t approved,
+                             odr_admit_result *ODR_NULLABLE out);
+int32_t odr_next_event_v2(odr_runtime *ODR_NULLABLE rt, int32_t timeout_ms, odr_event_v2 *ODR_NULLABLE out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -97,4 +97,5 @@ test {
     _ = tests_engine_b;
     _ = tests_engine_c;
     _ = tests_engine_d;
+    _ = @import("task_lifecycle_test.zig");
 }

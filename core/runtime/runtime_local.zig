@@ -36,28 +36,45 @@ const LabelTarget = Runtime.LabelTarget;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: bool) void {
-    const arg = text[it.arg_off - @min(it.arg_off, 0) ..][0..0];
-    _ = arg;
+pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: bool, reserved_task_id: u64) void {
     const raw = text; // intent offsets are relative to `text` (trimmed input)
     const payload = if (it.arg_len > 0) raw[it.arg_off .. it.arg_off + it.arg_len] else "";
     const K = intent.IntentKind;
-    if (rt.local.active) rt.finishLocal(false, "Superseded.");
-    rt.local = .{ .active = true, .from_task = from_task, .kind = it.kind, .gen = moonwake.moonwake_current_gen(rt.engine) };
+    const now = sync.now();
+    if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
+    const gen = moonwake.moonwake_current_gen(rt.engine);
+    const beg = rt.tracker.beginTask(reserved_task_id, .local, gen, now, text);
+    if (beg.superseded) |sup| rt.emitSuperseded(sup);
+    const op_id = rt.tracker.allocOp();
+    rt.publishSnapshot();
+    rt.local = .{
+        .active = true,
+        .from_task = from_task,
+        .task_id = beg.task_id,
+        .op_id = op_id,
+        .kind = it.kind,
+        .gen = gen,
+    };
     const n = @min(payload.len, rt.local.query.len);
     @memcpy(rt.local.query[0..n], payload[0..n]);
     rt.local.query_len = @intCast(n);
     switch (it.kind) {
-        K.help => rt.finishLocal(true,
+        K.help => rt.finishLocalOutcome(.done,
             \\Local commands (no model, sub-millisecond parse): open <app>, focus <app>, click <query>,
             \\double click <query>, right click <query>, set <field> to <text>, type <text>, press <keys> (e.g. ctrl+s),
             \\scroll up|down [n], find <query>, elements, windows, stop, resume. Anything else goes to the model.
         ),
         K.open_app, K.focus => {
-            var j: AuxJob = .{ .kind = .open_app, .local = true, .gen = rt.local.gen };
+            var j: AuxJob = .{
+                .kind = .open_app,
+                .local = true,
+                .task_id = beg.task_id,
+                .op_id = op_id,
+                .gen = gen,
+            };
             @memcpy(j.text[0..n], payload[0..n]);
             j.len = @intCast(n);
-            if (!rt.aux_q.push(j)) rt.finishLocal(false, "Busy; try again.");
+            if (!rt.aux_q.push(j)) rt.finishLocalOutcome(.failed, "Busy; try again.");
         },
         K.type_text => {
             const wid = rt.ax_copy[rt.lastAxIndex()].window_id;
@@ -80,7 +97,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
                 rt.localPropose(.{ .kind = kk, .window_id = wid, .arg = it.arg });
             }
         },
-        K.unsupported_key => rt.finishLocal(false, "Unsupported key."),
+        K.unsupported_key => rt.finishLocalOutcome(.failed, "Unsupported key."),
         K.scroll => {
             const sx: i16 = it.dx * 40;
             const sy: i16 = -it.dy * 40;
@@ -100,7 +117,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
             rt.local.waiting_ax = true;
             rt.requestAx();
         },
-        else => rt.finishLocal(false, "Not supported locally."),
+        else => rt.finishLocalOutcome(.failed, "Not supported locally."),
     }
 }
 
@@ -120,27 +137,42 @@ pub fn targetCenter(rt: *Runtime) [2]i32 {
 }
 
 pub fn localPropose(rt: *Runtime, p_in: abi.Propose) void {
+    // Never let cancelled local work adopt a newer generation.
+    const cur_gen = moonwake.moonwake_current_gen(rt.engine);
+    if (rt.local.gen != 0 and rt.local.gen != cur_gen) {
+        rt.finishLocalOutcome(.stopped, "Stopped.");
+        return;
+    }
     var p = p_in;
     p.action_id = rt.local_next_id;
     rt.local_next_id += 1;
-    p.gen = moonwake.moonwake_current_gen(rt.engine);
+    p.gen = if (rt.local.gen != 0) rt.local.gen else cur_gen;
     rt.local.action_id = p.action_id;
     rt.tap.arm(true);
     rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
 }
 
 pub fn finishLocal(rt: *Runtime, ok: bool, text: []const u8) void {
+    const outcome: moonwake.task_lifecycle.TerminalOutcome = if (ok) .done else if (rt.local.unverified) .unverified else .failed;
+    finishLocalOutcome(rt, outcome, text);
+}
+
+pub fn finishLocalOutcome(rt: *Runtime, outcome: moonwake.task_lifecycle.TerminalOutcome, text: []const u8) void {
     if (!rt.local.active) return;
-    const from_task = rt.local.from_task;
+    const tid = rt.local.task_id;
+    const desk_internal = rt.local.desk_internal;
+    const ok = outcome == .done;
     rt.local.active = false;
     rt.local.from_task = false;
+    rt.local.desk_internal = false;
+    rt.local.waiting_ax = false;
     rt.local_ok.store(ok, .release);
-    rt.local_unverified.store(rt.local.unverified, .release);
+    rt.local_unverified.store(outcome == .unverified or rt.local.unverified, .release);
     rt.local.unverified = false;
     _ = rt.local_seq.fetchAdd(1, .release);
-    rt.emit(.local_result, if (ok) 0 else 1, text); // id: 0 succeeded, 1 failed (CLI exit code, MCP isError)
-    if (from_task) {
-        rt.emitFinished(if (ok) .done else .failed, text);
+    if (!desk_internal) {
+        rt.emit(.local_result, if (ok) 0 else 1, text);
+        _ = rt.finishTracked(tid, outcome, text);
     }
     if (!rt.agent.active()) rt.tap.arm(false);
 }
@@ -152,22 +184,26 @@ pub fn keepLocalRequest(rt: *Runtime, text: []const u8) void {
     rt.local.request_len = @intCast(text.len);
 }
 
-/// A local open/focus that found no application ("open the calculadora", a nickname, another language) hands
-/// the original request to the model, which can resolve the name. Returns false, leaving the local failure to
-/// stand, in local-only mode, without an API key, or in simulation.
+/// A local open/focus that found no application hands the original request to the model, keeping the
+/// SAME parent task_id so no premature terminal outcome is emitted.
 pub fn escalateLocal(rt: *Runtime, reason: []const u8) bool {
     const K = intent.IntentKind;
     if (!rt.local.active or rt.local.request_len == 0) return false;
     if (rt.local.kind != K.open_app and rt.local.kind != K.focus) return false;
     if (rt.opts.simulate or !rt.hasApiKey()) return false;
-    if (moonwake.moonwake_current_gen(rt.engine) != rt.local.gen) return false; // the person stopped or took over
+    const cur_gen = moonwake.moonwake_current_gen(rt.engine);
+    if (cur_gen != rt.local.gen) return false; // the person stopped or took over
+    const tid = rt.local.task_id;
     var buf: [256]u8 = undefined;
     const n = rt.local.request_len;
     @memcpy(buf[0..n], rt.local.request[0..n]);
     rt.local.active = false;
     rt.local.from_task = false;
+    rt.local.waiting_ax = false;
+    if (!rt.tracker.escalate(tid, cur_gen, buf[0..n])) return false;
+    rt.publishSnapshot();
     rt.emitf(.status, 0, "{s}; asking the model", .{reason});
-    rt.startModel(buf[0..n], .task);
+    rt.startModel(buf[0..n], .task, tid, true);
     return true;
 }
 

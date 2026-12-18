@@ -228,6 +228,7 @@ pub fn linkSend(rt: *Runtime, l: *Link, job: LinkJob) void {
 
 pub fn linkSteer(rt: *Runtime, l: *Link, job: LinkJob) void {
     defer rt.req_buf_busy[job.buf].store(false, .release);
+    if (job.req_id != rt.link_current_req.load(.acquire)) return; // abandoned before send
     const body = rt.req_bufs[job.buf][0..job.len];
     if (l.mode == .ws and l.ws.open) {
         l.ws.sendText(body) catch {
