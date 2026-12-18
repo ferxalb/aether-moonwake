@@ -23,6 +23,10 @@ pub fn run() u8 {
     defer objc.objc_autoreleasePoolPop(pool);
 
     const app = objc.get(objc.cls("NSApplication"), "sharedApplication") orelse return 3;
+    // A menu bar app without a Dock icon, as LSUIElement declares for the bundle. A bare binary has no Info.plist,
+    // and without an explicit policy macOS never gives its windows keyboard focus.
+    const accessory_policy: isize = 1; // NSApplicationActivationPolicyAccessory
+    objc.setInt(app, "setActivationPolicy:", accessory_policy);
     const bar = objc.get(objc.cls("NSStatusBar"), "systemStatusBar");
     const create: *const fn (Id, Id, f64) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     const square_length: f64 = -2.0;

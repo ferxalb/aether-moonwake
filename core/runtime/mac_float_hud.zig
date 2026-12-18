@@ -1,6 +1,6 @@
 //! Native macOS floating bar built from system controls: a Liquid Glass capsule (macOS 26+, behind-window blur
-//! before) that follows the light or dark appearance, holding an always-editable prompt field and a glass
-//! microphone button. While a task runs, the capsule widens to reveal a prominent glass stop button, and a glass
+//! before) that follows the light or dark appearance, holding an always-editable prompt field and a
+//! microphone accessory button. While a task runs, the capsule widens to reveal a stop button, and a glass
 //! droplet with the system spinner slides out beneath it; on Liquid Glass the two surfaces share a merge
 //! container, so the droplet visibly separates from the bar. Steady state does no per-frame work.
 const std = @import("std");
@@ -68,6 +68,7 @@ const Hud = struct {
     menu_mode: Id = null,
     mic_on: Id = null,
     mic_off: Id = null,
+    mic_none: Id = null,
 
     /// Last applied audio step; `audio_steps + 1` forces the next update.
     audio_step: u32 = audio_steps + 1,
@@ -86,7 +87,8 @@ pub fn init(cbs: Callbacks) bool {
     if (hud.ready) return true;
     if (!registerClasses()) return false;
     hud.mic_on = retained(objc.sfSymbol("mic.fill", 15.0, 0.23));
-    hud.mic_off = retained(objc.sfSymbol("mic.slash.fill", 15.0, 0.23));
+    hud.mic_off = retained(objc.sfSymbol("mic", 15.0, 0.23));
+    hud.mic_none = retained(objc.sfSymbol("mic.slash", 15.0, 0.23));
     const v = view.build(hud.target, hud.mic_on) orelse return false;
     hud.win = v.win;
     hud.bar = v.bar;
@@ -182,7 +184,7 @@ pub fn setAudioLevel(rms: u32) void {
     if (step == hud.audio_step) return;
     hud.audio_step = step;
     const energy = @as(f64, @floatFromInt(step)) / @as(f64, @floatFromInt(audio_steps));
-    objc.set(hud.mic_btn, "setContentTintColor:", glass.withAlpha(glass.systemColor("labelColor"), 0.45 + 0.55 * energy));
+    objc.set(hud.mic_btn, "setContentTintColor:", glass.withAlpha(glass.systemColor("controlAccentColor"), 0.55 + 0.45 * energy));
 }
 
 pub fn refreshBadge() void {
@@ -236,9 +238,15 @@ fn retained(obj: Id) Id {
     return if (obj != null) objc.get(obj, "retain") else null;
 }
 
-/// Makes the bar the key window with the caret in the field. The panel is non-activating, so the app you were
-/// using stays frontmost while you type here.
+/// Activates Moonwake and makes the bar the key window with the caret in the field, so typing goes here at once.
+/// The bar is opened on purpose (shortcut, menu or launch), so taking focus is expected.
 fn focusPrompt() void {
+    const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
+    if (glass.respondsTo(app, "activate")) {
+        objc.invoke(app, "activate"); // macOS 14 and later
+    } else {
+        objc.setBool(app, "activateIgnoringOtherApps:", true);
+    }
     objc.set(hud.win, "makeKeyAndOrderFront:", null);
     objc.set(hud.win, "makeFirstResponder:", hud.prompt_field);
 }
@@ -291,17 +299,19 @@ fn applyMode() void {
     const is_prompt = hud.mode == .prompt;
     if (is_prompt or hud.vstate == .idle) setPlaceholder(defaultPlaceholder());
     const on = hud.has_mic and !is_prompt;
-    const img = if (on) hud.mic_on else hud.mic_off;
+    const img = if (on) hud.mic_on else if (hud.has_mic) hud.mic_off else hud.mic_none;
     if (img != null) objc.set(hud.mic_btn, "setImage:", img);
     objc.set(hud.mic_btn, "setContentTintColor:", micInk());
-    objc.set(hud.mic_btn, "setToolTip:", objc.str(if (!hud.has_mic) "No microphone detected" else if (on) "Type instead" else "Speak instead"));
+    objc.set(hud.mic_btn, "setToolTip:", objc.str(if (!hud.has_mic) "No microphone detected" else if (on) "Listening — click to stop the microphone" else "Click to speak"));
     objc.set(hud.menu_mode, "setTitle:", objc.str(if (on) "Type Instead" else "Speak Instead"));
     objc.setBool(hud.menu_mode, "setEnabled:", hud.has_mic);
     hud.audio_step = audio_steps + 1;
 }
 
+/// Listening is the accent color, available is secondary, no microphone is tertiary: the same hierarchy as
+/// accessory buttons in system search fields.
 fn micInk() Id {
-    return glass.systemColor(if (hud.has_mic) "labelColor" else "tertiaryLabelColor");
+    return glass.systemColor(if (!hud.has_mic) "tertiaryLabelColor" else if (hud.mode == .voice) "controlAccentColor" else "secondaryLabelColor");
 }
 
 fn tintFor(vstate: VisualState) Id {

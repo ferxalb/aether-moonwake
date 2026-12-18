@@ -187,11 +187,13 @@ pub fn iconButton(x: f64, y: f64, side: f64, img: Id, target: Id, action: Z) Id 
     return b;
 }
 
-/// Marks a button as the primary action: accent-tinted glass on macOS 26 and later, accent symbol before.
-pub fn prominent(b: Id) void {
-    if (respondsTo(b, "setTintProminence:")) {
-        objc.setInt(b, "setTintProminence:", 2); // NSTintProminencePrimary
-    } else {
-        objc.set(b, "setContentTintColor:", systemColor("controlAccentColor"));
-    }
+/// A borderless symbol button for use inside a glass surface, tinted secondary like system field accessories.
+/// AppKit dims it while pressed.
+pub fn symbolButton(x: f64, y: f64, side: f64, img: Id, target: Id, action: Z) Id {
+    const b = objc.button(x, y, side, side, "", target, action) orelse return null;
+    objc.setBool(b, "setBordered:", false);
+    if (img != null) objc.set(b, "setImage:", img);
+    objc.setUInt(b, "setImagePosition:", 1); // NSImageOnly
+    objc.set(b, "setContentTintColor:", systemColor("secondaryLabelColor"));
+    return b;
 }

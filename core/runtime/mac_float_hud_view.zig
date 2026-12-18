@@ -111,13 +111,15 @@ pub fn build(target: Id, mic_img: Id) ?Views {
     set_act(field, objc.sel("setAction:"), objc.sel("onSubmit:"));
     objc.set(content, "addSubview:", field);
 
-    const mic = glass.iconButton(bar_w - btn - 10, 8, btn, mic_img, target, "onToggleMic:") orelse return null;
+    // Accessory buttons inside the field are plain symbols, as in system search fields: glass on glass would
+    // stack two translucent layers.
+    const mic = glass.symbolButton(bar_w - btn - 10, 8, btn, mic_img, target, "onToggleMic:") orelse return null;
     objc.set(mic, "setAccessibilityLabel:", objc.str("Microphone"));
     objc.set(content, "addSubview:", mic);
 
-    // Stop: a prominent system glass button, shown only while a task runs.
-    const stop = glass.iconButton(bar_w_busy - btn - 8, 8, btn, objc.sfSymbol("stop.fill", 12.0, 0.3), target, "onStop:") orelse return null;
-    glass.prominent(stop);
+    // Stop: a filled circle symbol in the label color, like the send button in Messages. Shown only while a task runs.
+    const stop = glass.symbolButton(bar_w_busy - btn - 8, 8, btn, objc.sfSymbol("stop.circle.fill", 22.0, 0.23), target, "onStop:") orelse return null;
+    objc.set(stop, "setContentTintColor:", glass.systemColor("labelColor"));
     objc.set(stop, "setToolTip:", objc.str("Stop (Esc)"));
     objc.set(stop, "setAccessibilityLabel:", objc.str("Stop task"));
     objc.setBool(stop, "setHidden:", true);
