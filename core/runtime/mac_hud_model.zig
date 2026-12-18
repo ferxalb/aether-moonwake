@@ -98,15 +98,13 @@ pub fn pointInBar(px: f64, py: f64, cur_bar_w: f64) bool {
     return px >= 0 and px <= cur_bar_w and py >= drop_gap and py <= drop_gap + bar_h;
 }
 
-/// Whether a warning or error event's text should be announced on its own. A transition is announced once by
-/// `project` from the snapshot (its summary or confirmation text), so only that exact text is left to it; every
-/// other diagnostic is announced, whatever revision the snapshot reached meanwhile (an unrelated revision bump must
-/// not swallow it).
-pub fn announceDiagnostic(snap: *const tl.Snapshot, text: []const u8) bool {
+/// Whether a warning or error event's text should be announced on its own. The only text left to `project` is the
+/// announcement it will actually emit for this snapshot against `prev_rev` (a starting or working snapshot, or one
+/// whose revision was already rendered, announces nothing, so a diagnostic matching its summary is still spoken).
+pub fn announceDiagnostic(snap: *const tl.Snapshot, prev_rev: u64, text: []const u8) bool {
     if (text.len == 0) return false;
-    if (snap.summary_len > 0 and std.mem.eql(u8, text, snap.summarySlice())) return false;
-    if (snap.confirm_text_len > 0 and std.mem.eql(u8, text, snap.confirmTextSlice())) return false;
-    return true;
+    const vm = project(snap, .{}, true, prev_rev);
+    return !(vm.announcement.len > 0 and std.mem.eql(u8, text, vm.announcement));
 }
 
 /// Pure projection from authoritative task snapshot + independent mic state to HUD presentation.
@@ -123,7 +121,8 @@ pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev:
     else
         .hidden;
 
-    const rev_changed = snap.revision != prev_rev and snap.revision != 0;
+    // Revisions are monotonic: an older snapshot (stale read) never re-announces or regresses the rendered state.
+    const rev_changed = snap.revision > prev_rev;
     var vm: ViewModel = .{
         .show_spinner = caps.is_working,
         .show_stop = caps.can_stop,
@@ -306,10 +305,23 @@ test "hud model: diagnostics are announced regardless of unrelated revisions, tr
     var tr: tl.Tracker = .{};
     _ = tr.beginTask(0, .model, 1, 10, "Open Notes");
     const s1 = tr.snapshot(true);
-    try std.testing.expect(announceDiagnostic(&s1, "voice: transcription failed"));
+    try std.testing.expect(announceDiagnostic(&s1, 0, "voice: transcription failed"));
     try std.testing.expect(tr.pause(.takeover, "Paused: you took over."));
     const s2 = tr.snapshot(true); // a later revision
-    try std.testing.expect(announceDiagnostic(&s2, "voice: transcription failed"));
-    try std.testing.expect(!announceDiagnostic(&s2, "Paused: you took over.")); // announced by `project`
-    try std.testing.expect(!announceDiagnostic(&s2, ""));
+    try std.testing.expect(announceDiagnostic(&s2, 0, "voice: transcription failed"));
+    try std.testing.expect(!announceDiagnostic(&s2, 0, "Paused: you took over.")); // announced by `project`
+    try std.testing.expect(!announceDiagnostic(&s2, 0, ""));
+    // Already-rendered revision or working phase: the snapshot announces nothing, so the diagnostic is spoken.
+    try std.testing.expect(announceDiagnostic(&s2, s2.revision, "Paused: you took over."));
+    try std.testing.expect(announceDiagnostic(&s1, 0, s1.summarySlice()));
+}
+
+test "hud model: an older revision never re-announces a transition" {
+    var tr: tl.Tracker = .{};
+    _ = tr.beginTask(0, .model, 1, 10, "Open Notes");
+    try std.testing.expect(tr.pause(.user, "Paused."));
+    const s = tr.snapshot(true);
+    try std.testing.expect(project(&s, .{}, true, 0).announcement.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), project(&s, .{}, true, s.revision).announcement.len);
+    try std.testing.expectEqual(@as(usize, 0), project(&s, .{}, true, s.revision + 5).announcement.len);
 }

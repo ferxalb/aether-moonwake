@@ -132,13 +132,13 @@ test "takeover: Escape stops a paused task through the Escape-only tap" {
     const a = try race.beginModel(rt, "summarize the window");
     rt.handle(&.{ .kind = .pause, .task_id = a });
     try std.testing.expectEqual(tl.TaskPhase.paused, rt.tracker.phase);
-    try std.testing.expect(!rt.tap.armed.load(.acquire) and rt.tap.escape_only.load(.acquire));
+    try std.testing.expect(!rt.tap.isRunning() and rt.tap.isEscapeOnly());
     // The tap reports only Escape while paused; it arrives as an emergency and requests a Stop of the paused task.
     rtm.Runtime.onTapInput(rt, .{ .flags = moonwake.abi.UserInputFlag.keyboard | moonwake.abi.UserInputFlag.emergency });
     rt.applyStopEpoch(sync.now());
     race.drainCtrl(rt);
     try std.testing.expect(!rt.tracker.isActive());
     try std.testing.expect(!rt.agent.active());
-    try std.testing.expect(!rt.tap.escape_only.load(.acquire));
+    try std.testing.expect(!rt.tap.isEscapeOnly());
     try std.testing.expectEqual(stopped, rt.resultOf(a).?.outcome);
 }

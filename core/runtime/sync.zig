@@ -69,6 +69,7 @@ pub fn Queue(comptime T: type, comptime cap: usize) type {
         pub fn push(q: *Self, item: T) bool {
             q.mutex.lock();
             defer q.mutex.unlock();
+            if (q.closed) return false; // admission is closed before draining
             if (q.len == cap) {
                 q.dropped += 1;
                 return false;

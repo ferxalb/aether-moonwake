@@ -5,12 +5,20 @@
 //! element, and after `strike_limit` presses the engine refuses to press it again (`ax_contradiction`), although
 //! nothing contradicted AX: the engine caused the change.
 //!
-//! Evidence is recorded only for an `ax_press` that the host reported as executed (`action_result` ok) and only
-//! for the element it targeted, with that element's frame at that moment and the generation it ran under. Damage
-//! is attributed (spared a strike, never covered: its pixels still reach the model) only while all of these hold:
+//! Three outcomes are kept apart and never conflated:
+//!  * host acceptance: the host reported the press executed (`action_result` ok). Only this creates a record;
+//!  * observed change: damage wholly inside the pressed control's recorded frame was seen (the record advances
+//!    to `observed`); this spares a strike and never covers the pixels, which still reach the model;
+//!  * verified effect: whether the press achieved its purpose is decided elsewhere (the scheduler's verify
+//!    step); nothing here ever claims it.
+//!
+//! A `Ticket` is taken when the press is dispatched: the target's identity (id, parent, frame), the generation and
+//! the ring's invalidation epoch. At result time evidence is recorded only if the epoch is unchanged (no human
+//! input, no mirror reset since dispatch), the generation is unchanged and the current mirror still holds the same
+//! element identity, so a reused element id never inherits evidence. Damage is attributed only while:
 //!  * the damage rect lies wholly inside the recorded frame, and the element's frame is still exactly that frame;
 //!  * the engine generation is unchanged (no stop, takeover, correction or cancellation since);
-//!  * no human input has arrived since (any user input clears every record);
+//!  * no human input has arrived since (any user input clears every record and advances the epoch);
 //!  * the record is younger than the effect timeout and has spare windows (`max_windows` observation windows).
 //! Unverified, failed or still-pending presses record nothing; struck elements stay struck; secure elements never
 //! reach this path. Bounded: `cap` records, O(cap) per strike decision, no allocation.
@@ -23,6 +31,17 @@ pub const cap = 8;
 /// Observation windows one verified press may account for (press highlight, release, fade).
 pub const max_windows = 3;
 
+/// Identity of an `ax_press` target captured when the press is dispatched (id 0: nothing to attribute).
+pub const Ticket = struct {
+    id: u64 = 0,
+    parent: u64 = 0,
+    frame: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    gen: u32 = 0,
+    epoch: u64 = 0,
+};
+
+pub const Stage = enum(u8) { accepted, observed };
+
 const Record = struct {
     id: u64 = 0,
     frame: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
@@ -30,22 +49,49 @@ const Record = struct {
     until_ns: u64 = 0,
     windows_left: u8 = 0,
     used: bool = false,
+    stage: Stage = .accepted,
+    /// Position in the order records were created (`Ring.seq`): a record can only explain damage evaluated after it.
+    seq: u64 = 0,
 };
 
 pub const Ring = struct {
     recs: [cap]Record = @splat(.{}),
     next: usize = 0,
+    /// Advanced by every `clear`: a ticket from an earlier epoch is stale.
+    epoch: u64 = 0,
     /// Damage rects spared a strike (diagnostics; not part of the ABI stats).
     attributed: u64 = 0,
+    /// Records created (host acceptance) and records that later saw damage (observed change); diagnostics.
+    accepted: u64 = 0,
+    observed: u64 = 0,
+    /// Count of records created; stamps each record so later presses cannot explain earlier damage.
+    seq: u64 = 0,
+
+    /// Capture the identity of the press target at dispatch.
+    pub fn ticket(r: *const Ring, el: ?*const elements.Element, gen: u32) Ticket {
+        const x = el orelse return .{};
+        return .{ .id = x.id, .parent = x.parent, .frame = x.frame, .gen = gen, .epoch = r.epoch };
+    }
+
+    /// Host acceptance of a press dispatched under `t`; `el` is the mirror's element for the target now.
+    /// Records evidence only if nothing invalidated the chain since dispatch and the identity still matches.
+    pub fn accept(r: *Ring, t: Ticket, el: ?*const elements.Element, gen: u32, until_ns: u64) void {
+        const x = el orelse return;
+        if (t.id == 0 or t.epoch != r.epoch or t.gen != gen) return;
+        if (x.id != t.id or x.parent != t.parent or !std.meta.eql(x.frame, t.frame)) return;
+        r.record(t.id, t.frame, gen, until_ns);
+    }
 
     /// A verified press of element `id` whose frame was `frame` under generation `gen`.
     pub fn record(r: *Ring, id: u64, frame: Rect, gen: u32, until_ns: u64) void {
         if (id == 0 or frame.w <= 0 or frame.h <= 0) return;
+        r.accepted += 1;
+        r.seq +%= 1;
         for (&r.recs) |*x| if (x.id == id) {
-            x.* = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows };
+            x.* = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows, .seq = r.seq };
             return;
         };
-        r.recs[r.next] = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows };
+        r.recs[r.next] = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows, .seq = r.seq };
         r.next = (r.next + 1) % cap;
     }
 
@@ -53,14 +99,26 @@ pub const Ring = struct {
     pub fn clear(r: *Ring) void {
         r.recs = @splat(.{});
         r.next = 0;
+        r.epoch +%= 1;
     }
 
     /// True when damage `d` inside `el` is the visible effect of a verified press of `el` (see the file comment).
     pub fn explains(r: *Ring, el: *const elements.Element, d: Rect, gen: u32, now: u64) bool {
+        return r.explainsAsOf(el, d, gen, now, std.math.maxInt(u64));
+    }
+
+    /// As `explains`, but only a record created at or before `as_of` (a `Ring.seq` value read when the damage was
+    /// evaluated) may explain: a press recorded afterwards cannot be the cause of earlier damage.
+    pub fn explainsAsOf(r: *Ring, el: *const elements.Element, d: Rect, gen: u32, now: u64, as_of: u64) bool {
         for (&r.recs) |*x| {
             if (x.id == 0 or x.id != el.id) continue;
+            if (x.seq > as_of) return false;
             if (x.gen != gen or now > x.until_ns or x.windows_left == 0) return false;
             if (!std.meta.eql(x.frame, el.frame) or !inside(x.frame, d)) return false;
+            if (x.stage == .accepted) {
+                x.stage = .observed;
+                r.observed += 1;
+            }
             x.used = true;
             r.attributed += 1;
             return true;
@@ -126,4 +184,14 @@ test "self press: human input clears every record; the ring is bounded" {
     try testing.expect(!r.explains(&newest, f, 1, 0));
     r.record(0, f, 1, 100); // no element: nothing recorded
     try testing.expect(!r.explains(&elAt(0, f), f, 1, 0));
+}
+
+test "self press: a press recorded after the damage was evaluated cannot explain it" {
+    var r: Ring = .{};
+    const frame: Rect = .{ .x = 10, .y = 10, .w = 50, .h = 20 };
+    const el = elAt(7, frame);
+    const evaluated_at = r.seq; // damage evaluated before any press existed
+    r.record(7, frame, 1, 1000);
+    try testing.expect(!r.explainsAsOf(&el, .{ .x = 12, .y = 12, .w = 5, .h = 5 }, 1, 10, evaluated_at));
+    try testing.expect(r.explainsAsOf(&el, .{ .x = 12, .y = 12, .w = 5, .h = 5 }, 1, 10, r.seq));
 }

@@ -31,6 +31,49 @@ pub fn describes(e: *const Engine, el: *const elements.Element) bool {
         (e.cfg.flags & abi.ConfigFlag.trust_ax != 0 or !struckEl(el));
 }
 
+/// Side effects of one verification (element strikes, audit counters, attribution windows). Evaluation is pure:
+/// it only records them here, `commitEffects` applies them once when the observation completes (emitted or
+/// suppressed), so re-evaluating the same pending damage (budget waits) never double counts.
+pub const Effects = struct {
+    const Strike = struct { id: u64, frame: Rect, damage: Rect };
+    const Audit = struct { id: u64, frame: Rect };
+    valid: bool = false,
+    gen: u32 = 0,
+    /// `self_press.seq` when the damage was evaluated: later presses cannot explain it at commit.
+    ring_seq: u64 = 0,
+    now: u64 = 0,
+    n_strikes: u8 = 0,
+    n_audits: u8 = 0,
+    strikes: [max_win_rects]Strike = undefined,
+    audits: [max_win_rects]Audit = undefined,
+};
+
+/// Apply the recorded effects of the latest verification exactly once and spend the attribution windows.
+pub fn commitEffects(e: *Engine) void {
+    const fx = &e.ax_fx;
+    if (!fx.valid) return;
+    fx.valid = false;
+    for (fx.audits[0..fx.n_audits]) |a| {
+        const slot = e.store.find(a.id) orelse continue;
+        const el = &e.store.elems[slot];
+        if (!std.meta.eql(el.frame, a.frame)) continue;
+        el.audit_ctr +|= 1;
+        if (el.audit_ctr < e.cfg.ax_audit_every) continue;
+        el.audit_ctr = 0;
+        e.stats.ax_audits += 1;
+    }
+    for (fx.strikes[0..fx.n_strikes]) |s| {
+        const slot = e.store.find(s.id) orelse continue;
+        const el = &e.store.elems[slot];
+        if (!std.meta.eql(el.frame, s.frame) or struckEl(el)) continue;
+        // The visible effect of our own verified press of this element is not evidence against its AX.
+        if (e.self_press.explainsAsOf(el, s.damage, fx.gen, fx.now, fx.ring_seq)) continue;
+        el.strikes += 1;
+        if (struckEl(el)) e.stats.ax_strikes += 1;
+    }
+    e.self_press.endWindow();
+}
+
 /// AX cover with untrusted AX (the revision 2 default). Rect level only; each damage rect is judged by the
 /// innermost authoritative, non-secure element that contains it, and only if that element is not struck out
 /// and no changed undescribed element overlaps it:
@@ -41,6 +84,7 @@ pub fn describes(e: *const Engine, el: *const elements.Element) bool {
 /// Damage partly outside every describing element, inside a struck element, or recorded after the rect window
 /// overflowed is never covered. Bounded: O(max_elements x 64).
 pub fn axCoverVerify(e: *Engine) u32 {
+    e.ax_fx.valid = false;
     if (e.win_overflow or e.n_win == 0) return 0;
     const before = e.tiles.dirty_count;
     const st = &e.store;
@@ -112,6 +156,8 @@ pub fn axCoverVerify(e: *Engine) u32 {
             judge[i] = el;
         }
     }
+    e.ax_fx.n_strikes = 0;
+    e.ax_fx.n_audits = 0;
     // spot checks: every ax_audit_every-th covered change of an element goes out as pixels. The element audited
     // for rect i is judge[i] when verdict[i] is by_change (both are always assigned together).
     if (e.cfg.ax_audit_every != abi.audit_never) {
@@ -122,10 +168,9 @@ pub fn axCoverVerify(e: *Engine) u32 {
                 if (verdict[k] == .by_change and judge[k] == el) break true;
             } else false;
             if (seen) continue; // once per element per window
-            el.audit_ctr +|= 1;
-            if (el.audit_ctr < e.cfg.ax_audit_every) continue;
-            el.audit_ctr = 0;
-            e.stats.ax_audits += 1;
+            e.ax_fx.audits[e.ax_fx.n_audits] = .{ .id = el.id, .frame = el.frame };
+            e.ax_fx.n_audits += 1;
+            if (el.audit_ctr +| 1 < e.cfg.ax_audit_every) continue;
             for (0..e.n_win) |i| if (verdict[i] == .by_change and judge[i] == el) {
                 verdict[i] = .struck;
             };
@@ -159,12 +204,13 @@ pub fn axCoverVerify(e: *Engine) u32 {
         if (unexplained & (@as(u64, 1) << @intCast(i)) == 0) continue;
         const el = judge[i] orelse continue;
         if (struckEl(el)) continue;
-        // The visible effect of our own verified press of this element is not evidence against its AX.
-        if (e.self_press.explains(el, e.win[i], e.gen, e.now)) continue;
-        el.strikes += 1;
-        if (struckEl(el)) e.stats.ax_strikes += 1;
+        e.ax_fx.strikes[e.ax_fx.n_strikes] = .{ .id = el.id, .frame = el.frame, .damage = e.win[i] };
+        e.ax_fx.n_strikes += 1;
     }
-    e.self_press.endWindow();
+    e.ax_fx.valid = true;
+    e.ax_fx.gen = e.gen;
+    e.ax_fx.ring_seq = e.self_press.seq;
+    e.ax_fx.now = e.now;
     if (covered == 0) return 0;
     const all: u64 = if (e.n_win == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(e.n_win)) - 1;
     if (covered == all) e.tiles.clearAll() else e.tiles.keepOnly(e.win[0..e.n_win], covered);
@@ -249,6 +295,7 @@ pub fn axCover(e: *Engine) u32 {
 }
 
 pub fn resetPending(e: *Engine) void {
+    e.ax_fx.valid = false; // a dropped window's effects are never applied
     e.n_win = 0;
     e.win_overflow = false;
     e.n_subsume = 0;

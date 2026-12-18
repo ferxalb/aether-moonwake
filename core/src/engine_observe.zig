@@ -120,6 +120,7 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
     if (o.what == 0) {
         // all damage was subsumed and AX had nothing new: nothing to tell the model
         e.stats.obs_suppressed_redundant += 1;
+        e.commitAxEffects();
         e.resetPending();
         return false;
     }
@@ -149,6 +150,7 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
     e.stats.obs_tokens += tokens;
     e.ax_sent_ver = e.seq;
     e.tiles.clearAll();
+    e.commitAxEffects();
     e.resetPending();
     e.req_keyframe = false;
     e.req_ax_full = false;

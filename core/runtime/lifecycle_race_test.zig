@@ -173,7 +173,7 @@ test "race: a stop whose message was lost stops only tasks admitted before it" {
     const rt = try manual(null, .ui);
     defer rt.destroy();
     const a = try beginWaitingLocal(rt, "click Alpha");
-    _ = rt.requestStop(); // epoch + watermark only: the queued message was lost to saturation
+    _ = rt.requestStopUpto(null); // epoch + watermark only: the queued message was lost to saturation
     const b = rt.submitWithResult("click Beta", .local);
     drainCtrl(rt); // B is admitted before the epoch is seen
     rt.applyStopEpoch(sync.now());

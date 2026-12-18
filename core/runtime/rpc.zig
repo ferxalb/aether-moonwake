@@ -170,15 +170,25 @@ fn textResult(w: *json.Writer, text: []const u8, is_error: bool) bool {
 pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, admitted_task_id: u64) bool {
     const deadline = sync.now() + wait_s * std.time.ns_per_s;
     var expected = admitted_task_id;
+    // Pinned while waited on: overflow of the bounded journal can never evict the outcome this call depends on.
+    _ = rt.pinResult(admitted_task_id);
+    defer rt.unpinResult(admitted_task_id);
+    var pinned_parent: u64 = 0;
+    defer if (pinned_parent != 0) rt.unpinResult(pinned_parent);
     var log_buf: [16 * 1024]u8 = undefined;
     var log = json.Writer.init(&log_buf);
     var ok = true;
-    var final: [1024]u8 = undefined;
+    var final: [rtm.text_cap]u8 = undefined;
     var final_len: usize = 0;
     var finished = false;
     var ev: rtm.Event = undefined;
     var next_check = sync.now();
     while (!finished) {
+        if (expected != admitted_task_id and pinned_parent != expected) {
+            if (pinned_parent != 0) rt.unpinResult(pinned_parent);
+            _ = rt.pinResult(expected); // a correction's parent is what the waiter now depends on
+            pinned_parent = expected;
+        }
         if (sync.now() >= next_check) {
             next_check = sync.now() + 250 * std.time.ns_per_ms;
             if (recoverResult(rt, admitted_task_id, &expected, &final, &final_len)) |rok| {
@@ -188,8 +198,15 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
             }
         }
         if (!rt.nextEvent(@min(deadline, next_check), &ev)) {
-            if (!rt.running.load(.acquire)) break;
-            if (sync.now() >= deadline) break;
+            // Last look before leaving: an outcome the journal or snapshot retains must not be reported as
+            // "still running" because the periodic check fell after the deadline.
+            if (!rt.running.load(.acquire) or sync.now() >= deadline) {
+                if (recoverResult(rt, admitted_task_id, &expected, &final, &final_len)) |rok| {
+                    ok = rok;
+                    finished = true;
+                }
+                break;
+            }
             continue;
         }
         const t = ev.textSlice();
@@ -236,7 +253,7 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
 
 /// The retained result for the request (following a correction to its parent), else the parent's terminal snapshot.
 /// Returns whether it succeeded, or null while unsettled.
-fn recoverResult(rt: *Runtime, request_id: u64, expected: *u64, final: *[1024]u8, final_len: *usize) ?bool {
+fn recoverResult(rt: *Runtime, request_id: u64, expected: *u64, final: *[rtm.text_cap]u8, final_len: *usize) ?bool {
     if (rt.resultOf(request_id)) |r| {
         if (r.kind == .admitted and r.parent != 0) expected.* = r.parent;
     }

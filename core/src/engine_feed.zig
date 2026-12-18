@@ -157,6 +157,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             e.seq += 1;
             e.store.clear(e.seq);
             e.self_press.clear(); // element ids may be reused by the new mirror
+            e.ax_fx.valid = false;
             e.ax_change_ver = e.seq;
             e.stats.elements = 0;
             e.noteChange();
@@ -240,9 +241,9 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             const r = ev.u.result;
             if (a.p.action_id != r.action_id or a.state != .awaiting_result) return .invalid;
             // Evidence for AX cover: a press the host executed, on the element it targeted, under this generation.
-            if (r.ok != 0 and a.p.kind == abi.ActionKind.ax_press) if (e.store.get(a.p.target)) |el| {
-                e.self_press.record(el.id, el.frame, e.gen, e.now +| e.cfg.effect_timeout_ns);
-            };
+            // The ticket taken at dispatch must still match: no human input or mirror reset since, same identity.
+            if (r.ok != 0 and a.p.kind == abi.ActionKind.ax_press)
+                e.self_press.accept(a.ax_ticket, e.store.get(a.p.target), e.gen, e.now +| e.cfg.effect_timeout_ns);
             if (r.ok == 0) {
                 e.reject(a.p.action_id, abi.RejectReason.failed);
                 e.popAction();

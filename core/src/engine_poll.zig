@@ -117,6 +117,7 @@ pub fn pollInto(e: *Engine, out: []Command, n: *u32, deadline: *u64) bool {
                 a.sent += chunk;
                 a.committed = true;
                 a.state = .awaiting_result;
+                if (a.p.kind == abi.ActionKind.ax_press) a.ax_ticket = e.self_press.ticket(e.store.get(a.p.target), e.gen);
                 a.deadline = e.now +| e.cfg.action_timeout_ns;
                 e.stats.actions_posted += 1;
                 e.last_post = @max(e.now, 1);

@@ -60,7 +60,7 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
         rt.desk_mu.unlock();
         if (can_run) {
             // beginTracked cancels a replay already running (generation bump) before this one is admitted.
-            const beg = rt.beginTracked(reserved_task_id, .procedure, trimmed);
+            const beg = rt.beginTracked(reserved_task_id, .procedure, trimmed) orelse return true;
             const gen = beg.gen;
             const op_id = rt.tracker.allocOp();
             rt.proc_active = true;
@@ -132,7 +132,7 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
         }
         rt.desk_mu.unlock();
         if (elem_id != 0 and !secure) {
-            const beg = rt.beginTracked(reserved_task_id, .local, text);
+            const beg = rt.beginTracked(reserved_task_id, .local, text) orelse return true;
             const gen = beg.gen;
             const op_id = rt.tracker.allocOp();
             rt.publishSnapshot();
@@ -190,8 +190,14 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
     // A desk step never displaces a tracked task: the step reports not executed and the task keeps running.
     if (rt.local.active and !rt.local.desk_internal) return rt.publishDeskResult(m.op_id, .not_executed);
     if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
+    // Ownership: a replay of the running procedure keeps its task as owner (with this desk request); standalone work
+    // is owned by the desk request alone. A tracked model or local task is never displaced or re-owned by a desk step.
+    const own_task: u64 = if (rt.tracker.isActive()) blk: {
+        if (!rt.proc_active or rt.proc_task_id != rt.tracker.task_id) return rt.publishDeskResult(m.op_id, .not_executed);
+        break :blk rt.tracker.task_id;
+    } else 0;
     // Ownership and generation together (see runtime_owner.zig), re-checked against an explicit generation.
-    const gen = rt.publishOwner(0, m.op_id);
+    const gen = rt.publishOwner(own_task, m.op_id);
     if (m.has_gen and m.gen != gen) return rt.publishDeskResult(m.op_id, .not_executed);
     rt.local = .{
         .active = true,

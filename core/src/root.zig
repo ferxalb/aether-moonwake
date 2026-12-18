@@ -31,6 +31,7 @@ pub const injection = @import("injection.zig");
 pub const action_ladder = @import("action_ladder.zig");
 pub const map_delta = @import("map_delta.zig");
 pub const task_lifecycle = @import("task_lifecycle.zig");
+pub const sequencer = @import("sequencer.zig");
 const Engine = engine.Engine;
 
 /// The core never prints or touches the OS, even when a safety check fails: it traps, without formatting a message
@@ -212,6 +213,7 @@ pub fn moonwake_context_summary(e: ?*const Engine, buf: ?[*]u8, cap: usize) call
 }
 
 test {
+    _ = @import("sequencer.zig");
     _ = @import("damage.zig");
     _ = @import("elements.zig");
     _ = @import("press_policy.zig");

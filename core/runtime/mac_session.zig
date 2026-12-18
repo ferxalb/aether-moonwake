@@ -29,6 +29,9 @@ const Session = struct {
     bubble_hide_ns: u64 = 0,
     on_ui_sync: ?OnUiSync = null,
     pending_launch: bool = false,
+    /// Settings changed while a task or an accepted submission was running: recreate the runtime (with the saved
+    /// model and reasoning options) as soon as it is idle, never by interrupting that work.
+    settings_dirty: bool = false,
     last_rev: u64 = 0,
     /// Last accepted submission: the ticker keeps running while it is still queued (not yet a task).
     pending_id: u64 = 0,
@@ -172,6 +175,7 @@ fn destroyRuntime() void {
         sess.rt = null;
     }
     sess.last_rev = 0;
+    sess.pending_id = 0; // the identity belonged to the destroyed runtime
 }
 
 fn loadKey(buf: *[256]u8) ?[]const u8 {
@@ -246,17 +250,19 @@ fn syncFromRuntime() void {
 
 // ------------------------------------------------------------------------------------------------ callbacks
 
+/// Replaces the idle runtime so later submissions use the saved settings.
+fn recreateRuntime() void {
+    sess.settings_dirty = false;
+    const was_visible = hud.isVisible();
+    const prev_mode = hud.currentMode();
+    destroyRuntime();
+    if (was_visible and settings.hasKeyConfigured()) startFloating(prev_mode) else if (!was_visible) stopTimer();
+}
+
 fn onSettingsChanged() void {
     hud.refreshBadge();
-    if (sess.rt) |rt| {
-        if (!rt.busy()) {
-            const was_visible = hud.isVisible();
-            const prev_mode = hud.currentMode();
-            destroyRuntime();
-            if (was_visible and settings.hasKeyConfigured()) {
-                startFloating(prev_mode);
-            }
-        }
+    if (sess.rt != null) {
+        if (!tracking()) recreateRuntime() else sess.settings_dirty = true; // applied by the ticker once idle
     } else if (sess.pending_launch and settings.hasKeyConfigured()) {
         sess.pending_launch = false;
         startFloating(null);
@@ -342,6 +348,11 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     }
     // Always sync controls, spinner, tint and capabilities from the authoritative runtime snapshot.
     syncFromRuntime();
+    if (sess.settings_dirty and !tracking()) {
+        recreateRuntime();
+        notifyUiSync();
+        return; // the runtime this tick started with is gone
+    }
     // Hidden and idle (no task and no queued admission): nothing left to track.
     if (!hud.isVisible() and !tracking()) {
         stopTimer();
@@ -359,7 +370,7 @@ fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
     const text = ev.textSlice();
     // Transient diagnostics with no lifecycle transition (e.g. "voice: transcription failed" while idle) are
     // announced here; transitions are announced by syncFromRuntime from the snapshot, never twice.
-    if ((ev.kind == .warning or ev.kind == .error_) and model.announceDiagnostic(&rt.snapshot(), text)) {
+    if ((ev.kind == .warning or ev.kind == .error_) and model.announceDiagnostic(&rt.snapshot(), sess.last_rev, text)) {
         a11y.announce(text);
     }
     if (!hud.isVisible()) return; // no bubbles while hidden

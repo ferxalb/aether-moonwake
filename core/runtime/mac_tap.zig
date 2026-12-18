@@ -16,13 +16,14 @@ pub const TapEvent = struct {
 
 /// Listen-only event tap on its own thread. Untagged mouse/keyboard input from the human calls `on_input`
 /// with attribution metadata so the core can apply conflict-aware interruption rather than blindly pausing.
+pub const Mode = enum(u8) { off, running, escape_only };
+
 pub const Tap = struct {
     on_input: *const fn (ctx: ?*anyopaque, ev: TapEvent) void,
     ctx: ?*anyopaque,
-    /// only report while armed (a task is running); disarmed costs one branch per event
-    armed: std.atomic.Value(bool) = .init(false),
-    /// While disarmed with a paused task: only a hardware Escape is reported (emergency Stop), even with the bar hidden.
-    escape_only: std.atomic.Value(bool) = .init(false),
+    /// One atomic mode word (a pair of flags could be torn by a delayed callback): `off` costs one branch per
+    /// event, `running` reports all untagged input, `escape_only` (a paused task) reports only a hardware Escape.
+    mode: std.atomic.Value(u8) = .init(@backingInt(Mode.off)),
     run_loop: ?cf.CFRunLoopRef = null,
     port: ?cf.CFMachPortRef = null,
     thread: ?std.Thread = null,
@@ -110,8 +111,9 @@ pub const Tap = struct {
             if (t.port) |p| cf.CGEventTapEnable(p, true);
             return e;
         }
-        const armed = t.armed.load(.acquire);
-        if (!armed and !t.escape_only.load(.acquire)) return e;
+        const mode: Mode = @fromBackingInt(@intCast(t.mode.load(.acquire)));
+        if (mode == .off) return e;
+        const armed = mode == .running;
         const p = cf.CGEventGetLocation(e);
         const tag = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUserData);
         const pid = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUnixProcessID);
@@ -185,18 +187,30 @@ pub const Tap = struct {
 
     pub fn arm(t: *Tap, on: bool) void {
         t.last_x = -1;
-        t.escape_only.store(false, .release);
-        t.armed.store(on, .release);
+        t.mode.store(@backingInt(if (on) Mode.running else Mode.off), .release);
+    }
+
+    /// Disarms only the running mode a delayed input callback observed. A Pause that already switched the tap to
+    /// Escape-only (or a Resume that re-armed it) is left intact; Stop uses `arm(false)` to clear every mode.
+    pub fn disarmRunning(t: *Tap) void {
+        _ = t.mode.cmpxchgStrong(@backingInt(Mode.running), @backingInt(Mode.off), .acq_rel, .acquire);
+    }
+
+    pub fn isRunning(t: *const Tap) bool {
+        return t.mode.load(.acquire) == @backingInt(Mode.running);
+    }
+
+    pub fn isEscapeOnly(t: *const Tap) bool {
+        return t.mode.load(.acquire) == @backingInt(Mode.escape_only);
     }
 
     /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
     pub fn armEscapeOnly(t: *Tap) void {
-        t.armed.store(false, .release);
-        t.escape_only.store(true, .release);
+        t.mode.store(@backingInt(Mode.escape_only), .release);
     }
 
     pub fn stop(t: *Tap) void {
-        t.armed.store(false, .release);
+        t.mode.store(@backingInt(Mode.off), .release);
         {
             t.life_mu.lock();
             defer t.life_mu.unlock();

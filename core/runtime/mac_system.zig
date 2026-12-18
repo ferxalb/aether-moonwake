@@ -32,6 +32,8 @@ pub fn confirmAlert(title: []const u8, message: []const u8, timeout_s: f64, stil
     var resp: cf.CFOptionFlags = 0;
     while (true) {
         if (cf.CFUserNotificationReceiveResponse(n, 0.25, &resp) == 0) {
+            // A response that raced with Stop, replacement or shutdown is not authorization for the new state.
+            if (!still.ok()) return false;
             return (resp & 3) == cf.kCFUserNotificationAlternateResponse;
         }
         if (!still.ok() or sync.now() >= deadline) {

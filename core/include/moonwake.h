@@ -65,9 +65,10 @@ enum {
     ODR_EV_TRANSCRIPT = 9,
     ODR_EV_LOCAL_RESULT = 10,   /* id = 0 succeeded (verified), 1 failed, refused, ambiguous or unverified. Text
                                    controls submitted with odr_submit or odr_submit_v2 ("stop", "resume") are
-                                   acknowledged with this kind under their own admitted task_id; the direct
-                                   control calls (odr_stop_v2, odr_resume_v2, odr_pause) emit no acknowledgement:
-                                   their odr_admit_result and the snapshot report them */
+                                   acknowledged with this kind under their own request id; only submitted text
+                                   controls receive that acknowledgement. The direct control calls (odr_stop_v2,
+                                   odr_resume_v2, odr_pause) emit no ODR_EV_LOCAL_RESULT: their odr_admit_result
+                                   and the snapshot report them (a resume also emits an ODR_EV_STATUS event) */
     ODR_EV_TAKEOVER = 11,
     ODR_EV_ERROR = 12,
     ODR_EV_TRANSCRIPT_PARTIAL = 13,

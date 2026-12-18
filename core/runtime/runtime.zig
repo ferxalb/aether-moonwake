@@ -93,15 +93,12 @@ pub const Runtime = struct {
     tracker: moonwake.task_lifecycle.Tracker = .{},
     snap_mu: sync.Mutex = .{},
     snap: moonwake.task_lifecycle.Snapshot = .{},
-    next_reserved_task_id: std.atomic.Value(u64) = .init(1),
-    /// Highest admitted id the decision thread has finished handling (submissions are handled in admission order).
-    handled_admission: std.atomic.Value(u64) = .init(0),
+    // Linearization sequencer (runtime_owner.zig): id reservation, Stop epoch/watermark, published owner and the
+    // set of accepted-but-unhandled admissions, all guarded by `lin_mu`.
+    lin_mu: sync.Mutex = .{},
+    seq: moonwake.sequencer.Seq = .{},
     voice_active: std.atomic.Value(bool) = .init(false),
-    // Stop requests: each request bumps `stop_epoch` (applied exactly once by the decision thread, whether it arrives
-    // as a queued message or only as the epoch) and raises `stop_watermark` to the next reservable task id, so a
-    // stop only ever targets tasks admitted before it.
-    stop_epoch: std.atomic.Value(u32) = .init(0),
-    stop_watermark: std.atomic.Value(u64) = .init(0),
+    /// Last Stop epoch the decision thread applied (decision thread only; wrap-safe comparison).
     seen_stop_epoch: u32 = 0,
     // Standalone desk-step confirmation (no tracked task), published under snap_mu for admission.
     desk_confirm: jobs.DeskConfirm = .{},
@@ -258,6 +255,15 @@ pub const Runtime = struct {
     pub const ackCommand = decision.ackCommand;
     pub const applyStopEpoch = decision.applyStopEpoch;
     pub const publishOwner = owner.publishOwner;
+    pub const releaseOwner = owner.releaseOwner;
+    pub const activate = owner.activate;
+    pub const admit = owner.admit;
+    pub const settlePending = owner.settlePending;
+    pub const admissionPending = owner.admissionPending;
+    pub const reserveTaskId = owner.reserveTaskId;
+    pub const requestStopUpto = owner.requestStopUpto;
+    pub const stopIfOwner = owner.stopIfOwner;
+    pub const pendingStop = owner.pendingStop;
     pub const tapCancel = owner.tapCancel;
     pub const syncTap = owner.syncTap;
     pub const stopCovers = owner.stopCovers;
@@ -266,15 +272,14 @@ pub const Runtime = struct {
     pub const takeFnOp = owner.takeFnOp;
     pub const revokeFnOps = owner.revokeFnOps;
     pub const resultOf = control.resultOf;
+    pub const pinResult = control.pinResult;
+    pub const unpinResult = control.unpinResult;
     pub const snapshot = control.snapshot;
     pub const publishSnapshot = control.publishSnapshot;
     pub const setVoiceActive = control.setVoiceActive;
     pub const busy = control.busy;
-    pub const admissionPending = control.admissionPending;
     pub const postControl = control.postControl;
     pub const submitWithResult = control.submitWithResult;
-    pub const reserveTaskId = control.reserveTaskId;
-    pub const requestStop = control.requestStop;
     pub const deskConfirmSnapshot = control.deskConfirmSnapshot;
     pub const setDeskConfirm = control.setDeskConfirm;
     pub const stopWithResult = control.stopWithResult;
