@@ -1,4 +1,4 @@
-//! Linearization sequencer: the single authority that orders admission, Stop, activation and takeover.
+//! Linearization seq            .cover => |u| if (id < u) return true,encer: the single authority that orders admission, Stop, activation and takeover.
 //!
 //! Sans-I/O and allocation-free. The runtime holds ONE mutex around every call (see runtime_owner.zig), so each
 //! method below is one atomic step, and the order in which the mutex is acquired IS the linearization order.
@@ -50,9 +50,13 @@ pub const Seq = struct {
 
     /// Stop linearization point. `upto` limits coverage to ids below it (a text Stop covers the requests reserved
     /// before it, not those queued behind it); null covers every id reserved so far.
+    /// An active owner outside that coverage keeps its generation; covered owners and unbounded Stops are cancelled.
     pub fn stop(s: *Seq, g: anytype, upto: ?u64) StopTicket {
-        const gen = g.bump();
         const wm = upto orelse s.next_id;
+        // A bounded Stop does not cancel a task it does not cover (one admitted behind the Stop that started first):
+        // bumping the generation would stop that task through its stale generation.
+        const owner_outside = upto != null and s.owner.task_id != 0 and s.owner.task_id >= wm;
+        const gen = if (owner_outside) g.read() else g.bump();
         s.watermark = @max(s.watermark, wm);
         s.stop_epoch +%= 1;
         return .{ .epoch = s.stop_epoch, .gen = gen, .watermark = s.watermark };
@@ -142,7 +146,7 @@ const TestGen = struct {
 
 /// Independent sequential reference: a history list scanned from scratch, with none of the sequencer's scalar state.
 const Ref = struct {
-    const Entry = union(enum) { reserved: u64, stop_upto: u64, bump };
+    const Entry = union(enum) { reserved: u64, cover: u64, bump };
     hist: [64]Entry = undefined,
     n: usize = 0,
     fn add(r: *Ref, e: Entry) void {
@@ -151,7 +155,7 @@ const Ref = struct {
     }
     fn covered(r: *const Ref, id: u64) bool {
         for (r.hist[0..r.n]) |e| switch (e) {
-            .stop_upto => |u| if (id < u) return true,
+            .cover => |u| if (id < u) return true,
             else => {},
         };
         return false;
@@ -159,7 +163,7 @@ const Ref = struct {
     fn gens(r: *const Ref) u32 {
         var c: u32 = 0;
         for (r.hist[0..r.n]) |e| switch (e) {
-            .stop_upto, .bump => c += 1,
+            .bump => c += 1,
             else => {},
         };
         return c;
@@ -185,6 +189,7 @@ fn replay(ops: []const Op) !void {
     var ids: [8]u64 = undefined;
     var n_ids: usize = 0;
     var act_gen: [8]?u32 = @splat(null); // generation each id captured at activation
+    var last_owner: u64 = 0;
     for (ops) |op| switch (op) {
         .reserve => {
             const id = s.reserve();
@@ -194,7 +199,8 @@ fn replay(ops: []const Op) !void {
         },
         .stop_api => {
             const t = s.stop(&g, null);
-            r.add(.{ .stop_upto = s.next_id });
+            r.add(.{ .cover = s.next_id });
+            r.add(.bump);
             try std.testing.expectEqual(r.gens(), t.gen);
         },
         .stop_text => {
@@ -202,9 +208,11 @@ fn replay(ops: []const Op) !void {
             const id = s.reserve();
             ids[n_ids] = id;
             n_ids += 1;
+            const outside = last_owner != 0 and last_owner >= id; // reference rule, from the history alone
             _ = s.stop(&g, id);
             r.add(.{ .reserved = id });
-            r.add(.{ .stop_upto = id });
+            r.add(.{ .cover = id });
+            if (!outside) r.add(.bump);
         },
         .activate_first, .activate_last => {
             if (n_ids == 0) continue;
@@ -214,6 +222,7 @@ fn replay(ops: []const Op) !void {
             if (got) |gen| {
                 try std.testing.expectEqual(r.gens(), gen);
                 act_gen[k] = gen;
+                last_owner = ids[k];
             }
         },
         .tap => {
@@ -226,7 +235,8 @@ fn replay(ops: []const Op) !void {
             const before = g.gen;
             const t = s.stopIfOwner(&g, ids[n_ids - 1]);
             if (t != null) {
-                r.add(.{ .stop_upto = s.next_id });
+                r.add(.{ .cover = s.next_id });
+                r.add(.bump);
             } else try std.testing.expectEqual(before, g.gen);
         },
     };
@@ -306,4 +316,23 @@ test "id space never wraps and the stop epoch survives wraparound" {
     const t = s2.stop(&g, null);
     try std.testing.expectEqual(@as(u32, 0), t.gen); // generation zero is a real generation
     try std.testing.expectEqual(@as(u32, 0), t.epoch);
+}
+
+test "a bounded Stop keeps the generation of an active owner it does not cover" {
+    var s: Seq = .{};
+    var g: TestGen = .{};
+    const stop_id = s.reserve();
+    const behind = s.reserve();
+    const cap_gen = s.activate(&g, behind, .{ .task_id = behind }).?; // started before the Stop was handled
+    _ = s.stop(&g, stop_id);
+    try std.testing.expectEqual(cap_gen, g.read()); // not cancelled through a stale generation
+    const covered_owner = s.reserve();
+    _ = covered_owner;
+    var s2: Seq = .{};
+    var g2: TestGen = .{};
+    const early = s2.reserve();
+    const sid = s2.reserve();
+    const gen2 = s2.activate(&g2, early, .{ .task_id = early }).?;
+    _ = s2.stop(&g2, sid);
+    try std.testing.expect(g2.read() != gen2); // a covered owner is still cancelled at once
 }

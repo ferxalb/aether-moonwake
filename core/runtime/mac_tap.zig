@@ -196,6 +196,14 @@ pub const Tap = struct {
         _ = t.mode.cmpxchgStrong(@backingInt(Mode.running), @backingInt(Mode.off), .acq_rel, .acquire);
     }
 
+    pub fn isRunning(t: *const Tap) bool {
+        return t.mode.load(.acquire) == @backingInt(Mode.running);
+    }
+
+    pub fn isEscapeOnly(t: *const Tap) bool {
+        return t.mode.load(.acquire) == @backingInt(Mode.escape_only);
+    }
+
     /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
     pub fn armEscapeOnly(t: *Tap) void {
         t.mode.store(@backingInt(Mode.escape_only), .release);

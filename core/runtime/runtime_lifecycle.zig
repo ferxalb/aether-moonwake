@@ -58,7 +58,10 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     cfg.action_timeout_ns = 4 * std.time.ns_per_s;
     const size = moonwake.moonwake_memory_size(&cfg);
     if (size == 0) return error.InvalidConfig;
+    // Until `rt` owns them (and `destroy` frees them), the engine and desk blocks are released here on failure.
+    var initialized = false;
     const mem = try gpa.alignedAlloc(u8, .@"64", size);
+    errdefer if (!initialized) gpa.free(mem);
     var eng: ?*Engine = null;
     if (moonwake.moonwake_create(&cfg, mem.ptr, mem.len, &eng) != .ok) return error.EngineCreate;
 
@@ -68,10 +71,9 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     dcfg.desk.tile_px = 16;
     const dl = moonwake.deskapi.Session.layout(dcfg) orelse return error.InvalidConfig;
     const dmem = try gpa.alignedAlloc(u8, .@"64", dl.total);
-    errdefer gpa.free(dmem);
+    errdefer if (!initialized) gpa.free(dmem);
     const dsess = moonwake.deskapi.Session.create(dcfg, dmem, null) catch return error.InvalidConfig;
     const rt = try gpa.create(Runtime);
-    var initialized = false;
     errdefer if (!initialized) gpa.destroy(rt);
     const frame_bytes = @as(usize, display.model_w) * display.model_h * 4;
     const tiles = ((display.model_w + 15) / 16) * ((display.model_h + 15) / 16);
@@ -83,6 +85,7 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
         .engine = eng.?,
         .desk_mem = dmem,
         .desk_s = dsess,
+        .tap = .{ .on_input = Runtime.onTapInput, .ctx = rt }, // valid (and stopped) before any unwind can call destroy
         .cap = try mac.Capturer.init(gpa, display),
         .obs_frame = try gpa.alignedAlloc(u8, .@"64", frame_bytes),
         .obs_jpeg = try gpa.alloc(u8, 4 * 1024 * 1024),
@@ -111,7 +114,6 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     rt.feedOne(.{ .kind = abi.Ev.session, .u = .{ .session = .{ .active = 1 } } });
     rt.session_on = true;
 
-    rt.tap = .{ .on_input = Runtime.onTapInput, .ctx = rt };
     if (opts.takeover and !opts.simulate) rt.tap.start();
     if (!opts.simulate) rt.mon = mac.Monitor.open();
 

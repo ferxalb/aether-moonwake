@@ -39,6 +39,8 @@ pub const Effects = struct {
     const Audit = struct { id: u64, frame: Rect };
     valid: bool = false,
     gen: u32 = 0,
+    /// `self_press.seq` when the damage was evaluated: later presses cannot explain it at commit.
+    ring_seq: u64 = 0,
     now: u64 = 0,
     n_strikes: u8 = 0,
     n_audits: u8 = 0,
@@ -65,7 +67,7 @@ pub fn commitEffects(e: *Engine) void {
         const el = &e.store.elems[slot];
         if (!std.meta.eql(el.frame, s.frame) or struckEl(el)) continue;
         // The visible effect of our own verified press of this element is not evidence against its AX.
-        if (e.self_press.explains(el, s.damage, fx.gen, fx.now)) continue;
+        if (e.self_press.explainsAsOf(el, s.damage, fx.gen, fx.now, fx.ring_seq)) continue;
         el.strikes += 1;
         if (struckEl(el)) e.stats.ax_strikes += 1;
     }
@@ -207,6 +209,7 @@ pub fn axCoverVerify(e: *Engine) u32 {
     }
     e.ax_fx.valid = true;
     e.ax_fx.gen = e.gen;
+    e.ax_fx.ring_seq = e.self_press.seq;
     e.ax_fx.now = e.now;
     if (covered == 0) return 0;
     const all: u64 = if (e.n_win == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(e.n_win)) - 1;

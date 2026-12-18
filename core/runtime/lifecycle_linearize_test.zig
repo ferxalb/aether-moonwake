@@ -141,7 +141,16 @@ test "linearize: concurrent admission against Stop leaves nothing pending and no
     defer rt.destroy();
     var s: Stress = .{ .rt = rt };
     var ts: [4]std.Thread = undefined;
-    for (&ts, 0..) |*t, k| t.* = try std.Thread.spawn(.{}, Stress.produce, .{ &s, k });
+    var started: usize = 0;
+    // A failed spawn must not leave a started producer running against freed state: join what started, then fail.
+    errdefer {
+        s.producers_done.store(4, .release); // releases the stopper loop as well
+        for (ts[0..started]) |t| t.join();
+    }
+    for (&ts, 0..) |*t, k| {
+        t.* = try std.Thread.spawn(.{}, Stress.produce, .{ &s, k });
+        started += 1;
+    }
     const st = try std.Thread.spawn(.{}, Stress.stopper, .{&s});
     // This thread is the decision thread: it drains until every producer finished and the lane is empty.
     const dl = sync.now() + 20 * std.time.ns_per_s;

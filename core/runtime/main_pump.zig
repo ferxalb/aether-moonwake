@@ -20,6 +20,7 @@ pub const Pump = struct {
         const Ctx = @TypeOf(ctx);
         const run = struct {
             fn run(pp: *Pump, r: *rtm.Runtime, c: Ctx) void {
+                io.write_bound_ms = 250; // a stalled output pipe must not hold up join()
                 const t0 = sync.now();
                 var ev: rtm.Event = undefined;
                 while (!pp.stop.load(.acquire)) {

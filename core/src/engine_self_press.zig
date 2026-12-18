@@ -50,6 +50,8 @@ const Record = struct {
     windows_left: u8 = 0,
     used: bool = false,
     stage: Stage = .accepted,
+    /// Position in the order records were created (`Ring.seq`): a record can only explain damage evaluated after it.
+    seq: u64 = 0,
 };
 
 pub const Ring = struct {
@@ -62,6 +64,8 @@ pub const Ring = struct {
     /// Records created (host acceptance) and records that later saw damage (observed change); diagnostics.
     accepted: u64 = 0,
     observed: u64 = 0,
+    /// Count of records created; stamps each record so later presses cannot explain earlier damage.
+    seq: u64 = 0,
 
     /// Capture the identity of the press target at dispatch.
     pub fn ticket(r: *const Ring, el: ?*const elements.Element, gen: u32) Ticket {
@@ -82,11 +86,12 @@ pub const Ring = struct {
     pub fn record(r: *Ring, id: u64, frame: Rect, gen: u32, until_ns: u64) void {
         if (id == 0 or frame.w <= 0 or frame.h <= 0) return;
         r.accepted += 1;
+        r.seq +%= 1;
         for (&r.recs) |*x| if (x.id == id) {
-            x.* = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows };
+            x.* = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows, .seq = r.seq };
             return;
         };
-        r.recs[r.next] = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows };
+        r.recs[r.next] = .{ .id = id, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows, .seq = r.seq };
         r.next = (r.next + 1) % cap;
     }
 
@@ -99,8 +104,15 @@ pub const Ring = struct {
 
     /// True when damage `d` inside `el` is the visible effect of a verified press of `el` (see the file comment).
     pub fn explains(r: *Ring, el: *const elements.Element, d: Rect, gen: u32, now: u64) bool {
+        return r.explainsAsOf(el, d, gen, now, std.math.maxInt(u64));
+    }
+
+    /// As `explains`, but only a record created at or before `as_of` (a `Ring.seq` value read when the damage was
+    /// evaluated) may explain: a press recorded afterwards cannot be the cause of earlier damage.
+    pub fn explainsAsOf(r: *Ring, el: *const elements.Element, d: Rect, gen: u32, now: u64, as_of: u64) bool {
         for (&r.recs) |*x| {
             if (x.id == 0 or x.id != el.id) continue;
+            if (x.seq > as_of) return false;
             if (x.gen != gen or now > x.until_ns or x.windows_left == 0) return false;
             if (!std.meta.eql(x.frame, el.frame) or !inside(x.frame, d)) return false;
             if (x.stage == .accepted) {
@@ -172,4 +184,14 @@ test "self press: human input clears every record; the ring is bounded" {
     try testing.expect(!r.explains(&newest, f, 1, 0));
     r.record(0, f, 1, 100); // no element: nothing recorded
     try testing.expect(!r.explains(&elAt(0, f), f, 1, 0));
+}
+
+test "self press: a press recorded after the damage was evaluated cannot explain it" {
+    var r: Ring = .{};
+    const frame: Rect = .{ .x = 10, .y = 10, .w = 50, .h = 20 };
+    const el = elAt(7, frame);
+    const evaluated_at = r.seq; // damage evaluated before any press existed
+    r.record(7, frame, 1, 1000);
+    try testing.expect(!r.explainsAsOf(&el, .{ .x = 12, .y = 12, .w = 5, .h = 5 }, 1, 10, evaluated_at));
+    try testing.expect(r.explainsAsOf(&el, .{ .x = 12, .y = 12, .w = 5, .h = 5 }, 1, 10, r.seq));
 }

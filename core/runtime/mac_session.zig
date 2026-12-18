@@ -29,6 +29,9 @@ const Session = struct {
     bubble_hide_ns: u64 = 0,
     on_ui_sync: ?OnUiSync = null,
     pending_launch: bool = false,
+    /// Settings changed while a task or an accepted submission was running: recreate the runtime (with the saved
+    /// model and reasoning options) as soon as it is idle, never by interrupting that work.
+    settings_dirty: bool = false,
     last_rev: u64 = 0,
     /// Last accepted submission: the ticker keeps running while it is still queued (not yet a task).
     pending_id: u64 = 0,
@@ -247,17 +250,19 @@ fn syncFromRuntime() void {
 
 // ------------------------------------------------------------------------------------------------ callbacks
 
+/// Replaces the idle runtime so later submissions use the saved settings.
+fn recreateRuntime() void {
+    sess.settings_dirty = false;
+    const was_visible = hud.isVisible();
+    const prev_mode = hud.currentMode();
+    destroyRuntime();
+    if (was_visible and settings.hasKeyConfigured()) startFloating(prev_mode) else if (!was_visible) stopTimer();
+}
+
 fn onSettingsChanged() void {
     hud.refreshBadge();
     if (sess.rt != null) {
-        if (!tracking()) {
-            const was_visible = hud.isVisible();
-            const prev_mode = hud.currentMode();
-            destroyRuntime();
-            if (was_visible and settings.hasKeyConfigured()) {
-                startFloating(prev_mode);
-            }
-        }
+        if (!tracking()) recreateRuntime() else sess.settings_dirty = true; // applied by the ticker once idle
     } else if (sess.pending_launch and settings.hasKeyConfigured()) {
         sess.pending_launch = false;
         startFloating(null);
@@ -343,6 +348,11 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     }
     // Always sync controls, spinner, tint and capabilities from the authoritative runtime snapshot.
     syncFromRuntime();
+    if (sess.settings_dirty and !tracking()) {
+        recreateRuntime();
+        notifyUiSync();
+        return; // the runtime this tick started with is gone
+    }
     // Hidden and idle (no task and no queued admission): nothing left to track.
     if (!hud.isVisible() and !tracking()) {
         stopTimer();
