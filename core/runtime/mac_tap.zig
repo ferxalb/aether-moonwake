@@ -25,6 +25,10 @@ pub const Tap = struct {
     port: ?cf.CFMachPortRef = null,
     thread: ?std.Thread = null,
     ok: std.atomic.Value(u8) = .init(0), // 0 starting, 1 tap, 2 failed
+    /// Persistent shutdown request, synchronized with run-loop publication by `life_mu`: a worker that finishes
+    /// starting after `stop` sees it and exits instead of entering its run loop.
+    shutdown: std.atomic.Value(bool) = .init(false),
+    life_mu: sync.Mutex = .{},
     last_x: f64 = -1,
     last_y: f64 = -1,
     /// Diagnostics of the event that last fired `on_input` (which input counted as a takeover): CGEventType,
@@ -40,6 +44,7 @@ pub const Tap = struct {
 
     pub fn start(t: *Tap) void {
         t.own_pid = std.c.getpid();
+        t.shutdown.store(false, .release);
         t.thread = sync.spawn(run, .{t}) catch {
             t.ok.store(2, .release);
             return;
@@ -60,16 +65,36 @@ pub const Tap = struct {
             t.ok.store(2, .release);
             return;
         };
-        t.port = port;
         const src = cf.CFMachPortCreateRunLoopSource(null, port, 0) orelse {
+            cf.CFRelease(port);
             t.ok.store(2, .release);
             return;
         };
-        t.run_loop = cf.CFRunLoopGetCurrent();
-        cf.CFRunLoopAddSource(t.run_loop.?, src, cf.kCFRunLoopCommonModes);
-        cf.CGEventTapEnable(port, true);
-        t.ok.store(1, .release);
-        cf.CFRunLoopRun();
+        defer cf.CFRelease(src);
+        defer cf.CFRelease(port);
+        {
+            t.life_mu.lock();
+            defer t.life_mu.unlock();
+            if (t.shutdown.load(.acquire)) {
+                t.ok.store(2, .release);
+                return;
+            }
+            t.port = port;
+            t.run_loop = cf.CFRunLoopGetCurrent();
+            cf.CFRunLoopAddSource(t.run_loop.?, src, cf.kCFRunLoopCommonModes);
+            cf.CGEventTapEnable(port, true);
+            t.ok.store(1, .release);
+        }
+        // Bounded slices instead of CFRunLoopRun: a CFRunLoopStop that lands before the loop starts running would
+        // be lost, so the shutdown flag is rechecked every slice (stop latency <= 100 ms, no busy wait).
+        while (!t.shutdown.load(.acquire)) {
+            _ = cf.CFRunLoopRunInMode(cf.kCFRunLoopDefaultMode, 0.1, 0);
+        }
+        t.life_mu.lock();
+        cf.CGEventTapEnable(port, false);
+        t.port = null;
+        t.run_loop = null;
+        t.life_mu.unlock();
     }
 
     fn callback(_: cf.CGEventTapProxy, ty: cf.CGEventType, e: cf.CGEventRef, info: ?*anyopaque) callconv(.c) ?cf.CGEventRef {
@@ -156,13 +181,15 @@ pub const Tap = struct {
 
     pub fn stop(t: *Tap) void {
         t.armed.store(false, .release);
-        if (t.port) |p| cf.CGEventTapEnable(p, false);
-        if (t.run_loop) |rl| cf.CFRunLoopStop(rl);
+        {
+            t.life_mu.lock();
+            defer t.life_mu.unlock();
+            t.shutdown.store(true, .release);
+            if (t.run_loop) |rl| cf.CFRunLoopStop(rl);
+        }
         if (t.thread) |th| {
             th.join();
             t.thread = null;
         }
-        t.run_loop = null;
-        t.port = null;
     }
 };

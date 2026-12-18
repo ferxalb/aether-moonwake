@@ -256,20 +256,18 @@ pub const Tracker = struct {
         return id;
     }
 
+    /// Exact correlation: every identity must match. Task id 0 is never a valid task, and generation 0 is a real
+    /// engine generation, so no field acts as a wildcard.
     pub fn matchesOp(t: *const Tracker, task_id: u64, op_id: u64, gen: u32) bool {
         if (!t.isActive()) return false;
         if (t.phase == .paused or t.phase == .stopping) return false;
-        if (task_id != 0 and task_id != t.task_id) return false;
-        if (op_id != 0 and op_id != t.active_op_id) return false;
-        if (gen != 0 and gen != t.gen) return false;
-        return true;
+        return task_id == t.task_id and op_id == t.active_op_id and op_id != 0 and gen == t.gen;
     }
 
+    /// Exact correlation of a task-scoped result (no wildcards; generation 0 is valid).
     pub fn matchesTask(t: *const Tracker, task_id: u64, gen: u32) bool {
         if (!t.isActive()) return false;
-        if (task_id != 0 and task_id != t.task_id) return false;
-        if (gen != 0 and gen != t.gen) return false;
-        return true;
+        return task_id == t.task_id and gen == t.gen;
     }
 
     pub fn setStatus(t: *Tracker, summary: []const u8) void {
@@ -280,9 +278,8 @@ pub const Tracker = struct {
 
     pub fn beginConfirm(t: *Tracker, kind: ConfirmKind, action_id: u64, gen: u32, text: []const u8) ?u64 {
         if (!t.isActive() or t.phase == .paused or t.phase == .stopping) return null;
-        if (gen != 0 and gen != t.gen) return null;
-        const cid = t.next_confirm_id;
-        t.next_confirm_id += 1;
+        if (gen != t.gen) return null;
+        const cid = t.reserveConfirmId();
         t.phase = .awaiting_confirm;
         t.confirm_id = cid;
         t.confirm_kind = kind;
@@ -293,22 +290,35 @@ pub const Tracker = struct {
         return cid;
     }
 
+    /// Reserves a confirmation id without changing task state (standalone desk confirmations share the id space).
+    pub fn reserveConfirmId(t: *Tracker) u64 {
+        const cid = t.next_confirm_id;
+        t.next_confirm_id += 1;
+        return cid;
+    }
+
+    /// Retires a pending action confirmation whose action the engine rejected (expired, cancelled or replaced).
+    /// Only the matching action confirmation is cleared; a newer confirmation or a safety prompt is kept.
+    pub fn retireConfirm(t: *Tracker, action_id: u64) bool {
+        if (!t.isActive() or t.phase != .awaiting_confirm) return false;
+        if (t.confirm_kind != .action or t.confirm_action_id != action_id) return false;
+        t.phase = .working;
+        t.clearConfirm();
+        t.revision += 1;
+        return true;
+    }
+
     /// Validates a confirmation answer before any mutation or engine dispatch.
     /// Rejects stale, duplicate, wrong-kind, wrong-task, or wrong-generation answers.
     pub fn resolveConfirm(t: *Tracker, task_id: u64, confirm_id: u64, action_id: u64, kind: ConfirmKind, gen: u32) bool {
         if (!t.isActive() or t.phase != .awaiting_confirm) return false;
         if (t.confirm_kind != kind) return false;
-        if (task_id != 0 and task_id != t.task_id) return false;
-        if (confirm_id != 0 and confirm_id != t.confirm_id) return false;
+        if (task_id != t.task_id or confirm_id != t.confirm_id or confirm_id == 0) return false;
         if (kind == .action and action_id != t.confirm_action_id) return false;
-        if (gen != 0 and gen != t.confirm_gen) return false;
+        if (gen != t.confirm_gen) return false;
         if (t.gen != t.confirm_gen) return false;
         t.phase = .working;
-        t.confirm_id = 0;
-        t.confirm_kind = .none;
-        t.confirm_action_id = 0;
-        t.confirm_gen = 0;
-        t.confirm_text_len = 0;
+        t.clearConfirm();
         t.revision += 1;
         return true;
     }
@@ -346,10 +356,10 @@ pub const Tracker = struct {
     }
 
     /// Transitions the active task to its single terminal outcome. Returns null if already terminal
-    /// or if `task_id` (when non-zero) does not match the active task.
+    /// or if `task_id` does not match the active task exactly.
     pub fn finish(t: *Tracker, task_id: u64, outcome: TerminalOutcome, now: u64, summary: []const u8) ?FinishResult {
         if (t.terminal_emitted or t.task_id == 0) return null;
-        if (task_id != 0 and task_id != t.task_id) return null;
+        if (task_id != t.task_id) return null;
         if (outcome == .none) return null;
         t.terminal_emitted = true;
         t.outcome = outcome;
@@ -398,6 +408,10 @@ pub const Tracker = struct {
 
     fn clearPending(t: *Tracker) void {
         t.active_op_id = 0;
+        t.clearConfirm();
+    }
+
+    fn clearConfirm(t: *Tracker) void {
         t.confirm_id = 0;
         t.confirm_kind = .none;
         t.confirm_action_id = 0;

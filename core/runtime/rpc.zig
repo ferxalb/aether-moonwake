@@ -57,14 +57,14 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         const mode: rtm.SubmitMode = if (new_task or !rt.busy()) .task else .auto;
         const admit = rt.submitWithResult(instr, mode);
         if (admit.status != .accepted) return textResult(w, "task rejected (runtime busy or not running)", true);
-        return waitFinished(rt, @intCast(@max(wait_s, 1)), w, progress, false, if (mode == .task) admit.task_id else 0);
+        return waitFinished(rt, @intCast(@max(wait_s, 1)), w, progress, admit.task_id);
     }
     if (std.mem.eql(u8, name, "moonwake_local")) {
         const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
         drain(rt);
         const admit = rt.submitWithResult(cmd, .local);
         if (admit.status != .accepted) return textResult(w, "command rejected", true);
-        return waitFinished(rt, 10, w, progress, true, admit.task_id);
+        return waitFinished(rt, 10, w, progress, admit.task_id);
     }
     if (std.mem.eql(u8, name, "moonwake_desk")) {
         const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
@@ -163,10 +163,12 @@ fn textResult(w: *json.Writer, text: []const u8, is_error: bool) bool {
     return !is_error;
 }
 
-/// Collects events until the task (or local command) finishes or `wait_s` elapses. Filters terminal events
-/// by `expected_task_id` when non-zero so stale completions from prior tasks cannot terminate the wait.
-fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, local: bool, expected_task_id: u64) bool {
+/// Collects events until the admitted task (or local command) finishes or `wait_s` elapses. Only events of the
+/// expected task end the wait (no wildcard): an `admitted` event for the request rebinds the wait to the parent task it corrected. If the terminal event was lost to ring overflow,
+/// the published snapshot still settles the wait.
+pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, admitted_task_id: u64) bool {
     const deadline = sync.now() + wait_s * std.time.ns_per_s;
+    var expected = admitted_task_id;
     var log_buf: [16 * 1024]u8 = undefined;
     var log = json.Writer.init(&log_buf);
     var ok = true;
@@ -174,7 +176,22 @@ fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, l
     var final_len: usize = 0;
     var finished = false;
     var ev: rtm.Event = undefined;
-    while (rt.nextEvent(deadline, &ev)) {
+    while (!finished) {
+        const slice_end = @min(deadline, sync.now() + 250 * std.time.ns_per_ms);
+        if (!rt.nextEvent(slice_end, &ev)) {
+            if (!rt.running.load(.acquire)) break;
+            // Recover a terminal outcome whose event was dropped (bounded ring, oldest first).
+            const s = rt.snapshot();
+            if (s.task_id == expected and s.caps.is_terminal) {
+                final_len = @min(s.summary_len, final.len);
+                @memcpy(final[0..final_len], s.summary[0..final_len]);
+                ok = s.outcome == .done;
+                finished = true;
+                break;
+            }
+            if (sync.now() >= deadline) break;
+            continue;
+        }
         const t = ev.textSlice();
         progress.onEvent(&ev);
         switch (ev.kind) {
@@ -188,8 +205,9 @@ fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, l
             },
             else => {},
         }
-        const task_matches = expected_task_id == 0 or ev.task_id == 0 or ev.task_id == expected_task_id;
-        if (task_matches and (ev.kind == .finished or (local and ev.kind == .local_result))) {
+        if (ev.kind == .admitted and ev.id == admitted_task_id and ev.task_id != 0) expected = ev.task_id;
+        // A local result under the expected id is final too: controls (stop, resume) are acknowledged that way.
+        if (ev.task_id == expected and (ev.kind == .finished or ev.kind == .local_result)) {
             final_len = @min(t.len, final.len);
             @memcpy(final[0..final_len], t[0..final_len]);
             if (ev.kind == .finished and ev.id != @backingInt(moonwake.agent.Outcome.done)) ok = false;
@@ -197,7 +215,7 @@ fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, l
             finished = true;
             break;
         }
-        if (ev.kind == .error_ and !rt.busy()) {
+        if (ev.kind == .error_ and ev.task_id == expected and !rt.busy()) {
             ok = false;
         }
     }

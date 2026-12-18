@@ -44,7 +44,7 @@ pub fn init(on_ui_sync: ?OnUiSync) bool {
         .on_toggle_mic = onToggleMic,
         .on_open_settings = onOpenSettings,
         .on_stop = onStop,
-        .on_hide = stopAndHide,
+        .on_hide = hideOnly,
         .on_pause_resume = onPauseResume,
     });
     if (!ok) return false;
@@ -59,7 +59,7 @@ pub fn init(on_ui_sync: ?OnUiSync) bool {
 
 pub fn toggleFloating() void {
     if (hud.isVisible()) {
-        stopAndHide();
+        hideOnly();
     } else {
         startFloating(null);
     }
@@ -101,6 +101,19 @@ pub fn applyChoice(choice: prefs.Choice) void {
     onSettingsChanged();
 }
 
+/// Hide is visibility-only: the running task keeps running (it is never cancelled here). The microphone stops so
+/// nothing listens invisibly. Emergency Stop stays available while hidden: Escape (the takeover tap's emergency
+/// kill-switch) and the hotkey, which reopens the bar with its Stop control. The ticker keeps the snapshot and the
+/// Stop menu state current until the task ends.
+pub fn hideOnly() void {
+    stopVoice();
+    hud.hide();
+    const busy = if (sess.rt) |rt| rt.busy() else false;
+    if (!busy) stopTimer();
+    notifyUiSync();
+}
+
+/// Stops the task and the voice, then hides (quit and teardown paths).
 pub fn stopAndHide() void {
     stopVoice();
     if (sess.rt) |rt| _ = rt.stopWithResult();
@@ -320,6 +333,11 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     }
     // Always sync controls, spinner, tint and capabilities from the authoritative runtime snapshot.
     syncFromRuntime();
+    // Hidden and idle: nothing left to track.
+    if (!hud.isVisible() and !rt.busy()) {
+        stopTimer();
+        return;
+    }
 
     if (sess.bubble_hide_ns != 0 and sync.now() >= sess.bubble_hide_ns) {
         sess.bubble_hide_ns = 0;
@@ -330,6 +348,12 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
 /// Handles transient narration bubbles and partial transcripts only; never mutates task visual state directly.
 fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
     const text = ev.textSlice();
+    // Transient diagnostics with no lifecycle transition (e.g. "voice: transcription failed" while idle) are
+    // announced here; transitions are announced by syncFromRuntime from the snapshot, never twice.
+    if ((ev.kind == .warning or ev.kind == .error_) and text.len > 0 and rt.snapshot().revision == sess.last_rev) {
+        a11y.announce(text);
+    }
+    if (!hud.isVisible()) return; // no bubbles while hidden
     const cs = rt.cursorState();
     const pt: ?struct { x: f64, y: f64 } = if (cs.visible != 0) blk: {
         const p = rt.display.toPoint(cs.x, cs.y);
@@ -338,7 +362,7 @@ fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
 
     switch (ev.kind) {
         .transcript_partial => {
-            const n = @min(text.len, sess.partial_buf.len);
+            const n = model.utf8Prefix(text, sess.partial_buf.len).len;
             if (n > 0) @memcpy(sess.partial_buf[0..n], text[0..n]);
             sess.partial_len = @intCast(n);
         },

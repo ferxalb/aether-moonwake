@@ -210,6 +210,11 @@ pub fn deskRunWithGen(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u3
                 break;
             }
             _ = rt.deskRefresh(1500);
+            // A Stop during the blocking refresh must surface as `stopped`, not as an expectation failure.
+            if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
+                cancelled = true;
+                break;
+            }
             rt.desk_mu.lock();
             const v = s.run.poll(d, sync.now());
             rt.desk_mu.unlock();
@@ -223,6 +228,8 @@ pub fn deskRunWithGen(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u3
         if (cancelled or result != null) break;
         steps += 1;
     }
+    // A Stop after the last poll records no result.
+    if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) cancelled = true;
     rt.desk_mu.lock();
     defer rt.desk_mu.unlock();
     if (cancelled) {

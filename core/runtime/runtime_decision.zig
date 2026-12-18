@@ -20,32 +20,43 @@ pub fn decisionLoop(rt: *Runtime) void {
     var engine_deadline: u64 = std.math.maxInt(u64);
     while (rt.running.load(.acquire)) {
         const deadline = @min(engine_deadline, rt.agent.nextDeadline());
-        if (rt.inbox.pop(deadline)) |m| {
-            rt.handle(&m);
-            // Drain everything already queued before polling (PriorityInbox delivers control before data).
-            while (rt.inbox.tryPop()) |m2| rt.handle(&m2);
-        }
-        const now = sync.now();
-        // Authoritative stop epoch: even if control queue saturated, an explicit stop is never lost.
-        const se = rt.stop_epoch.load(.acquire);
-        if (se != rt.seen_stop_epoch) {
-            rt.seen_stop_epoch = se;
-            stopActive(rt, now);
-        }
-        // Safety net: an external generation bump (moonwake_cancel from a signal or C API) stops active work.
-        // Generation-scoped pause/takeover markers prevent false stops without ever stranding state.
-        const cur_gen = moonwake.moonwake_current_gen(rt.engine);
-        if (rt.tracker.isActive() and rt.tracker.phase != .paused and
-            cur_gen != rt.tracker.gen and
-            cur_gen != rt.pause_target_gen.load(.acquire) and
-            cur_gen != rt.takeover_target_gen.load(.acquire))
-        {
-            stopActive(rt, now);
-        }
-        _ = rt.agent.tick(now);
-        engine_deadline = rt.pump(now);
-        rt.publishSnapshot();
+        if (rt.inbox.pop(deadline)) |m| rt.handle(&m);
+        engine_deadline = decisionTick(rt);
     }
+}
+
+/// One non-blocking decision iteration: drain the inbox (control before data), apply stops, run the safety net,
+/// pump engine and agent, publish. Returns the engine's next deadline.
+pub fn decisionTick(rt: *Runtime) u64 {
+    while (rt.inbox.tryPop()) |m2| rt.handle(&m2);
+    const now = sync.now();
+    // Authoritative stop epoch: even if the control queue saturated, an explicit stop is never lost. The epoch
+    // and the queued message name the same request, so it is applied exactly once.
+    applyStopEpoch(rt, now);
+    // Safety net: an external generation bump (moonwake_cancel from a signal or C API) stops active work.
+    // A legacy takeover marks its generation so the user-input handler (not this net) settles that task.
+    const cur_gen = moonwake.moonwake_current_gen(rt.engine);
+    if (rt.tracker.isActive() and rt.tracker.phase != .paused and
+        cur_gen != rt.tracker.gen and !takeoverMarked(rt, cur_gen))
+    {
+        stopActive(rt, now, null, "Stopped.");
+    }
+    _ = rt.agent.tick(now);
+    const d = rt.pump(now);
+    rt.publishSnapshot();
+    return d;
+}
+
+fn takeoverMarked(rt: *Runtime, gen: u32) bool {
+    return rt.takeover_target_gen.load(.acquire) == @as(u64, gen) + 1;
+}
+
+/// Applies every stop request not yet applied (decision thread). Requests are identified by epoch.
+pub fn applyStopEpoch(rt: *Runtime, now: u64) void {
+    const se = rt.stop_epoch.load(.acquire);
+    if (se == rt.seen_stop_epoch) return;
+    rt.seen_stop_epoch = se;
+    stopActive(rt, now, rt.stop_watermark.load(.acquire), "Stopped.");
 }
 
 /// Runs engine and agent to quiescence; returns the engine's next deadline.
@@ -69,25 +80,36 @@ pub fn pump(rt: *Runtime, now: u64) u64 {
     return deadline;
 }
 
-fn stopActive(rt: *Runtime, now: u64) void {
+/// Stops active work. With a `watermark`, a tracked task admitted at or after it (id >= watermark) is newer than the
+/// stop request and is left running; only stale untracked desk steps are settled.
+pub fn stopActive(rt: *Runtime, now: u64, watermark: ?u64, text: []const u8) void {
+    if (watermark) |wm| {
+        if (rt.tracker.isActive() and rt.tracker.task_id >= wm) {
+            if (rt.local.active and rt.local.desk_internal and rt.local.gen != moonwake.moonwake_current_gen(rt.engine)) {
+                rt.finishLocalOutcome(.stopped, text);
+            }
+            return;
+        }
+    }
     const tid = rt.tracker.task_id;
     rt.ui_confirm_pending = 0;
     rt.obs_waiting = false;
     rt.cancelPreflight();
+    if (rt.desk_confirm.confirm_id != 0) rt.setDeskConfirm(.{});
     if (rt.agent.active()) {
         rt.agent.stop(now);
     }
     if (rt.local.active) {
-        rt.finishLocalOutcome(.stopped, "Stopped.");
+        rt.finishLocalOutcome(.stopped, text);
     }
     if (rt.proc_active) {
         const ptid = rt.proc_task_id;
         rt.proc_active = false;
-        rt.emit(.local_result, 1, "Stopped.");
-        _ = rt.finishTracked(ptid, .stopped, "Stopped.");
+        rt.emit(.local_result, 1, text);
+        _ = rt.finishTracked(ptid, .stopped, text);
     }
-    if (tid != 0 and rt.tracker.isActive()) {
-        _ = rt.finishTracked(tid, .stopped, "Stopped.");
+    if (rt.tracker.isActive()) {
+        _ = rt.finishTracked(tid, .stopped, text);
     }
     rt.takeover_active = false;
     rt.tap.arm(false);
@@ -95,19 +117,62 @@ fn stopActive(rt: *Runtime, now: u64) void {
     rt.publishSnapshot();
 }
 
+/// Cancels and settles everything currently running so a replacement task is admitted only after the superseded
+/// model, local command or procedure can no longer act. A finished agent's queued commands settle first, so its
+/// terminal outcome belongs to its own task.
+fn supersede(rt: *Runtime, now: u64) void {
+    if (!rt.agent.active()) {
+        while (rt.agent.nextCmd()) |c| rt.agentCmd(c);
+    }
+    if (rt.agent.active() or rt.local.active or rt.proc_active or rt.tracker.isActive()) {
+        _ = moonwake.moonwake_cancel(rt.engine);
+        stopActive(rt, now, null, "Superseded.");
+        _ = rt.pump(now);
+    }
+}
+
+pub const Begun = struct { task_id: u64, gen: u32 };
+
+/// Decision thread: supersedes active work, then begins a tracked task under its admitted id (a fresh id from the
+/// shared space when none was reserved). The returned generation is read after the supersession bump.
+pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text: []const u8) Begun {
+    const now = sync.now();
+    supersede(rt, now);
+    const tid = if (reserved_task_id != 0) reserved_task_id else rt.reserveTaskId();
+    const gen = moonwake.moonwake_current_gen(rt.engine);
+    const beg = rt.tracker.beginTask(tid, kind, gen, now, text);
+    if (beg.superseded) |sup| rt.emitSuperseded(sup);
+    rt.publishSnapshot();
+    return .{ .task_id = beg.task_id, .gen = gen };
+}
+
+/// Acknowledges a control or rejected command under its own admitted id without creating or ending a task.
+pub fn ackCommand(rt: *Runtime, reserved_task_id: u64, failed: bool, text: []const u8) void {
+    rt.emitCorrelated(.local_result, @intFromBool(failed), reserved_task_id, 0, rt.tracker.revision, moonwake.moonwake_current_gen(rt.engine), 0, text);
+}
+
+fn stopSeen(rt: *const Runtime, epoch: u32) bool {
+    const d: i32 = @bitCast(epoch -% rt.seen_stop_epoch);
+    return d <= 0;
+}
+
 pub fn handle(rt: *Runtime, m: *const Msg) void {
     const now = sync.now();
+    const cur_gen = moonwake.moonwake_current_gen(rt.engine);
     switch (m.kind) {
         .wake, .shutdown => {},
         .submit => rt.onSubmit(m.textSlice(), @fromBackingInt(@intCast(m.a)), m.task_id),
         .desk_act => rt.onDeskAct(m),
         .cancel, .stop => {
-            rt.seen_stop_epoch = rt.stop_epoch.load(.acquire);
-            stopActive(rt, now);
+            // A queued Stop whose request the epoch path already applied is ignored (exactly once).
+            if (stopSeen(rt, @intCast(m.a))) return;
+            applyStopEpoch(rt, now);
         },
         .pause => {
-            if (m.gen != 0) _ = rt.pause_target_gen.cmpxchgStrong(m.gen, 0, .acq_rel, .monotonic);
+            // Validated against the task the caller saw; the generation bump happens here, atomically with it.
+            if (!rt.tracker.isActive() or m.task_id != rt.tracker.task_id) return;
             if (rt.tracker.capabilities().can_pause and rt.agent.active() and rt.agent.phase != .paused) {
+                _ = moonwake.moonwake_cancel(rt.engine);
                 rt.ui_confirm_pending = 0;
                 rt.obs_waiting = false;
                 rt.cancelPreflight();
@@ -117,13 +182,11 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
                 rt.tap.arm(false);
                 rt.publishSnapshot();
                 rt.emit(.takeover, 1, "Paused.");
-            } else if (rt.local.active or rt.proc_active) {
-                stopActive(rt, now);
             }
         },
         .resume_task => {
             if (rt.agent.phase == .paused and rt.tracker.phase == .paused) {
-                if (m.task_id != 0 and m.task_id != rt.tracker.task_id) return;
+                if (m.task_id != rt.tracker.task_id) return;
                 rt.takeover_active = false;
                 rt.feedOne(.{ .kind = abi.Ev.resume_agent, .u = .{ .session = .{} } });
                 const gen = moonwake.moonwake_current_gen(rt.engine);
@@ -135,15 +198,24 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
             }
         },
         .confirm => {
-            const desk_ok = !rt.tracker.isActive() and rt.local.active and rt.local.desk_internal and
-                rt.local.action_id == m.a and (m.gen == 0 or m.gen == rt.local.gen);
-            if (!desk_ok and !rt.tracker.resolveConfirm(m.task_id, m.confirm_id, m.a, .action, m.gen)) return;
+            // Every answer carries exact identities (admission resolves legacy zeros) and the generation it was
+            // asked under; an answer from before a stop, pause or correction is dropped.
+            if (m.gen != cur_gen) return;
+            if (m.task_id == 0) {
+                const dc = rt.desk_confirm;
+                const ok = dc.confirm_id != 0 and dc.confirm_id == m.confirm_id and dc.action_id == m.a and dc.gen == m.gen and
+                    !rt.tracker.isActive() and rt.local.active and rt.local.desk_internal and
+                    rt.local.action_id == m.a and rt.local.gen == m.gen;
+                if (!ok) return;
+                rt.setDeskConfirm(.{});
+            } else if (!rt.tracker.resolveConfirm(m.task_id, m.confirm_id, m.a, .action, m.gen)) return;
             rt.ui_confirm_pending = 0;
             rt.publishSnapshot();
             rt.feedOne(.{ .kind = abi.Ev.confirm, .u = .{ .confirm = .{ .action_id = m.a, .approved = @intFromBool(m.flag) } } });
             rt.emit(.status, m.a, if (m.flag) "Confirmed." else "Declined.");
         },
         .safety_answer => {
+            if (m.gen != cur_gen) return;
             if (!rt.tracker.resolveConfirm(m.task_id, m.confirm_id, 0, .safety, m.gen)) return;
             rt.ui_confirm_pending = 0;
             rt.publishSnapshot();
@@ -153,14 +225,16 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
         .ax_ready => rt.applyAx(),
         .input_done => rt.feedOne(.{ .kind = abi.Ev.action_result, .u = .{ .result = .{ .action_id = m.a, .ok = @intFromBool(m.flag) } } }),
         .function_done => {
+            // Correlated results must match the task, the operation, the task generation AND the current engine
+            // generation: a result queued before a Stop is handled cannot settle the task as done.
             if (m.b == 1) {
                 if (!rt.local.active or rt.local.task_id != m.task_id or rt.local.op_id != m.op_id) return;
-                if (!rt.tracker.matchesOp(m.task_id, m.op_id, m.gen)) return;
+                if (m.gen != cur_gen or !rt.tracker.matchesOp(m.task_id, m.op_id, m.gen)) return;
                 if (!m.flag and rt.escalateLocal(m.textSlice())) return;
                 rt.finishLocalOutcome(if (m.flag) .done else .failed, m.textSlice());
             } else if (m.b == 2) {
                 if (!rt.proc_active or rt.proc_task_id != m.task_id or rt.proc_op_id != m.op_id) return;
-                if (!rt.tracker.matchesOp(m.task_id, m.op_id, m.gen)) return;
+                if (m.gen != cur_gen or !rt.tracker.matchesOp(m.task_id, m.op_id, m.gen)) return;
                 rt.proc_active = false;
                 const txt = m.textSlice();
                 const outcome: tl.TerminalOutcome = if (m.flag) .done else if (std.mem.eql(u8, txt, "stopped")) .stopped else .failed;
@@ -168,7 +242,10 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
                 _ = rt.finishTracked(m.task_id, outcome, txt);
             } else {
                 if (!rt.agent.active() or !rt.tracker.matchesTask(m.task_id, m.gen)) return;
-                if (m.op_id != 0 and m.op_id != rt.agent.req_id) return;
+                if (m.op_id != rt.agent.req_id) return;
+                // While paused the result is recorded (the agent does not execute); otherwise it must be current.
+                const paused = rt.agent.phase == .paused and rt.tracker.phase == .paused;
+                if (m.gen != cur_gen and !paused) return;
                 rt.fnResult(now, @intCast(m.a), m.flag, m.textSlice());
             }
         },
@@ -180,7 +257,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
         .transport_error => {
             rt.agent.transportError(now, @intCast(m.a), m.flag, m.b == 1, m.textSlice());
         },
-        .user_input => rt.onUserInput(m.tap_ev, m.gen),
+        .user_input => rt.onUserInput(m.tap_ev, m.flag, m.gen, m.task_id),
         .speech_onset => {
             rt.feedOne(.{ .kind = abi.Ev.speech_onset, .u = .{ .speech_onset = .{} } });
             rt.emit(.speech, 0, "listening");
@@ -220,32 +297,24 @@ pub fn onProviderEvent(rt: *Runtime, req_id: u32, ev: provider.Event, s: *const 
 pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_task_id: u64) void {
     const text = std.mem.trim(u8, text_in, " \t\r\n");
     if (text.len == 0) return;
-    const now = sync.now();
     const it = intent.parse(text);
-    // Control words always act locally, whatever the mode.
+    // Control words always act locally, whatever the mode. They are acknowledged under their own admitted id and
+    // never create, supersede or end an unrelated task.
     switch (it.kind) {
         intent.IntentKind.stop => {
-            _ = moonwake.moonwake_cancel(rt.engine);
-            const was_active = rt.tracker.isActive();
-            stopActive(rt, now);
-            if (!was_active) {
-                const beg = rt.tracker.beginTask(reserved_task_id, .local, moonwake.moonwake_current_gen(rt.engine), now, "Stop");
-                rt.publishSnapshot();
-                rt.emit(.local_result, 0, "Stopped.");
-                _ = rt.finishTracked(beg.task_id, .stopped, "Stopped.");
-            } else {
-                rt.emit(.local_result, 0, "Stopped.");
-            }
+            _ = rt.requestStop();
+            applyStopEpoch(rt, sync.now());
+            rt.ackCommand(reserved_task_id, false, "Stopped.");
             return;
         },
         intent.IntentKind.resume_agent => {
-            if (rt.agent.phase == .paused and rt.tracker.phase == .paused) return rt.handle(&.{ .kind = .resume_task });
+            if (rt.agent.phase == .paused and rt.tracker.phase == .paused) {
+                rt.handle(&.{ .kind = .resume_task, .task_id = rt.tracker.task_id });
+                rt.ackCommand(reserved_task_id, false, "Resumed.");
+                return;
+            }
             if (mode != .task) {
-                const beg = rt.tracker.beginTask(reserved_task_id, .local, moonwake.moonwake_current_gen(rt.engine), now, "Resume");
-                if (beg.superseded) |sup| rt.emitSuperseded(sup);
-                rt.publishSnapshot();
-                rt.emit(.local_result, 0, "Nothing to resume.");
-                _ = rt.finishTracked(beg.task_id, .done, "Nothing to resume.");
+                rt.ackCommand(reserved_task_id, false, "Nothing to resume.");
                 return;
             }
         },
@@ -255,11 +324,7 @@ pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_ta
     if (mode == .local or (mode == .auto and local and !rt.agent.active())) {
         if (!local) {
             if (rt.tryStartLocalSpatialOrProc(text, false, reserved_task_id)) return;
-            const beg = rt.tracker.beginTask(reserved_task_id, .local, moonwake.moonwake_current_gen(rt.engine), now, text);
-            if (beg.superseded) |sup| rt.emitSuperseded(sup);
-            rt.publishSnapshot();
-            rt.emit(.local_result, 1, "Not a local command. Try: help");
-            _ = rt.finishTracked(beg.task_id, .failed, "Not a local command. Try: help");
+            rt.ackCommand(reserved_task_id, true, "Not a local command. Try: help");
             return;
         }
         rt.startLocal(text, it, false, reserved_task_id);
@@ -284,12 +349,7 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
     const now = sync.now();
     if (!rt.hasApiKey()) {
         const msg = if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: moonwake key set). Nothing was sent. Local commands still work; type help.";
-        const tid = if (escalated) rt.tracker.task_id else blk: {
-            const beg = rt.tracker.beginTask(reserved_task_id, .model, moonwake.moonwake_current_gen(rt.engine), now, text);
-            if (beg.superseded) |sup| rt.emitSuperseded(sup);
-            rt.publishSnapshot();
-            break :blk beg.task_id;
-        };
+        const tid = if (escalated) rt.tracker.task_id else rt.beginTracked(reserved_task_id, .model, text).task_id;
         rt.emit(.error_, 0, msg);
         _ = rt.finishTracked(tid, .failed, "no API key");
         return;
@@ -310,19 +370,11 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         _ = rt.tracker.noteCorrection(gen, text);
         rt.publishSnapshot();
         rt.emitf(.status, 0, "Correction: {s}", .{text});
+        // The admitted request joined its parent task: say so, so a waiter on the request id can follow it.
+        rt.emitCorrelated(.admitted, reserved_task_id, rt.tracker.task_id, 0, rt.tracker.revision, gen, 0, "correction");
         return;
     }
-    if (!escalated) {
-        if (rt.agent.active() or rt.local.active or rt.proc_active) {
-            _ = moonwake.moonwake_cancel(rt.engine);
-            stopActive(rt, now);
-            _ = rt.pump(now);
-        }
-        const gen = moonwake.moonwake_current_gen(rt.engine);
-        const beg = rt.tracker.beginTask(reserved_task_id, .model, gen, now, text);
-        if (beg.superseded) |sup| rt.emitSuperseded(sup);
-        rt.publishSnapshot();
-    }
+    if (!escalated) _ = rt.beginTracked(reserved_task_id, .model, text);
     rt.cancelPreflight();
     rt.bumpStats("tasks", 1);
     rt.task_start_ns = now;
@@ -331,7 +383,7 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
     _ = rt.link_q.push(.{ .kind = .prewarm });
     rt.link_wake.wake();
     const gen = moonwake.moonwake_current_gen(rt.engine);
-    // A follow-up after a finished task continues the conversation within 10 minutes (unless mode == task).
+    // A follow-up after a finished MODEL task continues the conversation within 10 minutes (unless mode == task).
     const within_window = rt.last_finish_ns != 0 and now >= rt.last_finish_ns and (now - rt.last_finish_ns) < 10 * 60 * std.time.ns_per_s;
     if (!escalated and mode != .task and rt.last_finish == .done and rt.agent.goal_len > 0 and within_window) {
         rt.agent.instruct(now, gen, text);
@@ -339,5 +391,6 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         @import("runtime_guard.zig").resetTask(&rt.guard);
         rt.agent.start(now, gen, text);
     }
+    rt.agent_task_id = rt.tracker.task_id;
     rt.emitf(.status, 0, "Task: {s}", .{text});
 }

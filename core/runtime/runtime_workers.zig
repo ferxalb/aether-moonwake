@@ -403,9 +403,9 @@ pub fn confirmLoop(rt: *Runtime) void {
             .quit => return,
             .action, .safety => {
                 // Never show a confirmation dialog for an already-cancelled or superseded generation.
-                if (job.gen != 0 and job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
+                if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
                 const ok = mac.confirmAlert("AETHER Moonwake needs your confirmation", job.text[0..job.len], rt.opts.confirm_timeout_s);
-                if (job.gen != 0 and job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
+                if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
                 if (job.kind == .safety) {
                     _ = rt.postControl(.{ .kind = .safety_answer, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok });
                 } else {

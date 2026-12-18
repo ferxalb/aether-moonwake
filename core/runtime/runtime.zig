@@ -92,8 +92,14 @@ pub const Runtime = struct {
     snap: moonwake.task_lifecycle.Snapshot = .{},
     next_reserved_task_id: std.atomic.Value(u64) = .init(1),
     voice_active: std.atomic.Value(bool) = .init(false),
+    // Stop requests: each request bumps `stop_epoch` (applied exactly once by the decision thread, whether it arrives
+    // as a queued message or only as the epoch) and raises `stop_watermark` to the next reservable task id, so a
+    // stop only ever targets tasks admitted before it.
     stop_epoch: std.atomic.Value(u32) = .init(0),
+    stop_watermark: std.atomic.Value(u64) = .init(0),
     seen_stop_epoch: u32 = 0,
+    // Standalone desk-step confirmation (no tracked task), published under snap_mu for admission.
+    desk_confirm: jobs.DeskConfirm = .{},
 
     // UI events. Overflow: the oldest event is dropped (counted).
     events: [256]Event = undefined,
@@ -144,9 +150,10 @@ pub const Runtime = struct {
     ax_copy_ready: u8 = 0, // index+1 of the copy the decision thread should read
     ax_mutex: sync.Mutex = .{},
     ax_applied: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    local_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    local_ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    local_unverified: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // last local step: dispatched, effect not confirmed
+    // Desk-step completion: each step gets a request id; the decision thread publishes `req << 2 | outcome` so a
+    // stale or superseded step can never settle a newer caller (callers are serialized by desk_op_mu).
+    desk_req_next: std.atomic.Value(u64) = .init(1),
+    desk_result: std.atomic.Value(u64) = .init(0),
     ax_fresh_seq: u64 = 0, // engine seq when the last snapshot was applied
     ax_pending: bool = false,
     // Element ids of the last applied snapshot and the one being applied (swapped; capacity reserved at create).
@@ -177,8 +184,8 @@ pub const Runtime = struct {
     // ---- takeover & generation-scoped pause markers (never orphaned across generations)
     tap: mac.Tap = undefined,
     takeover_active: bool = false,
-    takeover_target_gen: std.atomic.Value(u32) = .init(0),
-    pause_target_gen: std.atomic.Value(u32) = .init(0),
+    // Generation bumped by a legacy-mode takeover, stored as gen + 1 (0 = none) so generation 0 stays representable.
+    takeover_target_gen: std.atomic.Value(u64) = .init(0),
 
     // ---- decision-thread state
     agent_ids_from: u64 = 1 << 40, // action ids >= this belong to local commands
@@ -207,10 +214,14 @@ pub const Runtime = struct {
     confirm_text: [512]u8 = undefined,
     ui_confirm_pending: u64 = 0,
     session_on: bool = false,
+    // Outcome and time of the last MODEL task (the follow-up window); local and procedure outcomes never touch it.
     last_finish: moonwake.agent.Outcome = .none,
     last_finish_ns: u64 = 0,
+    // Task the agent is currently working for: binds its queued `.finished` command to that task.
+    agent_task_id: u64 = 0,
     task_start_ns: u64 = 0,
-    voice: ?*@import("voice.zig").Voice = null,
+    /// The running Voice, if any (written by its owner thread, read at destroy as a last-resort stop).
+    voice: std.atomic.Value(?*@import("voice.zig").Voice) = .init(null),
     sim_version: std.atomic.Value(u32) = .init(0),
 
     // Shared records and the methods implemented in the runtime_*.zig modules (internal unless documented).
@@ -228,17 +239,25 @@ pub const Runtime = struct {
     pub const hasApiKey = lifecycle.hasApiKey;
     pub const setApiKey = lifecycle.setApiKey;
     pub const decisionLoop = decision.decisionLoop;
+    pub const decisionTick = decision.decisionTick;
     pub const handle = decision.handle;
     pub const onProviderEvent = decision.onProviderEvent;
     pub const onSubmit = decision.onSubmit;
     pub const startModel = decision.startModel;
     pub const pump = decision.pump;
+    pub const beginTracked = decision.beginTracked;
+    pub const ackCommand = decision.ackCommand;
+    pub const applyStopEpoch = decision.applyStopEpoch;
     pub const snapshot = control.snapshot;
     pub const publishSnapshot = control.publishSnapshot;
     pub const setVoiceActive = control.setVoiceActive;
     pub const busy = control.busy;
     pub const postControl = control.postControl;
     pub const submitWithResult = control.submitWithResult;
+    pub const reserveTaskId = control.reserveTaskId;
+    pub const requestStop = control.requestStop;
+    pub const deskConfirmSnapshot = control.deskConfirmSnapshot;
+    pub const setDeskConfirm = control.setDeskConfirm;
     pub const stopWithResult = control.stopWithResult;
     pub const pauseWithResult = control.pauseWithResult;
     pub const resumeWithResult = control.resumeWithResult;
@@ -267,6 +286,7 @@ pub const Runtime = struct {
     pub const keepLocalRequest = local.keepLocalRequest;
     pub const escalateLocal = local.escalateLocal;
     pub const localPropose = local.localPropose;
+    pub const publishDeskResult = local.publishDeskResult;
     pub const resolveLocal = local.resolveLocal;
     pub const screenCenter = local.screenCenter;
     pub const startLocal = local.startLocal;
@@ -360,7 +380,7 @@ pub const Runtime = struct {
     }
 
     pub fn transcript(rt: *Runtime, text: []const u8) void {
-        var m: Msg = .{ .kind = .transcript, .task_id = rt.next_reserved_task_id.fetchAdd(1, .acq_rel) };
+        var m: Msg = .{ .kind = .transcript, .task_id = rt.reserveTaskId() };
         m.setText(text);
         _ = rt.postControl(m);
     }
@@ -371,6 +391,7 @@ pub const Runtime = struct {
     pub const screenshot = control.screenshot;
     pub const post = control.post;
     pub const emit = control.emit;
+    pub const emitAsync = control.emitAsync;
     pub const emitWarning = control.emitWarning;
     pub const emitPartial = control.emitPartial;
     pub const emitf = control.emitf;

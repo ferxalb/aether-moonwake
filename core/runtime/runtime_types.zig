@@ -47,6 +47,9 @@ pub const Options = struct {
     /// Test mode: synthetic screen, no input posted, no accessibility, apps "open" instantly. Exercises the provider
     /// link, agent and engine end to end without permissions (malformed-response and connection-failure tests).
     simulate: bool = false,
+    /// Tests only: no decision thread is spawned; the caller owns decision-thread state and drives it with
+    /// `decisionTick`, which makes cross-thread interleavings deterministic.
+    manual_decision: bool = false,
     environ: std.process.Environ = .empty,
     env_map: ?*const std.process.Environ.Map = null,
 };
@@ -66,6 +69,9 @@ pub const EventKind = enum(u32) {
     error_ = 12,
     transcript_partial = 13,
     speech = 14,
+    /// Admission acknowledgement: `id` is the admitted request id, `task_id` the task it was bound to (differs
+    /// when a live correction joined its parent task).
+    admitted = 15,
 };
 
 pub const Event = struct {
@@ -138,6 +144,8 @@ pub const Msg = struct {
     op_id: u64 = 0,
     confirm_id: u64 = 0,
     gen: u32 = 0,
+    /// desk_act: `gen` is an explicit expected generation (0 included); false = unchecked wrapper (adopt current)
+    has_gen: bool = false,
     flag: bool = false,
     n_rects: u8 = 0,
     rects: [16]abi.Rect = undefined,

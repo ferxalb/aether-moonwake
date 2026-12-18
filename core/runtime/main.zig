@@ -322,7 +322,7 @@ fn printEvent(ev: *const rtm.Event, f: *const Flags, t0: u64) void {
         return;
     }
     switch (ev.kind) {
-        .assistant_delta, .transcript_partial, .speech => return,
+        .assistant_delta, .transcript_partial, .speech, .admitted => return,
         .usage => io.print(2, "  [{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
         .assistant, .local_result => io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
         .finished => if (ev.id != @backingInt(moonwake.agent.Outcome.done)) io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
@@ -446,5 +446,5 @@ fn keyCmd(f: *const Flags) u8 {
 test {
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = .{ @import("mac.zig"), @import("mac_float_place.zig"), @import("mac_float_history.zig"), @import("mac_hotkey.zig"), @import("mac_hud_test.zig") };
-    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig") };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig") };
 }

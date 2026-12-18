@@ -173,7 +173,7 @@ pub fn linkConnect(rt: *Runtime, l: *Link) void {
             l.mode = .http;
             rt.http_fallback.store(true, .release);
             rt.setStat("transport", 2);
-            rt.emit(.status, 0, "WebSocket mode unavailable; using HTTP streaming.");
+            rt.emitAsync(.status, 0, "WebSocket mode unavailable; using HTTP streaming.");
         }
         return;
     };

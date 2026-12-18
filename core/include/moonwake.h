@@ -61,11 +61,13 @@ enum {
     ODR_EV_CONFIRM_REQUEST = 7, /* id = action id (0 = provider safety check: answer with odr_safety_answer) */
     ODR_EV_FINISHED = 8,        /* id = 1 done, 2 failed, 3 stopped */
     ODR_EV_TRANSCRIPT = 9,
-    ODR_EV_LOCAL_RESULT = 10,   /* id = 0 succeeded (verified), 1 failed, refused, ambiguous or unverified */
+    ODR_EV_LOCAL_RESULT = 10,   /* id = 0 succeeded (verified), 1 failed, refused, ambiguous or unverified; controls
+                                   (stop, resume) are acknowledged with this kind under their own admitted task_id */
     ODR_EV_TAKEOVER = 11,
     ODR_EV_ERROR = 12,
     ODR_EV_TRANSCRIPT_PARTIAL = 13,
     ODR_EV_SPEECH = 14,
+    ODR_EV_ADMITTED = 15,       /* id = admitted request id; task_id = the task it joined (a live correction keeps its parent) */
 };
 
 typedef struct odr_event {
@@ -76,6 +78,7 @@ typedef struct odr_event {
     char text[1024];
 } odr_event;
 
+/* Submission modes. Any other value is rejected with -3 by odr_submit and odr_submit_v2 (nothing is submitted). */
 enum { ODR_SUBMIT_AUTO = 0, ODR_SUBMIT_TASK = 1, ODR_SUBMIT_LOCAL = 2 };
 
 uint32_t odr_abi_version_get(void);
@@ -200,6 +203,10 @@ typedef struct odr_event_v2 {
     char text[1024];
 } odr_event_v2;
 
+/* The *_v2 controls validate a non-NULL `out` header (struct_size, abi_version) before acting: -2 means nothing
+   was applied. odr_confirm_v2/odr_safety_answer_v2 with task_id or confirm_id 0 bind to the confirmation pending
+   when the call is admitted (a standalone desk step has task_id 0). Audio: odr_push_audio may race
+   odr_voice_stop from another thread; stop waits for in-flight pushes before freeing (push never blocks). */
 int32_t odr_snapshot(odr_runtime *ODR_NULLABLE rt, odr_lifecycle_snapshot *ODR_NULLABLE out);
 int32_t odr_submit_v2(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE text, size_t len, uint32_t mode,
                       odr_admit_result *ODR_NULLABLE out);

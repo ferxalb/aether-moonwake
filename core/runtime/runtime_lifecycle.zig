@@ -110,7 +110,7 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     if (opts.takeover and !opts.simulate) rt.tap.start();
     if (!opts.simulate) rt.mon = mac.Monitor.open();
 
-    rt.threads[0] = try sync.spawn(Runtime.decisionLoop, .{rt});
+    if (!opts.manual_decision) rt.threads[0] = try sync.spawn(Runtime.decisionLoop, .{rt});
     rt.threads[1] = try sync.spawn(Runtime.captureLoop, .{rt});
     rt.threads[2] = try sync.spawn(Runtime.axLoop, .{rt});
     rt.threads[3] = try sync.spawn(Runtime.inputLoop, .{rt});
@@ -124,7 +124,7 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
 }
 
 pub fn destroy(rt: *Runtime) void {
-    if (rt.voice) |v| v.stop();
+    if (rt.voice.load(.acquire)) |v| v.stop();
     rt.running.store(false, .release);
     _ = moonwake.moonwake_cancel(rt.engine);
     _ = rt.stop_epoch.fetchAdd(1, .acq_rel);

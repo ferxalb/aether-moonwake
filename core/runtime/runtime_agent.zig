@@ -77,11 +77,17 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
             rt.emit(kind, 0, n.text);
         },
         .finished => |o| {
+            // Bound to the task the agent worked for: a finish queued before a replacement began cannot end it.
+            const owner = rt.agent_task_id;
+            rt.agent_task_id = 0;
             rt.last_finish = o;
-            rt.cancelPreflight();
-            rt.obs_waiting = false;
-            rt.setCapture(0);
-            if (!rt.local.active) rt.tap.arm(false);
+            rt.last_finish_ns = sync.now();
+            if (!rt.tracker.isActive() or rt.tracker.task_id == owner) {
+                rt.cancelPreflight();
+                rt.obs_waiting = false;
+                rt.setCapture(0);
+                if (!rt.local.active) rt.tap.arm(false);
+            }
             rt.bumpStats("steps", rt.agent.step);
             const text = switch (o) {
                 .done => rt.agent.finalText(),
@@ -95,7 +101,7 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
                 .stopped => .stopped,
                 .none => .failed,
             };
-            _ = rt.finishTracked(rt.tracker.task_id, term, text);
+            _ = rt.finishTracked(owner, term, text);
         },
     }
 }
@@ -107,7 +113,7 @@ pub fn emitFinished(rt: *Runtime, o: moonwake.agent.Outcome, text: []const u8) v
         .stopped => .stopped,
         .none => .failed,
     };
-    _ = rt.finishTracked(rt.tracker.task_id, term, text);
+    _ = rt.finishTracked(rt.agent_task_id, term, text);
 }
 
 pub fn sendRequest(rt: *Runtime, req_id: u32) void {
@@ -211,7 +217,7 @@ pub fn runFunction(rt: *Runtime, i: u8) void {
         var j: AuxJob = .{
             .kind = .open_app,
             .fn_index = i,
-            .task_id = rt.tracker.task_id,
+            .task_id = rt.agent_task_id,
             .op_id = rt.agent.req_id,
             .gen = rt.agent.gen,
         };
@@ -298,7 +304,7 @@ pub fn trackFnAction(rt: *Runtime, action_id: u64, fn_index: u8, what: u8, pos: 
         .fn_index = fn_index,
         .what = what,
         .pos = pos,
-        .task_id = rt.tracker.task_id,
+        .task_id = rt.agent_task_id,
         .gen = rt.agent.gen,
     };
     rt.n_fn_actions += 1;
@@ -358,7 +364,7 @@ pub fn queueProposal(rt: *Runtime, p: abi.Propose) void {
     rt.n_pending_props += 1;
     if (!rt.awaiting_preflight) {
         rt.awaiting_preflight = true;
-        rt.preflight_task_id = rt.tracker.task_id;
+        rt.preflight_task_id = rt.agent_task_id;
         rt.preflight_gen = rt.agent.gen;
         rt.cap_mutex.lock();
         rt.cap_preflight_req +%= 1;

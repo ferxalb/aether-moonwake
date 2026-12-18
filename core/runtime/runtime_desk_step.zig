@@ -14,6 +14,7 @@ const provider = moonwake.provider;
 const openai = moonwake.openai;
 const json = moonwake.json;
 const intent = moonwake.intent;
+const jobs = @import("runtime_jobs.zig");
 
 const Runtime = runtime.Runtime;
 const Options = runtime.Options;
@@ -43,7 +44,6 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
     // Reject compound multi-step natural language so the model plans it properly.
     if (moonwake.policy.containsIgnoreCase(text, " and ") or moonwake.policy.containsIgnoreCase(text, " then ")) return false;
 
-    const now = sync.now();
     // 1. Check trusted, valid, compatible learned procedure by exact name or "run <name> [k=v...]"
     {
         const trimmed = if (moonwake.policy.startsWithIgnoreCase(text, "run ")) std.mem.trim(u8, text[4..], " \t") else text;
@@ -59,9 +59,9 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
         } else false;
         rt.desk_mu.unlock();
         if (can_run) {
-            const gen = moonwake.moonwake_current_gen(rt.engine);
-            const beg = rt.tracker.beginTask(reserved_task_id, .procedure, gen, now, trimmed);
-            if (beg.superseded) |sup| rt.emitSuperseded(sup);
+            // beginTracked cancels a replay already running (generation bump) before this one is admitted.
+            const beg = rt.beginTracked(reserved_task_id, .procedure, trimmed);
+            const gen = beg.gen;
             const op_id = rt.tracker.allocOp();
             rt.proc_active = true;
             rt.proc_task_id = beg.task_id;
@@ -132,10 +132,8 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
         }
         rt.desk_mu.unlock();
         if (elem_id != 0 and !secure) {
-            if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
-            const gen = moonwake.moonwake_current_gen(rt.engine);
-            const beg = rt.tracker.beginTask(reserved_task_id, .local, gen, now, text);
-            if (beg.superseded) |sup| rt.emitSuperseded(sup);
+            const beg = rt.beginTracked(reserved_task_id, .local, text);
+            const gen = beg.gen;
             const op_id = rt.tracker.allocOp();
             rt.publishSnapshot();
             rt.local = .{
@@ -187,19 +185,18 @@ pub fn needAxBeforeInput(_: *const Runtime, win_id: u64) bool {
 /// staleness and disabled-target checks all still apply. The desk only chooses the target; it never decides risk.
 pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
     const cur_gen = moonwake.moonwake_current_gen(rt.engine);
-    if (m.gen != 0 and m.gen != cur_gen) {
-        rt.local_ok.store(false, .release);
-        rt.local_unverified.store(false, .release);
-        _ = rt.local_seq.fetchAdd(1, .release);
-        return;
-    }
+    // An explicit generation (0 included) must still be current; only the unchecked wrapper adopts the current one.
+    if (m.has_gen and m.gen != cur_gen) return rt.publishDeskResult(m.op_id, .not_executed);
+    // A desk step never displaces a tracked task: the step reports not executed and the task keeps running.
+    if (rt.local.active and !rt.local.desk_internal) return rt.publishDeskResult(m.op_id, .not_executed);
     if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
     rt.local = .{
         .active = true,
         .from_task = false,
         .desk_internal = true,
         .kind = intent.IntentKind.click,
-        .gen = if (m.gen != 0) m.gen else cur_gen,
+        .gen = if (m.has_gen) m.gen else cur_gen,
+        .desk_req = m.op_id,
     };
     const kb: u8 = @truncate(m.b);
     if (kb > @backingInt(DeskKind.scroll)) return rt.finishLocal(false, "Bad step.");
@@ -260,34 +257,43 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
 /// Tool thread: run one step and wait for the engine's verdict (up to a human-confirmation timeout when forced).
 pub const StepOutcome = enum { done, unverified, not_executed };
 
+/// Unchecked wrapper: the step adopts the generation current when the decision thread receives it.
 pub fn deskStep(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool) StepOutcome {
-    return deskStepWithGen(rt, kind, id, label, value, key, force, 0);
+    return deskStepWithGen(rt, kind, id, label, value, key, force, null);
 }
 
-pub fn deskStepWithGen(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool, expected_gen: u32) StepOutcome {
+/// `expected_gen` (0 included) is checked before posting, on the decision thread before execution, and while
+/// waiting. Each step waits for its own request id, never a shared sequence.
+pub fn deskStepWithGen(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8, value: []const u8, key: u32, force: bool, expected_gen: ?u32) StepOutcome {
     if (label.len > 255 or 1 + label.len + value.len > text_cap) return .not_executed;
-    if (expected_gen != 0 and moonwake.moonwake_current_gen(rt.engine) != expected_gen) return .not_executed;
+    if (expected_gen) |g| if (moonwake.moonwake_current_gen(rt.engine) != g) return .not_executed;
     const extra: u64 = if (kind == .scroll) (@as(u64, key) << 16) else 0;
+    const req = rt.desk_req_next.fetchAdd(1, .acq_rel);
     var m: Msg = .{
         .kind = .desk_act,
         .a = if (kind == .key) key else id,
         .b = @as(u64, @backingInt(kind)) | (if (force) @as(u64, 0x100) else 0) | extra,
-        .gen = expected_gen,
+        .op_id = req,
+        .gen = expected_gen orelse 0,
+        .has_gen = expected_gen != null,
     };
     m.text[0] = @intCast(label.len);
     @memcpy(m.text[1..][0..label.len], label);
     @memcpy(m.text[1 + label.len ..][0..value.len], value);
     m.len = @intCast(1 + label.len + value.len);
-    const s0 = rt.local_seq.load(.acquire);
     rt.post(m);
     const wait: u64 = if (force) 90 * std.time.ns_per_s else 15 * std.time.ns_per_s;
     const deadline = sync.now() + wait;
-    while (rt.local_seq.load(.acquire) == s0) {
+    while (true) {
+        const r = rt.desk_result.load(.acquire);
+        if (r >> 2 == req) return switch (@as(jobs.DeskOutcome, @fromBackingInt(@intCast(@as(u2, @truncate(r)))))) {
+            .done => .done,
+            .unverified => .unverified,
+            .not_executed => .not_executed,
+        };
         if (!rt.running.load(.acquire)) return .not_executed;
-        if (expected_gen != 0 and moonwake.moonwake_current_gen(rt.engine) != expected_gen) return .not_executed;
+        if (expected_gen) |g| if (moonwake.moonwake_current_gen(rt.engine) != g) return .not_executed;
         if (sync.now() > deadline) return .unverified; // no result in time: the step may still be in flight
         sync.sleepNs(2 * std.time.ns_per_ms);
     }
-    if (rt.local_ok.load(.acquire)) return .done;
-    return if (rt.local_unverified.load(.acquire)) .unverified else .not_executed;
 }

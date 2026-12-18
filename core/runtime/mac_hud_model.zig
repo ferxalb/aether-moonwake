@@ -264,3 +264,29 @@ test "mac_hud_model: spinner never runs in terminal, paused or confirm states; s
     const v4_dup = project(&s4, mic, true, s4.revision);
     try std.testing.expectEqual(@as(usize, 0), v4_dup.announcement.len);
 }
+
+/// The longest prefix of `s` that fits `cap` bytes and ends on a UTF-8 character boundary, so a truncated live
+/// transcript is always valid UTF-8 for Foundation (an invalid string would clear the placeholder).
+pub fn utf8Prefix(s: []const u8, cap: usize) []const u8 {
+    if (s.len <= cap) return s;
+    var n = cap;
+    // Step back over continuation bytes (10xxxxxx) to the lead byte of the cut character, then drop it.
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
+test "utf8Prefix never splits a multibyte character" {
+    try std.testing.expectEqualStrings("abc", utf8Prefix("abc", 8));
+    try std.testing.expectEqualStrings("ab", utf8Prefix("abcd", 2));
+    // "é" is 2 bytes, "€" 3 bytes, "😀" 4 bytes.
+    try std.testing.expectEqualStrings("a", utf8Prefix("aé", 2));
+    try std.testing.expectEqualStrings("aé", utf8Prefix("aé", 3));
+    try std.testing.expectEqualStrings("x", utf8Prefix("x€", 3));
+    try std.testing.expectEqualStrings("", utf8Prefix("😀", 3));
+    var buf: [300]u8 = undefined;
+    @memset(buf[0..255], 'a');
+    @memcpy(buf[255..259], "😀");
+    const p = utf8Prefix(buf[0..259], 256);
+    try std.testing.expectEqual(@as(usize, 255), p.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(p));
+}

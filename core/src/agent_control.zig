@@ -272,7 +272,7 @@ pub fn actionOutcome(a: *Agent, now: u64, action_id: u64, reason: u32, detail: u
 
 pub fn functionResult(a: *Agent, now: u64, index: u8, ok: bool, text: []const u8) void {
     a.now = now;
-    if (a.phase == .idle or a.phase == .paused) return;
+    if (a.phase == .idle) return;
     if (index >= a.n_fn or a.fn_done[index]) return;
     a.fn_done[index] = true;
     var tmp: [512]u8 = undefined;

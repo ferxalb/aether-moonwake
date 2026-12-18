@@ -119,6 +119,8 @@ pub fn hide() void {
     if (!hud.ready or !hud.visible) return;
     hud.visible = false;
     glass.cancelPerform(hud.target, "onRestoreTint:");
+    // The cancelled timer would have ended a success flash: restore the base tint now so the bar never reopens green.
+    glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
     const cur = objc.getRect(hud.win, "frame");
     if (place.dragged(cur.origin, hud.placed)) hud.pin = place.pinOf(cur);
     glass.dismiss(hud.win, rise);
