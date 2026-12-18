@@ -26,7 +26,7 @@ pub const Views = struct {
     bar: glass.Surface,
     bar_tint: Id,
     drop: glass.Surface,
-    drop_dot: Id,
+    drop_spinner: Id,
     prompt_field: Id,
     mic_btn: Id,
     stop_btn: Id,
@@ -66,7 +66,6 @@ fn createFloatingPanel(w: f64, h: f64) Id {
     objc.setBool(win, "setHidesOnDeactivate:", false);
     objc.setBool(win, "setReleasedWhenClosed:", false);
     objc.setUInt(win, "setSharingType:", 0); // hidden from screen capture
-    glass.useLightAppearance(win); // the tinted capsule reads as light glass in both system modes
     return win;
 }
 
@@ -81,14 +80,12 @@ pub fn build(target: Id, mic_img: Id) ?Views {
     objc.setUInt(drop.root, "setAutoresizingMask:", mask_center_x);
     objc.setF64(drop.root, "setAlphaValue:", 0.0);
     objc.set(merge.content, "addSubview:", drop.root);
-    const dot_host = objc.view("NSView", 0, 0, drop_d, drop_d) orelse return null;
-    const host_layer = objc.get(objc.cls("CALayer"), "layer") orelse return null;
-    objc.set(dot_host, "setLayer:", host_layer);
-    objc.setBool(dot_host, "setWantsLayer:", true);
-    const dot = glass.shapeLayer(drop_d * 0.5, drop_d * 0.5, 10) orelse return null;
-    if (objc.get(glass.systemColor("controlAccentColor"), "CGColor")) |cg| objc.set(dot, "setBackgroundColor:", cg);
-    objc.set(host_layer, "addSublayer:", dot);
-    objc.set(drop.content, "addSubview:", dot_host);
+    const spin_d: f64 = 16;
+    const spinner = objc.view("NSProgressIndicator", (drop_d - spin_d) * 0.5, (drop_d - spin_d) * 0.5, spin_d, spin_d) orelse return null;
+    objc.setUInt(spinner, "setStyle:", 1); // NSProgressIndicatorStyleSpinning
+    objc.setUInt(spinner, "setControlSize:", 1); // small
+    objc.setBool(spinner, "setDisplayedWhenStopped:", false);
+    objc.set(drop.content, "addSubview:", spinner);
 
     const bar = glass.make(0, drop_gap, bar_w, bar_h, bar_h * 0.5, objc.effect_material_hud) orelse return null;
     objc.setUInt(bar.root, "setAutoresizingMask:", mask_width);
@@ -114,23 +111,13 @@ pub fn build(target: Id, mic_img: Id) ?Views {
     set_act(field, objc.sel("setAction:"), objc.sel("onSubmit:"));
     objc.set(content, "addSubview:", field);
 
-    const mic = objc.button(bar_w - btn - 10, 8, btn, btn, "", target, "onToggleMic:") orelse return null;
-    objc.setBool(mic, "setBordered:", false);
-    if (mic_img != null) objc.set(mic, "setImage:", mic_img);
-    objc.set(mic, "setContentTintColor:", ink);
+    const mic = glass.iconButton(bar_w - btn - 10, 8, btn, mic_img, target, "onToggleMic:") orelse return null;
     objc.set(mic, "setAccessibilityLabel:", objc.str("Microphone"));
     objc.set(content, "addSubview:", mic);
 
-    // Stop: a solid dark disc with a white square, shown only while a task runs.
-    const stop = objc.button(bar_w_busy - btn - 8, 8, btn, btn, "", target, "onStop:") orelse return null;
-    objc.setBool(stop, "setBordered:", false);
-    objc.setBool(stop, "setWantsLayer:", true);
-    if (objc.sfSymbol("stop.fill", 11.0, 0.3)) |img| objc.set(stop, "setImage:", img);
-    objc.set(stop, "setContentTintColor:", objc.colorRGBA(1, 1, 1, 1));
-    if (objc.get(stop, "layer")) |l| {
-        objc.setF64(l, "setCornerRadius:", btn * 0.5);
-        objc.setLayerColor(l, "setBackgroundColor:", 0.0, 0.0, 0.0, 0.92);
-    }
+    // Stop: a prominent system glass button, shown only while a task runs.
+    const stop = glass.iconButton(bar_w_busy - btn - 8, 8, btn, objc.sfSymbol("stop.fill", 12.0, 0.3), target, "onStop:") orelse return null;
+    glass.prominent(stop);
     objc.set(stop, "setToolTip:", objc.str("Stop (Esc)"));
     objc.set(stop, "setAccessibilityLabel:", objc.str("Stop task"));
     objc.setBool(stop, "setHidden:", true);
@@ -149,7 +136,7 @@ pub fn build(target: Id, mic_img: Id) ?Views {
         .bar = bar,
         .bar_tint = tint,
         .drop = drop,
-        .drop_dot = dot,
+        .drop_spinner = spinner,
         .prompt_field = field,
         .mic_btn = mic,
         .stop_btn = stop,

@@ -74,44 +74,6 @@ pub fn reduceMotion() bool {
     return objc.getBool(ws, "accessibilityDisplayShouldReduceMotion");
 }
 
-/// A standalone Core Animation layer with a centered anchor, for shapes the caller animates directly.
-pub fn shapeLayer(cx: f64, cy: f64, diameter: f64) Id {
-    const layer = objc.get(objc.cls("CALayer"), "layer") orelse return null;
-    const set_rect: *const fn (Id, Id, cf.CGRect) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    set_rect(layer, objc.sel("setBounds:"), .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = diameter, .height = diameter } });
-    const set_pt: *const fn (Id, Id, cf.CGPoint) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    set_pt(layer, objc.sel("setPosition:"), .{ .x = cx, .y = cy });
-    objc.setF64(layer, "setCornerRadius:", diameter * 0.5);
-    return layer;
-}
-
-/// Starts a GPU-driven breathing animation (`transform.scale` between 1 and `peak`) that costs no CPU per
-/// frame. Replaces any previous pulse on the layer.
-pub fn startPulse(layer: Id, peak: f64, period_s: f64) void {
-    if (layer == null) return;
-    const make_anim: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const anim = make_anim(objc.cls("CABasicAnimation"), objc.sel("animationWithKeyPath:"), objc.str("transform.scale")) orelse return;
-    objc.set(anim, "setFromValue:", number(1.0));
-    objc.set(anim, "setToValue:", number(peak));
-    objc.setF64(anim, "setDuration:", period_s * 0.5);
-    objc.setBool(anim, "setAutoreverses:", true);
-    objc.setF32(anim, "setRepeatCount:", std.math.floatMax(f32));
-    const timing = make_anim(objc.cls("CAMediaTimingFunction"), objc.sel("functionWithName:"), objc.str("easeInEaseOut"));
-    if (timing != null) objc.set(anim, "setTimingFunction:", timing);
-    const add: *const fn (Id, Id, Id, Id) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    add(layer, objc.sel("addAnimation:forKey:"), anim, objc.str("moonwake.pulse"));
-}
-
-pub fn stopPulse(layer: Id) void {
-    if (layer == null) return;
-    objc.set(layer, "removeAnimationForKey:", objc.str("moonwake.pulse"));
-}
-
-fn number(v: f64) Id {
-    const send: *const fn (Id, Id, f64) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    return send(objc.cls("NSNumber"), objc.sel("numberWithDouble:"), v);
-}
-
 /// Brings a window in: it settles into `frame` from `rise` points above while fading in, so it enters along
 /// the same path `dismiss` takes it out. Under Reduce Motion it only cross-fades. Cancels a pending dismissal.
 pub fn present(win: Id, frame: cf.CGRect, rise: f64) void {
@@ -163,13 +125,6 @@ pub fn systemColor(name: Z) Id {
     return objc.get(objc.cls("NSColor"), name);
 }
 
-/// Pins a window to the light (Aqua) appearance, for surfaces whose design is light in both system modes.
-pub fn useLightAppearance(win: Id) void {
-    const named: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const aqua = named(objc.cls("NSAppearance"), objc.sel("appearanceNamed:"), objc.str("NSAppearanceNameAqua")) orelse return;
-    objc.set(win, "setAppearance:", aqua);
-}
-
 /// A view in which sibling Liquid Glass surfaces closer than `spacing` points merge and morph into each other.
 /// Returns a plain view on releases without Liquid Glass. Add surfaces to the returned `content`.
 pub fn mergeContainer(w: f64, h: f64, spacing: f64) ?Surface {
@@ -215,4 +170,28 @@ pub fn withAlpha(color: Id, alpha: f64) Id {
     if (color == null) return null;
     const send: *const fn (Id, Id, f64) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     return send(color, objc.sel("colorWithAlphaComponent:"), alpha);
+}
+
+/// A round icon-only system button: the Liquid Glass bezel with a circular border on macOS 26 and later, a
+/// borderless symbol button before. Hover, press and focus feedback come from AppKit.
+pub fn iconButton(x: f64, y: f64, side: f64, img: Id, target: Id, action: Z) Id {
+    const b = objc.button(x, y, side, side, "", target, action) orelse return null;
+    if (img != null) objc.set(b, "setImage:", img);
+    objc.setUInt(b, "setImagePosition:", 1); // NSImageOnly
+    if (liquidAvailable() and respondsTo(b, "setBorderShape:")) {
+        objc.setUInt(b, "setBezelStyle:", 16); // NSBezelStyleGlass
+        objc.setInt(b, "setBorderShape:", 3); // NSControlBorderShapeCircle
+    } else {
+        objc.setBool(b, "setBordered:", false);
+    }
+    return b;
+}
+
+/// Marks a button as the primary action: accent-tinted glass on macOS 26 and later, accent symbol before.
+pub fn prominent(b: Id) void {
+    if (respondsTo(b, "setTintProminence:")) {
+        objc.setInt(b, "setTintProminence:", 2); // NSTintProminencePrimary
+    } else {
+        objc.set(b, "setContentTintColor:", systemColor("controlAccentColor"));
+    }
 }

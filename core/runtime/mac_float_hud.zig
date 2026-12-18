@@ -1,8 +1,8 @@
-//! Native macOS floating bar. A compact tinted glass capsule (Liquid Glass on macOS 26+, behind-window blur
-//! before) holds the prompt or live transcript and the microphone. While a task runs, the capsule widens to
-//! reveal a stop button and a glass droplet slides out beneath it as the activity indicator; on Liquid Glass
-//! the two surfaces share a merge container, so the droplet visibly separates from the bar.
-//! Steady state does no per-frame work: motion runs on the GPU and audio updates are quantized.
+//! Native macOS floating bar built from system controls: a Liquid Glass capsule (macOS 26+, behind-window blur
+//! before) that follows the light or dark appearance, holding an always-editable prompt field and a glass
+//! microphone button. While a task runs, the capsule widens to reveal a prominent glass stop button, and a glass
+//! droplet with the system spinner slides out beneath it; on Liquid Glass the two surfaces share a merge
+//! container, so the droplet visibly separates from the bar. Steady state does no per-frame work.
 const std = @import("std");
 const cf = @import("cf.zig");
 const objc = @import("mac_objc.zig");
@@ -60,7 +60,7 @@ const Hud = struct {
     bar: glass.Surface = .{ .root = null, .content = null, .liquid = false },
     bar_tint: Id = null,
     drop: glass.Surface = .{ .root = null, .content = null, .liquid = false },
-    drop_dot: Id = null,
+    drop_spinner: Id = null,
     prompt_field: Id = null,
     mic_btn: Id = null,
     stop_btn: Id = null,
@@ -92,7 +92,7 @@ pub fn init(cbs: Callbacks) bool {
     hud.bar = v.bar;
     hud.bar_tint = v.bar_tint;
     hud.drop = v.drop;
-    hud.drop_dot = v.drop_dot;
+    hud.drop_spinner = v.drop_spinner;
     hud.prompt_field = v.prompt_field;
     hud.mic_btn = v.mic_btn;
     hud.stop_btn = v.stop_btn;
@@ -132,7 +132,7 @@ pub fn hide() void {
     const cur = objc.getRect(hud.win, "frame");
     if (place.dragged(cur.origin, hud.placed)) hud.pin = place.pinOf(cur);
     glass.dismiss(hud.win, rise);
-    glass.stopPulse(hud.drop_dot);
+    objc.set(hud.drop_spinner, "stopAnimation:", null);
     corner.update(.hidden);
     hideBubble();
 }
@@ -204,7 +204,7 @@ pub fn hideBubble() void {
 /// Completion feedback: the bar turns green briefly, then returns to the tint of the current state.
 pub fn flashSuccess() void {
     if (!hud.ready or !hud.visible) return;
-    glass.applyTint(hud.bar, hud.bar_tint, glass.withAlpha(glass.systemColor("systemGreenColor"), 0.40));
+    glass.applyTint(hud.bar, hud.bar_tint, glass.withAlpha(glass.systemColor("systemGreenColor"), 0.30));
     glass.performLater(hud.target, "onRestoreTint:", success_s);
 }
 
@@ -306,9 +306,9 @@ fn micInk() Id {
 
 fn tintFor(vstate: VisualState) Id {
     return switch (vstate) {
-        .paused => glass.withAlpha(glass.systemColor("systemOrangeColor"), 0.38),
-        .err => glass.withAlpha(glass.systemColor("systemRedColor"), 0.32),
-        else => glass.withAlpha(glass.systemColor("systemCyanColor"), 0.42),
+        .paused => glass.withAlpha(glass.systemColor("systemOrangeColor"), 0.30),
+        .err => glass.withAlpha(glass.systemColor("systemRedColor"), 0.30),
+        else => null, // plain system glass, following the light or dark appearance
     };
 }
 
@@ -333,7 +333,7 @@ fn applyState() void {
 }
 
 /// Slides the droplet out of (or back into) the bar. On Liquid Glass the merge container renders the
-/// separation; the inner dot breathes on the GPU while a task runs.
+/// separation; the system spinner runs while a task runs.
 fn setDroplet(out: bool) void {
     const motion = !glass.reduceMotion();
     const cur = objc.getRect(hud.drop.root, "frame");
@@ -341,7 +341,7 @@ fn setDroplet(out: bool) void {
     const drop_view = animated(hud.drop.root, motion);
     objc.setFrame(drop_view, frame);
     objc.setF64(drop_view, "setAlphaValue:", if (out) 1.0 else 0.0);
-    if (out and motion) glass.startPulse(hud.drop_dot, 1.4, 1.2) else glass.stopPulse(hud.drop_dot);
+    objc.set(hud.drop_spinner, if (out) "startAnimation:" else "stopAnimation:", null);
 }
 
 // ------------------------------------------------------------------------------------------------ actions

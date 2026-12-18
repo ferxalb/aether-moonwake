@@ -1,4 +1,4 @@
-//! Click-through floating narration bubble, its callout arrow and the logical agent cursor marker on macOS.
+//! Click-through floating narration bubble on system glass, with a callout arrow pointing at its target.
 const std = @import("std");
 const cf = @import("cf.zig");
 const objc = @import("mac_objc.zig");
@@ -11,7 +11,6 @@ const Bubble = struct {
     win: Id = null,
     bg: Id = null,
     lbl: Id = null,
-    dot: Id = null,
     x: f64 = 0,
     y: f64 = 0,
     visible: bool = false,
@@ -25,7 +24,7 @@ const Bubble = struct {
 
 var state: Bubble = .{};
 
-const bw: f64 = 452; // window width: bubble plus the cursor marker
+const bw: f64 = 420;
 const bh: f64 = 64;
 const rise: f64 = 4; // points the bubble travels while appearing and disappearing
 
@@ -37,33 +36,17 @@ pub fn init(panel_class: [*:0]const u8) bool {
     const root = objc.view("NSView", 0, 0, bw, bh) orelse return false;
     objc.set(win, "setContentView:", root);
 
-    const surface = glass.make(0, 4, bw - 32, bh - 8, 22.0, objc.effect_material_popover) orelse return false;
+    const surface = glass.make(0, 4, bw, bh - 8, 22.0, objc.effect_material_popover) orelse return false;
     objc.set(root, "addSubview:", surface.root);
-    glass.applyTint(surface, null, objc.colorRGBA(1.0, 1.0, 1.0, 0.72)); // near-opaque white on Liquid Glass
 
-    const lbl = objc.label(18, 8, bw - 32 - 36, bh - 24, "", 15.0, 0.0, glass.systemColor("labelColor")) orelse return false;
+    const lbl = objc.label(18, 8, bw - 36, bh - 24, "", 15.0, 0.0, glass.systemColor("labelColor")) orelse return false;
     objc.setInt(lbl, "setMaximumNumberOfLines:", 2);
     objc.setInt(lbl, "setLineBreakMode:", 4);
     objc.set(surface.content, "addSubview:", lbl);
 
-    // Agent cursor marker: a white disc with a soft edge, legible on any wallpaper.
-    const dot = objc.view("NSView", bw - 22, (bh - 18) * 0.5, 18, 18) orelse return false;
-    objc.setBool(dot, "setWantsLayer:", true);
-    if (objc.get(dot, "layer")) |l| {
-        objc.setF64(l, "setCornerRadius:", 9.0);
-        objc.setLayerColor(l, "setBackgroundColor:", 1.0, 1.0, 1.0, 1.0);
-        objc.setF64(l, "setBorderWidth:", 1.0);
-        objc.setLayerColor(l, "setBorderColor:", 0.0, 0.0, 0.0, 0.18);
-        objc.setLayerColor(l, "setShadowColor:", 0.0, 0.0, 0.0, 1.0);
-        objc.setF32(l, "setShadowOpacity:", 0.25);
-        objc.setF64(l, "setShadowRadius:", 3.0);
-    }
-    objc.set(root, "addSubview:", dot);
-
     state.win = win;
     state.bg = surface.root;
     state.lbl = lbl;
-    state.dot = dot;
     return true;
 }
 
@@ -165,6 +148,5 @@ fn floatingWindow(panel_class: [*:0]const u8, w: f64, h: f64) Id {
     objc.setBool(win, "setMovableByWindowBackground:", false);
     objc.setBool(win, "setReleasedWhenClosed:", false);
     objc.setUInt(win, "setSharingType:", 0); // hidden from screen capture
-    glass.useLightAppearance(win); // light in both system modes, like the bubble design
     return win;
 }

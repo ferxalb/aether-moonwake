@@ -4,6 +4,14 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+### Changed
+
+- The macOS floating bar uses system controls throughout: plain Liquid Glass that follows the light or dark appearance instead of a fixed cyan tint, glass bezel buttons (`NSBezelStyleGlass`, circular border, primary tint for Stop) for the microphone, Stop and the corner pause control, and the system spinner as the activity indicator. The narration bubble is system glass instead of forced white, without the drawn cursor marker. Earlier releases than macOS 26 fall back to borderless symbol buttons on a blur.
+
+### Fixed
+
+- The macOS floating prompt could not be typed into: voice mode hid the text field and the bar never took keyboard focus. The field is now always editable, the bar takes focus when it opens, and voice status shows as the field's placeholder.
+
 ## [0.0.1.rc-04] — Preview
 
 ### Added

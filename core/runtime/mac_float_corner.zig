@@ -1,4 +1,4 @@
-//! Pause and play control in the top-right corner of the screen: a small glass disc, shown only while a task
+//! Pause and play control in the top-right corner of the screen: a system glass button, shown only while a task
 //! can be paused (running) or resumed (paused by you or by a takeover). It sits apart from the bar so the
 //! control stays in the same place however the bar is moved.
 const cf = @import("cf.zig");
@@ -39,15 +39,16 @@ pub fn init(panel_class: Z, target: Id, action: Z) bool {
     objc.setBool(win, "setHidesOnDeactivate:", false);
     objc.setBool(win, "setReleasedWhenClosed:", false);
     objc.setUInt(win, "setSharingType:", 0); // hidden from screen capture
-    glass.useLightAppearance(win);
 
-    const disc = glass.make(0, 0, size, size, size * 0.5, objc.effect_material_hud) orelse return false;
-    objc.set(win, "setContentView:", disc.root);
-
-    const btn = objc.button(0, 0, size, size, "", target, action) orelse return false;
-    objc.setBool(btn, "setBordered:", false);
-    objc.set(btn, "setContentTintColor:", glass.systemColor("labelColor"));
-    objc.set(disc.content, "addSubview:", btn);
+    // A system glass button on macOS 26 and later; before, a borderless symbol button on a blur disc.
+    const btn = glass.iconButton(0, 0, size, null, target, action) orelse return false;
+    if (glass.liquidAvailable()) {
+        objc.set(win, "setContentView:", btn);
+    } else {
+        const disc = glass.make(0, 0, size, size, size * 0.5, objc.effect_material_hud) orelse return false;
+        objc.set(win, "setContentView:", disc.root);
+        objc.set(disc.content, "addSubview:", btn);
+    }
 
     state = .{
         .win = win,
