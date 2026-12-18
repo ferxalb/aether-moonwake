@@ -364,7 +364,12 @@ pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
     }
     const outcome = rt.deskStep(kind, id, lab[0..lab_len], value, key, force);
     const ok = outcome == .done;
-    if (rt.desk_s.rec.active) {
+    const recording = blk: {
+        rt.desk_mu.lock();
+        defer rt.desk_mu.unlock();
+        break :blk rt.desk_s.rec.active;
+    };
+    if (recording) {
         _ = rt.deskRefresh(1500);
         rt.desk_mu.lock();
         defer rt.desk_mu.unlock();

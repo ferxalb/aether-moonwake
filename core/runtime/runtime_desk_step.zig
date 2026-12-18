@@ -67,6 +67,7 @@ pub fn tryStartLocalSpatialOrProc(rt: *Runtime, text: []const u8, from_task: boo
             rt.proc_task_id = beg.task_id;
             rt.proc_op_id = op_id;
             rt.proc_gen = gen;
+            rt.tap.arm(true);
             rt.publishSnapshot();
             // Run blocking procedure replay off the decision thread on auxLoop so decision thread stays responsive.
             var j: AuxJob = .{
@@ -196,9 +197,12 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
         if (!rt.proc_active or rt.proc_task_id != rt.tracker.task_id) return rt.publishDeskResult(m.op_id, .not_executed);
         break :blk rt.tracker.task_id;
     } else 0;
-    // Ownership and generation together (see runtime_owner.zig), re-checked against an explicit generation.
-    const gen = rt.publishOwner(own_task, m.op_id);
-    if (m.has_gen and m.gen != gen) return rt.publishDeskResult(m.op_id, .not_executed);
+    // Ownership and generation together (see runtime_owner.zig): reject stale gen before overwriting owner.
+    const gen = if (m.has_gen)
+        (rt.publishOwnerIfGen(m.gen, own_task, m.op_id) orelse return rt.publishDeskResult(m.op_id, .not_executed))
+    else
+        rt.publishOwner(own_task, m.op_id);
+    if (own_task == 0 and rt.engine.takeover) rt.feedOne(.{ .kind = abi.Ev.resume_agent, .u = .{ .session = .{} } });
     rt.local = .{
         .active = true,
         .from_task = false,
@@ -291,7 +295,7 @@ pub fn deskStepWithGen(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8,
     @memcpy(m.text[1..][0..label.len], label);
     @memcpy(m.text[1 + label.len ..][0..value.len], value);
     m.len = @intCast(1 + label.len + value.len);
-    rt.post(m);
+    if (!rt.tryPost(m)) return .not_executed;
     const wait: u64 = if (force) 90 * std.time.ns_per_s else 15 * std.time.ns_per_s;
     const deadline = sync.now() + wait;
     while (true) {

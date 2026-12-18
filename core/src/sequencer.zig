@@ -1,4 +1,4 @@
-//! Linearization seq            .cover => |u| if (id < u) return true,encer: the single authority that orders admission, Stop, activation and takeover.
+//! Linearization sequencer: the single authority that orders admission, Stop, activation and takeover.
 //!
 //! Sans-I/O and allocation-free. The runtime holds ONE mutex around every call (see runtime_owner.zig), so each
 //! method below is one atomic step, and the order in which the mutex is acquired IS the linearization order.
@@ -51,6 +51,7 @@ pub const Seq = struct {
     /// Stop linearization point. `upto` limits coverage to ids below it (a text Stop covers the requests reserved
     /// before it, not those queued behind it); null covers every id reserved so far.
     /// An active owner outside that coverage keeps its generation; covered owners and unbounded Stops are cancelled.
+    /// Precondition: `owner.task_id`, when non-zero, was issued by `reserve` so it shares `upto`'s order.
     pub fn stop(s: *Seq, g: anytype, upto: ?u64) StopTicket {
         const wm = upto orelse s.next_id;
         // A bounded Stop does not cancel a task it does not cover (one admitted behind the Stop that started first):
@@ -86,9 +87,22 @@ pub const Seq = struct {
         return g.read();
     }
 
+    /// Publishes `owner` only if the engine generation still equals `expected_gen` (no stale owner overwrite).
+    pub fn publishIfGen(s: *Seq, g: anytype, expected_gen: u32, owner: Owner) ?u32 {
+        const cur = g.read();
+        if (cur != expected_gen) return null;
+        s.owner = owner;
+        return cur;
+    }
+
     /// Terminal commit: work that no longer runs stops owning the generation (a later owner-bound Stop is a no-op).
     pub fn release(s: *Seq, task_id: u64) void {
         if (task_id != 0 and s.owner.task_id == task_id) s.owner = .{};
+    }
+
+    /// Releases a standalone desk-step owner (task_id == 0) matching `desk_req`, leaving task owners untouched.
+    pub fn releaseDesk(s: *Seq, desk_req: u64) void {
+        if (desk_req != 0 and s.owner.task_id == 0 and s.owner.desk_req == desk_req) s.owner = .{};
     }
 
     /// Takeover/emergency linearization point.
@@ -102,9 +116,11 @@ pub const Seq = struct {
         return d > 0;
     }
 
-    /// Registers an accepted admission before it is queued. False when the set is full (backpressure).
+    /// Registers an accepted admission before it is queued. Idempotent; false when the set is full (backpressure).
     pub fn markPending(s: *Seq, id: u64) bool {
-        if (id == 0 or s.pending_len == pending_cap) return false;
+        if (id == 0) return false;
+        if (s.isPending(id)) return true;
+        if (s.pending_len == pending_cap) return false;
         s.pending[s.pending_len] = id;
         s.pending_len += 1;
         return true;

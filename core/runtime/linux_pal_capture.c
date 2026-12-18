@@ -9,6 +9,7 @@
 
 /* Nearest-neighbor BGRA extraction: memcpy fast path for 32-bit LSB TrueColor images, XGetPixel otherwise. */
 static void blit_ximage_scaled_bgra(XImage *img, uint8_t *dst, uint32_t dst_w, uint32_t dst_h) {
+    if (!img || !img->data || img->width <= 0 || img->height <= 0 || img->bytes_per_line <= 0) return;
     uint32_t sw = (uint32_t)img->width;
     uint32_t sh = (uint32_t)img->height;
     int fast32 = (img->bits_per_pixel == 32 && img->byte_order == LSBFirst &&
@@ -52,6 +53,7 @@ static void blit_ximage_scaled_bgra(XImage *img, uint8_t *dst, uint32_t dst_w, u
  * Excludes agent overlay window from perception by temporarily unmapping during root grab. */
 int odl_capture_bgra(odl_x11 *c, uint8_t *dst, uint32_t model_w, uint32_t model_h) {
     if (!c || !c->dpy || !dst || model_w == 0 || model_h == 0) return 0;
+    pthread_mutex_lock(&c->overlay_mu);
     int was_mapped = c->overlay_mapped;
     if (was_mapped && c->overlay_win) {
         XUnmapWindow(c->dpy, c->overlay_win);
@@ -62,6 +64,7 @@ int odl_capture_bgra(odl_x11 *c, uint8_t *dst, uint32_t model_w, uint32_t model_
         XMapRaised(c->dpy, c->overlay_win);
         XFlush(c->dpy);
     }
+    pthread_mutex_unlock(&c->overlay_mu);
     if (!img) return 0;
     blit_ximage_scaled_bgra(img, dst, model_w, model_h);
     XDestroyImage(img);

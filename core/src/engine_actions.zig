@@ -60,7 +60,9 @@ pub fn pushDone(e: *Engine, id: u64) void {
 }
 
 pub fn propose(e: *Engine, p: abi.Propose) abi.Status {
+    const takes_text = p.kind == abi.ActionKind.type_text or p.kind == abi.ActionKind.bg_type or p.kind == abi.ActionKind.set_value;
     if (p.action_id == 0 or p.kind == 0 or p.kind > abi.ActionKind.max or p.text.len > max_text or
+        (!takes_text and p.text.len > 0) or
         (p.text.len > 0 and p.text.ptr == null) or p.planned_at > e.seq)
     {
         e.reject(p.action_id, abi.RejectReason.invalid);

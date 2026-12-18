@@ -63,6 +63,19 @@ test "mac_hud: lifecycle transitions drive spinner, stop, pause/resume and termi
     try std.testing.expectEqual(model.CornerKind.hidden, v5.corner);
     try std.testing.expectEqual(model.BarTint.none, v5.bar_tint);
     try std.testing.expectEqualStrings("Stopped.", v5.announcement);
+
+    // Failed task, stale revision, and hidden corner control invariants.
+    const b_fail = tr.beginTask(0, .model, 3, 300, "run task");
+    const s_work = tr.snapshot(true);
+    try std.testing.expectEqual(model.CornerKind.hidden, model.project(&s_work, mic_on, false, s5.revision).corner);
+    _ = tr.finish(b_fail.task_id, .failed, 320, "Failed.");
+    const s_fail = tr.snapshot(true);
+    const v_fail = model.project(&s_fail, mic_off, true, s_work.revision);
+    try std.testing.expectEqual(model.BarTint.failed, v_fail.bar_tint);
+    try std.testing.expect(!v_fail.show_spinner and !v_fail.show_stop);
+    try std.testing.expectEqualStrings("Failed.", v_fail.announcement);
+    // Stale revision never re-announces or flashes.
+    try std.testing.expectEqual(@as(usize, 0), model.project(&s_fail, mic_off, true, s_fail.revision + 1).announcement.len);
 }
 
 test "mac_hud: AppKit availability and hit-testing geometry on macOS" {

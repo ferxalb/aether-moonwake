@@ -65,7 +65,7 @@ pub fn hitTest(s: *const Store, x: i32, y: i32) ?u64 {
     for (s.elems, s.live) |*e, l| {
         if (!l) continue;
         const f = e.frame;
-        if (f.w <= 0 or f.h <= 0 or x < f.x or y < f.y or x >= f.x + f.w or y >= f.y + f.h) continue;
+        if (f.w <= 0 or f.h <= 0 or x < f.x or y < f.y or @as(i64, x) >= @as(i64, f.x) + f.w or @as(i64, y) >= @as(i64, f.y) + f.h) continue;
         const area = @as(i64, f.w) * @as(i64, f.h);
         const inter = isInteractiveRole(e.role);
         if ((inter and !best_interactive) or (inter == best_interactive and area < best_area)) {

@@ -43,36 +43,38 @@ static void on_atspi_event(AtspiEvent *event, void *user_data) {
     g_boxed_free(ATSPI_TYPE_EVENT, event);
 }
 
+static const char *const k_ev_types[] = {
+    "window:activate",
+    "window:create",
+    "window:destroy",
+    "object:children-changed",
+    "object:state-changed:checked",
+    "object:state-changed:selected",
+    "object:state-changed:focused",
+    "object:state-changed:expanded",
+    "object:state-changed:showing",
+    "object:state-changed:sensitive",
+    "object:state-changed:armed",
+    "object:text-changed",
+    "object:property-change:accessible-name",
+    "object:property-change:accessible-value",
+    "object:bounds-changed",
+};
+
 static void odl_ax_register_events(odl_ax *a) {
     if (!a || !a->initialized || a->events_registered) return;
     a->listener = atspi_event_listener_new(on_atspi_event, a, NULL);
     if (!a->listener) return;
-    static const char *const ev_types[] = {
-        "window:activate",
-        "window:create",
-        "window:destroy",
-        "object:children-changed",
-        "object:state-changed:checked",
-        "object:state-changed:selected",
-        "object:state-changed:focused",
-        "object:state-changed:expanded",
-        "object:state-changed:showing",
-        "object:state-changed:sensitive",
-        "object:state-changed:armed",
-        "object:text-changed",
-        "object:property-change:accessible-name",
-        "object:property-change:accessible-value",
-        "object:bounds-changed",
-    };
-    int ok_any = 0;
-    for (size_t i = 0; i < sizeof(ev_types) / sizeof(ev_types[0]); i++) {
+    uint32_t mask = 0;
+    for (size_t i = 0; i < sizeof(k_ev_types) / sizeof(k_ev_types[0]); i++) {
         GError *err = NULL;
-        if (atspi_event_listener_register(a->listener, ev_types[i], &err)) {
-            ok_any = 1;
+        if (atspi_event_listener_register(a->listener, k_ev_types[i], &err)) {
+            mask |= (1u << i);
         }
         if (err) g_error_free(err);
     }
-    a->events_registered = ok_any;
+    a->events_registered_mask = mask;
+    a->events_registered = (mask != 0);
 }
 
 odl_ax *odl_ax_create(void) {
@@ -80,6 +82,7 @@ odl_ax *odl_ax_create(void) {
     if (!a) return NULL;
     int rc = atspi_init();
     if (rc == 0 || rc == 1) {
+        atspi_set_timeout(250, 250);
         a->initialized = 1;
         odl_ax_register_events(a);
     }
@@ -98,6 +101,13 @@ void odl_ax_clear_refs(odl_ax *a) {
 void odl_ax_destroy(odl_ax *a) {
     if (!a) return;
     if (a->listener) {
+        for (size_t i = 0; i < sizeof(k_ev_types) / sizeof(k_ev_types[0]); i++) {
+            if ((a->events_registered_mask & (1u << i)) == 0) continue;
+            GError *err = NULL;
+            (void)atspi_event_listener_deregister(a->listener, k_ev_types[i], &err);
+            if (err) g_error_free(err);
+        }
+        a->events_registered_mask = 0;
         g_object_unref(a->listener);
         a->listener = NULL;
     }
@@ -184,7 +194,7 @@ int odl_ax_set_value(odl_ax *a, uint64_t id, const char *text, size_t len) {
     g_object_unref(ed);
     if (!ok) return 0;
     AtspiText *txt = atspi_accessible_get_text_iface(node);
-    if (!txt) return 1;
+    if (!txt) return 0;
     /* Offsets are in characters; len bytes is an upper bound on the character count. */
     gchar *got = atspi_text_get_text(txt, 0, (gint)len + 16, &err);
     if (err) { g_error_free(err); err = NULL; }

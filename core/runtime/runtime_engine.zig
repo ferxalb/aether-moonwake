@@ -37,7 +37,7 @@ const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
 pub fn focusedElement(rt: *Runtime) ?u64 {
-    const c = &rt.ax_copy[rt.lastAxIndex()];
+    const c = &rt.ax_copy[rt.ax_copy_held];
     for (c.nodes[0..c.n]) |*nd| if (nd.flags & abi.AxFlag.focused != 0 and nd.role != mac.Role.window) return nd.id;
     return null;
 }
@@ -95,6 +95,7 @@ pub fn engineCmd(rt: *Runtime, c: *const abi.Command) void {
                     rt.agent.takeover(now);
                     _ = rt.tracker.pause(pr, msg);
                     rt.bumpStats("takeovers", 1);
+                    rt.paused_gen = c.gen;
                     rt.takeover_active = true;
                     rt.setCapture(0);
                     rt.tap.armEscapeOnly(); // paused: Escape still stops it, even with the bar hidden
@@ -299,6 +300,7 @@ pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped: bool, bumped_gen: u32
             rt.agent.takeover(sync.now());
             _ = rt.tracker.pause(.takeover, "You took over.");
             rt.bumpStats("takeovers", 1);
+            rt.paused_gen = moonwake.moonwake_current_gen(rt.engine);
             rt.takeover_active = true;
             rt.setCapture(0);
             rt.tap.armEscapeOnly();

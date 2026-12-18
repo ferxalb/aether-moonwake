@@ -93,6 +93,7 @@ const Flags = struct {
 };
 
 pub fn main(init: std.process.Init) u8 {
+    signals.ignoreSigpipe();
     const gpa = std.heap.c_allocator;
     const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 3;
     if (args.len < 2) {
@@ -220,6 +221,7 @@ pub fn main(init: std.process.Init) u8 {
         .environ = init.minimal.environ,
         .env_map = init.environ_map,
     }) catch |e| {
+        signals.unblockSignals(sigset);
         io.print(2, "moonwake: cannot start runtime: {s}\n", .{@errorName(e)});
         return 3;
     };
@@ -283,7 +285,7 @@ pub fn loadKey(buf: []u8) ?[]const u8 {
 fn printEvent(ev: *const rtm.Event, f: *const Flags, t0: u64) void {
     const t = @as(f64, @floatFromInt(ev.t_ns -| t0)) / 1e9;
     if (f.json_out) {
-        var buf: [3000]u8 = undefined;
+        var buf: [8192]u8 = undefined;
         var w = moonwake.json.Writer.init(&buf);
         w.print("{{\"t\":{d:.3},\"kind\":\"{s}\",\"id\":{d},\"text\":", .{ t, @tagName(ev.kind), ev.id });
         w.str(ev.textSlice());
@@ -328,7 +330,7 @@ fn submitLine(rt: *rtm.Runtime, line: []const u8) void {
 }
 
 fn printStats(rt: *rtm.Runtime) void {
-    var b: [1024]u8 = undefined;
+    var b: [1536]u8 = undefined;
     io.print(2, "stats: {s}\n", .{@import("rpc.zig").statusText(rt, &b)});
 }
 
@@ -338,19 +340,22 @@ fn chat(gpa: std.mem.Allocator, rt: *rtm.Runtime, f: *const Flags) u8 {
     if (f.voice) {
         voice = Voice.create(rt, .{}) catch null;
         if (voice) |v| v.start() catch {
+            v.destroy();
             io.print(2, "voice: microphone unavailable\n", .{});
             voice = null;
         };
         if (voice != null) io.print(2, "voice: listening (speak a task; say \"stop\" to stop)\n", .{});
     }
-    defer if (voice) |v| v.stop();
+    defer if (voice) |v| v.destroy();
     // Printer thread: events stream while stdin blocks. Joined before return, so the caller may destroy the runtime.
     var pump: pump_mod.Pump = .{};
     pump.startPrinter(rt, f, printEvent) catch return 3;
     defer pump.join();
     var line_buf: [4096]u8 = undefined;
     var reader = io.LineReader.init(0, &line_buf);
+    reader.stop = &signals.stop_flag;
     while (reader.next()) |line| {
+        if (signals.stop_flag.load(.acquire)) break;
         const t = std.mem.trim(u8, line, " \t");
         if (t.len == 0) continue;
         signals.count.store(0, .monotonic);
@@ -372,6 +377,7 @@ fn keyCmd(f: *const Flags) u8 {
     if (eq(sub, "set")) {
         io.print(2, "Paste the OpenAI API key and press Enter (read from stdin, not shell history):\n", .{});
         var buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
         var r = io.LineReader.init(0, &buf);
         const k = std.mem.trim(u8, r.next() orelse return 3, " \t\r\n");
         if (k.len < 20) {

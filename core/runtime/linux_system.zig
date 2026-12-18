@@ -151,13 +151,21 @@ pub const max_launched = 64;
 pub var launched: [max_launched]std.c.pid_t = @splat(0);
 pub var launched_mu: sync.Mutex = .{};
 
+extern "c" fn posix_spawn_file_actions_init(fa: *anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_destroy(fa: *anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_addopen(fa: *anyopaque, fd: c_int, path: [*:0]const u8, oflag: c_int, mode: c_uint) c_int;
+
 pub fn reapLaunchedLocked() ?usize {
     var free: ?usize = null;
     for (&launched, 0..) |*p, i| {
         if (p.* > 0) {
             var status: c_int = 0;
-            const r = std.c.waitpid(p.*, &status, 1); // WNOHANG
-            if (r == p.* or r < 0) p.* = 0;
+            while (true) {
+                const r = std.c.waitpid(p.*, &status, std.c.W.NOHANG);
+                if (r < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                if (r == p.* or r < 0) p.* = 0;
+                break;
+            }
         }
         if (p.* == 0 and free == null) free = i;
     }
@@ -177,9 +185,20 @@ pub fn openApp(name: []const u8, _: u64) bool {
     launched_mu.lock();
     defer launched_mu.unlock();
     const slot = reapLaunchedLocked() orelse return false;
+    var fa: [256]u8 align(16) = undefined;
+    const have_fa = posix_spawn_file_actions_init(&fa) == 0;
+    defer if (have_fa) {
+        _ = posix_spawn_file_actions_destroy(&fa);
+    };
+    if (have_fa) {
+        _ = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0);
+        _ = posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0);
+        _ = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0);
+    }
+    const fa_ptr: ?*const anyopaque = if (have_fa) &fa else null;
     const argv = [_:null]?[*:0]const u8{ prog, null };
     var pid: std.c.pid_t = 0;
-    if (posix_spawnp(&pid, prog, null, null, &argv, environ) != 0) return false;
+    if (posix_spawnp(&pid, prog, fa_ptr, null, &argv, environ) != 0) return false;
     launched[slot] = pid;
     return true;
 }

@@ -23,8 +23,10 @@ pub fn openResolved(
     if (c.len == 0 or !still.ok()) return null;
     if (launch(c, timeout_ns)) return c;
     if (app_name.alias(c)) |a| {
-        if (!still.ok()) return null;
-        if (launch(a, timeout_ns)) return a;
+        if (!std.ascii.eqlIgnoreCase(a, c)) {
+            if (!still.ok()) return null;
+            if (launch(a, timeout_ns)) return a;
+        }
     }
     if (!fuzzy) return null;
     var best = app_name.Best.init(c) orelse return null;

@@ -122,6 +122,9 @@ pub const Engine = struct {
     win_y0: [max_win_rects]i64 = @splat(0),
     win_x1: [max_win_rects]i64 = @splat(0),
     win_y1: [max_win_rects]i64 = @splat(0),
+    /// Monotonic causal order at which each win[i] rect first arrived.
+    win_order: [max_win_rects]u64 = @splat(0),
+    ax_order: u64 = 0,
     n_win: u32 = 0,
     win_overflow: bool = false,
     subsume: [max_subsume]Rect = undefined,
@@ -289,7 +292,12 @@ pub const Engine = struct {
         e.n_inflight = 0; // provider cancel makes in-flight observations moot
         e.verify = null; // the verified action's plan was flushed
         const prev_flushed = if (e.pend_gen) |p| p.flushed else 0;
-        e.pend_gen = .{ .reason = reason, .flushed = prev_flushed + flushed };
+        const keep_reason = if (e.pend_gen) |p|
+            (p.reason == abi.GenReason.takeover or p.reason == abi.GenReason.conflict) and
+                (reason == abi.GenReason.cancel_async or reason == abi.GenReason.cancel_event)
+        else
+            false;
+        e.pend_gen = .{ .reason = if (keep_reason) e.pend_gen.?.reason else reason, .flushed = prev_flushed + flushed };
         e.pend_provider_cancel = true;
         e.pend_audio_stop = true;
         e.pend_overlay_clear = true;

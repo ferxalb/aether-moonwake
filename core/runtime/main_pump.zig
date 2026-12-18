@@ -21,11 +21,16 @@ pub const Pump = struct {
         const run = struct {
             fn run(pp: *Pump, r: *rtm.Runtime, c: Ctx) void {
                 io.write_bound_ms = 250; // a stalled output pipe must not hold up join()
+                io.write_stop = &pp.stop;
+                defer io.write_stop = null;
                 const t0 = sync.now();
                 var ev: rtm.Event = undefined;
                 while (!pp.stop.load(.acquire)) {
                     // Bounded wait so the stop flag is observed even when no event ever arrives.
-                    if (r.nextEvent(sync.now() + 100 * std.time.ns_per_ms, &ev)) print(&ev, c, t0);
+                    if (r.nextEvent(sync.now() +| 50 * std.time.ns_per_ms, &ev)) {
+                        if (pp.stop.load(.acquire)) break;
+                        print(&ev, c, t0);
+                    }
                     if (!r.running.load(.acquire)) break;
                 }
             }
@@ -46,6 +51,7 @@ fn stdinLoop(p: *Pump, rt: *rtm.Runtime, on_line: *const fn (*rtm.Runtime, []con
     var reader = io.LineReader.init(0, &line_buf);
     reader.stop = &p.stop;
     while (reader.next()) |line| {
+        if (p.stop.load(.acquire)) break;
         const t = std.mem.trim(u8, line, " \t");
         if (t.len == 0) continue;
         on_line(rt, t);

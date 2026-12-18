@@ -55,11 +55,11 @@ const VoiceSlot = @import("voice_slot.zig").Slot(Voice);
 
 const gpa = std.heap.c_allocator;
 
-fn copyZ(dst: []u8, src: ?[*:0]const u8) ?[]const u8 {
+fn copyZ(dst: []u8, src: ?[*:0]const u8) error{TooLong}!?[]const u8 {
     const s = std.mem.span(src orelse return null);
-    const n = @min(s.len, dst.len);
-    @memcpy(dst[0..n], s[0..n]);
-    return dst[0..n];
+    if (s.len > dst.len) return error.TooLong;
+    @memcpy(dst[0..s.len], s);
+    return dst[0..s.len];
 }
 
 export fn odr_abi_version_get() u32 {
@@ -71,30 +71,32 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
     const o = out orelse return -1;
     o.* = null;
     const opts: Options = if (opts_in) |p| (if (p.struct_size >= @sizeOf(Options)) p.* else return -2) else .{};
+    const confirm: rtm.ConfirmMode = switch (opts.confirm_mode) {
+        0 => .dialog,
+        1 => .ui,
+        2 => .deny,
+        else => return -3,
+    };
     const h = gpa.create(Handle) catch return -3;
+    errdefer gpa.destroy(h);
     h.* = .{ .rt = undefined };
-    var key: ?[]const u8 = copyZ(&h.key, opts.api_key);
+    var key: ?[]const u8 = copyZ(&h.key, opts.api_key) catch return -5;
     if (key == null) {
         if (std.c.getenv("OPENAI_API_KEY")) |k| key = std.mem.span(k) else key = mac.keychainLoad("openai_api_key", &h.key);
     }
+    const model = (copyZ(&h.model, opts.model) catch return -5) orelse "gpt-6.2-sol";
+    const effort = (copyZ(&h.effort, opts.reasoning_effort) catch return -5) orelse "low";
     h.rt = rtm.Runtime.create(gpa, .{
-        .model = copyZ(&h.model, opts.model) orelse "gpt-6.2-sol",
-        .reasoning_effort = copyZ(&h.effort, opts.reasoning_effort) orelse "low",
+        .model = model,
+        .reasoning_effort = effort,
         .max_width = if (opts.max_width == 0) 1280 else opts.max_width,
         .api_key = key,
-        .confirm = switch (opts.confirm_mode) {
-            1 => .ui,
-            2 => .deny,
-            else => .dialog,
-        },
+        .confirm = confirm,
         .max_steps = if (opts.max_steps == 0) 60 else opts.max_steps,
         .simulate = opts.flags & OptFlag.simulate != 0,
         .force_http = opts.flags & OptFlag.force_http != 0,
         .takeover = opts.flags & OptFlag.no_takeover == 0,
-    }) catch {
-        gpa.destroy(h);
-        return -4;
-    };
+    }) catch return -4;
     o.* = h;
     return 0;
 }
@@ -106,12 +108,12 @@ export fn odr_destroy(h: ?*Handle) void {
     gpa.destroy(x);
 }
 
-/// mode: 0 auto (local command, correction or task), 1 new model task, 2 local command only; -3 unknown mode.
+/// mode: 0 auto (local command, correction or task), 1 new model task, 2 local command only; -3 unknown mode; -4 rejected.
 export fn odr_submit(h: ?*Handle, text: ?[*]const u8, len: usize, mode: u32) i32 {
     const x = h orelse return -1;
     const p = text orelse return -1;
-    x.rt.submit(p[0..len], submitMode(mode) orelse return -3);
-    return 0;
+    const r = x.rt.submitWithResult(p[0..len], submitMode(mode) orelse return -3);
+    return if (r.status == .accepted) 0 else -4;
 }
 
 /// Immediate: the generation bump is visible to the input thread when this returns.
@@ -135,7 +137,7 @@ export fn odr_safety_answer(h: ?*Handle, approved: u32) void {
 export fn odr_next_event(h: ?*Handle, timeout_ms: i32, out: ?*Event) i32 {
     const x = h orelse return 0;
     const o = out orelse return 0;
-    const deadline: u64 = if (timeout_ms < 0) std.math.maxInt(u64) else sync.now() + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    const deadline: u64 = if (timeout_ms < 0) std.math.maxInt(u64) else sync.now() +| @as(u64, @intCast(timeout_ms)) *| std.time.ns_per_ms;
     var ev: rtm.Event = undefined;
     if (!x.rt.nextEvent(deadline, &ev)) return 0;
     o.kind = @backingInt(ev.kind);
@@ -160,7 +162,7 @@ export fn odr_has_api_key(h: ?*Handle) u32 {
 export fn odr_status_json(h: ?*Handle, buf: ?[*]u8, cap: usize) usize {
     const x = h orelse return 0;
     const b = buf orelse return 0;
-    var tmp: [1024]u8 = undefined;
+    var tmp: [1536]u8 = undefined;
     const s = rpc.statusText(x.rt, &tmp);
     if (s.len > cap) return 0;
     @memcpy(b[0..s.len], s);
@@ -412,33 +414,20 @@ export fn odr_next_event_v2(h: ?*Handle, timeout_ms: i32, out: ?*EventV2) i32 {
     const x = h orelse return 0;
     const o = out orelse return 0;
     if (o.struct_size < @sizeOf(EventV2) or o.abi_version != odr_abi_version) return -2;
-    const deadline: u64 = if (timeout_ms < 0) std.math.maxInt(u64) else sync.now() + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    const deadline: u64 = if (timeout_ms < 0) std.math.maxInt(u64) else sync.now() +| @as(u64, @intCast(timeout_ms)) *| std.time.ns_per_ms;
     var ev: rtm.Event = undefined;
     if (!x.rt.nextEvent(deadline, &ev)) return 0;
-    o.kind = @backingInt(ev.kind);
-    o.len = ev.len;
-    o.id = ev.id;
-    o.t_ns = ev.t_ns;
-    o.task_id = ev.task_id;
-    o.op_id = ev.op_id;
-    o.revision = ev.revision;
-    o.gen = ev.gen;
-    o.outcome = ev.outcome;
+    o.* = .{ .kind = @backingInt(ev.kind), .len = ev.len, .id = ev.id, .t_ns = ev.t_ns, .task_id = ev.task_id, .op_id = ev.op_id, .revision = ev.revision, .gen = ev.gen, .outcome = ev.outcome };
     @memcpy(o.text[0..ev.len], ev.text[0..ev.len]);
     return 1;
 }
 
 comptime {
-    // Machine-verified agreement with include/moonwake.h
-    std.debug.assert(@sizeOf(AdmitResultC) == 32);
-    std.debug.assert(@offsetOf(AdmitResultC, "task_id") == 16);
-    std.debug.assert(@sizeOf(LifecycleSnapshotC) == 864);
-    std.debug.assert(@offsetOf(LifecycleSnapshotC, "capabilities") == 44);
-    std.debug.assert(@offsetOf(LifecycleSnapshotC, "summary") == 96);
-    std.debug.assert(@offsetOf(LifecycleSnapshotC, "confirm_text") == 352);
-    std.debug.assert(@sizeOf(EventV2) == 1088);
-    std.debug.assert(@offsetOf(EventV2, "task_id") == 32);
-    std.debug.assert(@offsetOf(EventV2, "text") == 64);
-    // The core's C ABI is part of this library too (one engine implementation).
+    const assert = std.debug.assert;
+    assert(@sizeOf(Options) == 48 and @offsetOf(Options, "model") == 24 and @offsetOf(Options, "api_key") == 40);
+    assert(@sizeOf(Event) == 1048 and @offsetOf(Event, "id") == 8 and @offsetOf(Event, "text") == 24);
+    assert(@sizeOf(AdmitResultC) == 32 and @offsetOf(AdmitResultC, "task_id") == 16 and @offsetOf(AdmitResultC, "revision") == 24);
+    assert(@sizeOf(LifecycleSnapshotC) == 864 and @offsetOf(LifecycleSnapshotC, "task_id") == 8 and @offsetOf(LifecycleSnapshotC, "capabilities") == 44 and @offsetOf(LifecycleSnapshotC, "confirm_id") == 48 and @offsetOf(LifecycleSnapshotC, "summary") == 96 and @offsetOf(LifecycleSnapshotC, "confirm_text") == 352);
+    assert(@sizeOf(EventV2) == 1088 and @offsetOf(EventV2, "task_id") == 32 and @offsetOf(EventV2, "gen") == 56 and @offsetOf(EventV2, "outcome") == 60 and @offsetOf(EventV2, "text") == 64);
     _ = moonwake;
 }

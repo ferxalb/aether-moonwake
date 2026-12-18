@@ -133,13 +133,14 @@ int odl_bg_key(odl_x11 *c, uint64_t win_id, uint32_t keysym, uint32_t mods) {
 }
 
 void odl_fg_move(odl_x11 *c, int32_t x, int32_t y) {
-    if (!c || !c->dpy) return;
+    if (!c || !c->dpy || !c->has_xtest) return;
     XTestFakeMotionEvent(c->dpy, c->screen, x, y, CurrentTime);
     XFlush(c->dpy);
 }
 
 void odl_fg_click(odl_x11 *c, int32_t x, int32_t y, uint32_t button, uint32_t count) {
-    if (!c || !c->dpy) return;
+    if (!c || !c->dpy || !c->has_xtest) return;
+    if (count > 4) count = 4;
     unsigned int xbtn = x11_button(button);
     XTestFakeMotionEvent(c->dpy, c->screen, x, y, CurrentTime);
     for (uint32_t i = 0; i < count; i++) {
@@ -150,7 +151,7 @@ void odl_fg_click(odl_x11 *c, int32_t x, int32_t y, uint32_t button, uint32_t co
 }
 
 void odl_fg_scroll(odl_x11 *c, int32_t x, int32_t y, int32_t dx, int32_t dy) {
-    if (!c || !c->dpy) return;
+    if (!c || !c->dpy || !c->has_xtest) return;
     int ticks = (dy != 0) ? scroll_ticks(dy) : scroll_ticks(dx);
     if (ticks == 0) return;
     unsigned int xbtn = scroll_button(dx, dy);
@@ -163,7 +164,7 @@ void odl_fg_scroll(odl_x11 *c, int32_t x, int32_t y, int32_t dx, int32_t dy) {
 }
 
 void odl_fg_key(odl_x11 *c, uint32_t keysym, uint32_t mods) {
-    if (!c || !c->dpy) return;
+    if (!c || !c->dpy || !c->has_xtest) return;
     KeyCode kc = 0;
     int auto_shift = keysym_needs_shift(c->dpy, (KeySym)keysym, &kc);
     if (kc == 0) return;
@@ -185,5 +186,11 @@ void odl_fg_key(odl_x11 *c, uint32_t keysym, uint32_t mods) {
     if (use_alt) XTestFakeKeyEvent(c->dpy, alt, False, CurrentTime);
     if (use_ctrl) XTestFakeKeyEvent(c->dpy, ctrl, False, CurrentTime);
     if (use_shift) XTestFakeKeyEvent(c->dpy, shift, False, CurrentTime);
+    XFlush(c->dpy);
+}
+
+void odl_fg_button(odl_x11 *c, uint32_t button, int down) {
+    if (!c || !c->dpy || !c->has_xtest) return;
+    XTestFakeButtonEvent(c->dpy, x11_button(button), down ? True : False, CurrentTime);
     XFlush(c->dpy);
 }

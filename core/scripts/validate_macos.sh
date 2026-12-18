@@ -14,14 +14,16 @@ sh scripts/check_fmt.sh
 sh scripts/check_file_lines.sh
 zig build check-linux
 
-echo "--- 1. Core unit tests + C ABI consumer test ---"
+echo "--- 1. Core unit tests + C ABI consumer test (Debug) ---"
 zig build test
 
 echo "--- 2. Build macOS CLI and libmoonwake.a (ReleaseSafe) ---"
 zig build -Doptimize=ReleaseSafe
 
-echo "--- 3. Runtime unit tests (macOS) ---"
-zig build test-runtime
+echo "--- 3. Core, runtime & WebSocket tests (ReleaseSafe) ---"
+zig build test -Doptimize=ReleaseSafe
+zig build test-runtime -Doptimize=ReleaseSafe
+zig build test-ws -Doptimize=ReleaseSafe
 
 echo "--- 4. Binary size & CLI smoke ---"
 ls -lh zig-out/bin/moonwake zig-out/lib/libmoonwake_core.a zig-out/lib/libmoonwake.a
@@ -42,11 +44,12 @@ fi
 if command -v llvm-nm >/dev/null 2>&1; then
     sh scripts/check_symbols.sh "$(command -v zig)" .zig-cache/symcheck
 else
-    echo "skipping check_symbols.sh (llvm-nm not on PATH)"
+    echo "FAIL: llvm-nm not found; cannot verify core symbol hygiene" >&2
+    exit 1
 fi
 
 echo "--- 8. Live desktop map from the window server (no permission needed) ---"
-BIN=./zig-out/bin/moonwake
+BIN="$ROOT_DIR/zig-out/bin/moonwake"
 # A private service socket: never talk to an already running service built from other sources.
 SVC_DIR=$(mktemp -d)
 export TMPDIR="$SVC_DIR"
@@ -78,6 +81,11 @@ case "$caps" in
 esac
 
 echo "--- 9. MCP over stdio ---"
-MOONWAKE="$BIN" sh ../examples/mcp/smoke.sh | grep -c '"result"' | sed 's/^/MCP results: /'
+mcp_count=$(MOONWAKE="$BIN" sh ../examples/mcp/smoke.sh | grep -c '"result"' || true)
+echo "MCP results: $mcp_count"
+if [ "$mcp_count" -lt 4 ]; then
+    echo "FAIL: expected at least 4 MCP results, got $mcp_count"
+    exit 1
+fi
 
 echo "MACOS_VALIDATION: COMPLETE"

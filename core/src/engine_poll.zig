@@ -117,7 +117,11 @@ pub fn pollInto(e: *Engine, out: []Command, n: *u32, deadline: *u64) bool {
                 a.sent += chunk;
                 a.committed = true;
                 a.state = .awaiting_result;
-                if (a.p.kind == abi.ActionKind.ax_press) a.ax_ticket = e.self_press.ticket(e.store.get(a.p.target), e.gen);
+                if (a.p.kind == abi.ActionKind.ax_press) {
+                    e.ax_order +%= 1;
+                    if (e.ax_order == 0) e.ax_order = 1;
+                    a.ax_ticket = e.self_press.ticketAt(e.store.get(a.p.target), e.gen, e.ax_order);
+                }
                 a.deadline = e.now +| e.cfg.action_timeout_ns;
                 e.stats.actions_posted += 1;
                 e.last_post = @max(e.now, 1);
@@ -213,6 +217,7 @@ pub fn timeouts(e: *Engine, deadline: *u64) void {
         if ((a.state == .awaiting_result or a.state == .awaiting_confirm) and e.now >= a.deadline) {
             e.reject(a.p.action_id, if (a.state == .awaiting_confirm) abi.RejectReason.denied else abi.RejectReason.timeout);
             e.popAction();
+            if (e.act_len == 0) e.cursor.setIdle(e.gen);
         }
     }
     var i: u32 = 0;
@@ -275,10 +280,12 @@ pub fn refill(e: *Engine) void {
 }
 
 pub fn tokensFor(e: *const Engine, r: Rect) u32 {
-    const p = e.cfg.patch_px;
-    const w: u32 = @intCast(@max(r.w, 0));
-    const h: u32 = @intCast(@max(r.h, 0));
-    return ((w + p - 1) / p) * ((h + p - 1) / p);
+    const p: u64 = e.cfg.patch_px;
+    const w: u64 = @intCast(@max(r.w, 0));
+    const h: u64 = @intCast(@max(r.h, 0));
+    const tw = (w +| (p - 1)) / p;
+    const th = (h +| (p - 1)) / p;
+    return @intCast(@min(tw *| th, std.math.maxInt(u32)));
 }
 
 pub fn keyframeTokens(e: *const Engine) u32 {

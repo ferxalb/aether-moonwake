@@ -54,11 +54,12 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     cfg.capture_idle_ns = 0; // no capture while the model thinks: the pre-action pixel check covers freshness
     cfg.capture_active_ns = 33 * std.time.ns_per_ms;
     cfg.effect_timeout_ns = 1200 * std.time.ns_per_ms;
-    cfg.confirm_timeout_ns = @intFromFloat((opts.confirm_timeout_s + 5) * std.time.ns_per_s);
+    const cts: f64 = if (std.math.isFinite(opts.confirm_timeout_s)) std.math.clamp(opts.confirm_timeout_s, 1.0, 3600.0) else 30.0;
+    cfg.confirm_timeout_ns = @intFromFloat((cts + 5.0) * @as(f64, @floatFromInt(std.time.ns_per_s)));
     cfg.action_timeout_ns = 4 * std.time.ns_per_s;
     const size = moonwake.moonwake_memory_size(&cfg);
     if (size == 0) return error.InvalidConfig;
-    // Until `rt` owns them (and `destroy` frees them), the engine and desk blocks are released here on failure.
+    // Until `rt` owns them (and `destroy` frees them), every allocation is released by its own errdefer.
     var initialized = false;
     const mem = try gpa.alignedAlloc(u8, .@"64", size);
     errdefer if (!initialized) gpa.free(mem);
@@ -75,8 +76,45 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     const dsess = moonwake.deskapi.Session.create(dcfg, dmem, null) catch return error.InvalidConfig;
     const rt = try gpa.create(Runtime);
     errdefer if (!initialized) gpa.destroy(rt);
+
+    var cap = try mac.Capturer.init(gpa, display);
+    errdefer if (!initialized) cap.deinit(gpa);
     const frame_bytes = @as(usize, display.model_w) * display.model_h * 4;
     const tiles = ((display.model_w + 15) / 16) * ((display.model_h + 15) / 16);
+    const obs_frame = try gpa.alignedAlloc(u8, .@"64", frame_bytes);
+    errdefer if (!initialized) gpa.free(obs_frame);
+    @memset(obs_frame, 0);
+    const obs_jpeg = try gpa.alloc(u8, 4 * 1024 * 1024);
+    errdefer if (!initialized) gpa.free(obs_jpeg);
+    const shot_jpeg = try gpa.alloc(u8, 4 * 1024 * 1024);
+    errdefer if (!initialized) gpa.free(shot_jpeg);
+    const dirty = try gpa.alloc(u8, tiles);
+    errdefer if (!initialized) gpa.free(dirty);
+    var ax = try mac.Ax.init(gpa, 1024);
+    errdefer if (!initialized) {
+        if (@hasDecl(mac.Ax, "deinit")) ax.deinit();
+        if (@hasField(mac.Ax, "tmp")) gpa.free(ax.tmp);
+        gpa.free(ax.nodes);
+    };
+    const ax0 = try gpa.alloc(AxCopy.Node, 1024);
+    errdefer if (!initialized) gpa.free(ax0);
+    const ax1 = try gpa.alloc(AxCopy.Node, 1024);
+    errdefer if (!initialized) gpa.free(ax1);
+    const ax2 = try gpa.alloc(AxCopy.Node, 1024);
+    errdefer if (!initialized) gpa.free(ax2);
+    const rb0 = try gpa.alloc(u8, 8 * 1024 * 1024);
+    errdefer if (!initialized) gpa.free(rb0);
+    const rb1 = try gpa.alloc(u8, 8 * 1024 * 1024);
+    errdefer if (!initialized) gpa.free(rb1);
+    const lb0 = try gpa.alloc(u8, 2 * 1024 * 1024);
+    errdefer if (!initialized) gpa.free(lb0);
+    const lb1 = try gpa.alloc(u8, 2 * 1024 * 1024);
+    errdefer if (!initialized) gpa.free(lb1);
+    const lb2 = try gpa.alloc(u8, 1024 * 1024);
+    errdefer if (!initialized) gpa.free(lb2);
+    const lb3 = try gpa.alloc(u8, 1024 * 1024);
+    errdefer if (!initialized) gpa.free(lb3);
+    const input = mac.Input.init();
     rt.* = .{
         .gpa = gpa,
         .opts = opts,
@@ -86,14 +124,16 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
         .desk_mem = dmem,
         .desk_s = dsess,
         .tap = .{ .on_input = Runtime.onTapInput, .ctx = rt }, // valid (and stopped) before any unwind can call destroy
-        .cap = try mac.Capturer.init(gpa, display),
-        .obs_frame = try gpa.alignedAlloc(u8, .@"64", frame_bytes),
-        .obs_jpeg = try gpa.alloc(u8, 4 * 1024 * 1024),
-        .dirty = try gpa.alloc(u8, tiles),
-        .ax = try mac.Ax.init(gpa, 1024),
-        .ax_copy = .{ .{ .nodes = try gpa.alloc(AxCopy.Node, 1024) }, .{ .nodes = try gpa.alloc(AxCopy.Node, 1024) } },
-        .input = mac.Input.init(),
-        .req_bufs = .{ try gpa.alloc(u8, 8 * 1024 * 1024), try gpa.alloc(u8, 8 * 1024 * 1024) },
+        .cap = cap,
+        .obs_frame = obs_frame,
+        .obs_jpeg = obs_jpeg,
+        .shot_jpeg = shot_jpeg,
+        .dirty = dirty,
+        .ax = ax,
+        .ax_copy = .{ .{ .nodes = ax0 }, .{ .nodes = ax1 }, .{ .nodes = ax2 } },
+        .input = input,
+        .req_bufs = .{ rb0, rb1 },
+        .link_bufs = .{ lb0, lb1, lb2, lb3 },
     };
     // From here every later failure (including a thread that cannot be spawned) unwinds through destroy(), which
     // joins only the workers that did start and frees everything created so far.
@@ -107,6 +147,7 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     if (opts.api_key) |k| rt.setApiKey(k);
     rt.buildInstructions();
     rt.net.init(gpa, opts.environ);
+    rt.net_initialized = true;
     if (opts.env_map) |m| rt.net.initProxies(m);
     rt.link_wake = try sync.WakePipe.init();
 
@@ -138,7 +179,7 @@ pub fn destroy(rt: *Runtime) void {
     rt.inbox.close();
     rt.mon.wake();
     rt.cap_mutex.lock();
-    rt.cap_cond.signal();
+    rt.cap_cond.broadcast();
     rt.cap_mutex.unlock();
     // Close admission on every worker queue instead of pushing a quit token: a saturated queue would reject the
     // token and leave its consumer blocked forever. A closed queue refuses new work, lets the consumer drain what is
@@ -155,6 +196,8 @@ pub fn destroy(rt: *Runtime) void {
     rt.link_wake.close();
     rt.mon.close();
     if (@hasDecl(mac.Ax, "deinit")) rt.ax.deinit(); // AX worker (threads[2]) has been joined above
+    if (@hasDecl(mac.Input, "deinit")) rt.input.deinit();
+    if (rt.net_initialized) rt.net.deinit();
     rt.ax_ids.deinit(rt.gpa);
     rt.ax_seen.deinit(rt.gpa);
     rt.ev_mutex.lock();
@@ -172,8 +215,10 @@ fn release(rt: *Runtime) void {
     gpa.free(rt.ax.nodes);
     for (rt.ax_copy) |c| gpa.free(c.nodes);
     for (rt.req_bufs) |b| gpa.free(b);
+    for (rt.link_bufs) |b| gpa.free(b);
     gpa.free(rt.obs_frame);
     gpa.free(rt.obs_jpeg);
+    gpa.free(rt.shot_jpeg);
     gpa.free(rt.dirty);
     gpa.free(rt.desk_mem);
     gpa.free(rt.engine_mem);
@@ -182,12 +227,23 @@ fn release(rt: *Runtime) void {
 
 pub fn setApiKey(rt: *Runtime, k: []const u8) void {
     const t = std.mem.trim(u8, k, " \t\r\n");
+    rt.key_mu.lock();
+    defer rt.key_mu.unlock();
     const n = @min(t.len, rt.key_buf.len);
     @memcpy(rt.key_buf[0..n], t[0..n]);
     rt.key_len = n;
 }
 
-pub fn hasApiKey(rt: *const Runtime) bool {
+pub fn copyApiKey(rt: *Runtime, out: *[256]u8) []const u8 {
+    rt.key_mu.lock();
+    defer rt.key_mu.unlock();
+    @memcpy(out[0..rt.key_len], rt.key_buf[0..rt.key_len]);
+    return out[0..rt.key_len];
+}
+
+pub fn hasApiKey(rt: *Runtime) bool {
+    rt.key_mu.lock();
+    defer rt.key_mu.unlock();
     return rt.key_len > 0;
 }
 

@@ -10,7 +10,9 @@ pub fn now() u64 {
 
 pub fn sleepNs(ns: u64) void {
     var ts: c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
-    while (c.nanosleep(&ts, &ts) != 0) {}
+    while (c.nanosleep(&ts, &ts) != 0) {
+        if (c._errno().* != @backingInt(c.E.INTR)) return;
+    }
 }
 
 pub const Mutex = struct {
@@ -112,17 +114,20 @@ pub fn Queue(comptime T: type, comptime cap: usize) type {
     };
 }
 
-/// Dual-lane bounded inbox: critical control transitions (`pushControl`) are never starved or dropped
-/// by high-frequency data messages (`push` / `pushData`), and `pop` always drains control before data.
+/// Dual-lane bounded inbox: critical control transitions (`pushControl`) are prioritized over high-frequency data
+/// messages (`push`), while periodic fairness yields 1 data item after 16 consecutive control pops so sustained
+/// control traffic cannot permanently starve worker completions.
 pub fn PriorityInbox(comptime T: type, comptime ctrl_cap: usize, comptime data_cap: usize) type {
     return struct {
         const Self = @This();
+        const max_ctrl_streak: u8 = 16;
         ctrl: [ctrl_cap]T = undefined,
         ctrl_head: usize = 0,
         ctrl_len: usize = 0,
         data: [data_cap]T = undefined,
         data_head: usize = 0,
         data_len: usize = 0,
+        ctrl_streak: u8 = 0,
         mutex: Mutex = .{},
         cond: Cond = .{},
         closed: bool = false,
@@ -132,7 +137,8 @@ pub fn PriorityInbox(comptime T: type, comptime ctrl_cap: usize, comptime data_c
         pub fn pushControl(q: *Self, item: T) bool {
             q.mutex.lock();
             defer q.mutex.unlock();
-            if (q.closed or q.ctrl_len == ctrl_cap) {
+            if (q.closed) return false;
+            if (q.ctrl_len == ctrl_cap) {
                 q.ctrl_dropped += 1;
                 return false;
             }
@@ -145,7 +151,8 @@ pub fn PriorityInbox(comptime T: type, comptime ctrl_cap: usize, comptime data_c
         pub fn push(q: *Self, item: T) bool {
             q.mutex.lock();
             defer q.mutex.unlock();
-            if (q.closed or q.data_len == data_cap) {
+            if (q.closed) return false;
+            if (q.data_len == data_cap) {
                 q.data_dropped += 1;
                 return false;
             }
@@ -166,16 +173,19 @@ pub fn PriorityInbox(comptime T: type, comptime ctrl_cap: usize, comptime data_c
                     q.cond.waitUntil(&q.mutex, deadline_ns);
                 }
             }
-            if (q.ctrl_len > 0) {
+            const take_data = q.data_len > 0 and (q.ctrl_len == 0 or q.ctrl_streak >= max_ctrl_streak);
+            if (!take_data and q.ctrl_len > 0) {
                 const it = q.ctrl[q.ctrl_head];
                 q.ctrl_head = (q.ctrl_head + 1) % ctrl_cap;
                 q.ctrl_len -= 1;
+                q.ctrl_streak +|= 1;
                 return it;
             }
             if (q.data_len > 0) {
                 const it = q.data[q.data_head];
                 q.data_head = (q.data_head + 1) % data_cap;
                 q.data_len -= 1;
+                q.ctrl_streak = 0;
                 return it;
             }
             return null;
@@ -204,7 +214,9 @@ pub const WakePipe = struct {
         if (c.pipe(&fds) != 0) return error.PipeFailed;
         for (fds) |fd| {
             const fl = c.fcntl(fd, c.F.GETFL);
-            _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+            if (fl >= 0) _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+            const fdf = c.fcntl(fd, c.F.GETFD);
+            if (fdf >= 0) _ = c.fcntl(fd, c.F.SETFD, fdf | c.FD_CLOEXEC);
         }
         return .{ .r = fds[0], .w = fds[1] };
     }

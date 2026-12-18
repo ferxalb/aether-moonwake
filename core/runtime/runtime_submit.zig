@@ -95,9 +95,15 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         rt.emit(.warning, 0, "Accessibility permission is not granted: input and accessibility will fail. Run: moonwake doctor");
     }
     if (!escalated and rt.agent.active() and mode != .task) {
-        // Live correction: flush queued actions with a generation bump, keep the task and conversation.
-        const ev: abi.Event = .{ .kind = abi.Ev.correction, .u = .{ .correction = .{ .mode = 0, .text = .{ .ptr = text.ptr, .len = @intCast(@min(text.len, 256)) } } } };
+        // Re-apply any Stop recorded after onSubmit entered so a late correction never joins a stopped task.
+        applyStopEpoch(rt, now);
+        if (rt.stopCovers(reserved_task_id)) return rt.settleCovered(reserved_task_id);
+        if (!rt.agent.active()) return rt.startModel(text, mode, reserved_task_id, false);
+        const kept = @import("runtime_results.zig").utf8Prefix(text, 256);
+        const corr_mode: u32 = if (rt.tracker.phase == .paused) 1 else 0;
+        const ev: abi.Event = .{ .kind = abi.Ev.correction, .u = .{ .correction = .{ .mode = corr_mode, .text = .{ .ptr = kept.ptr, .len = @intCast(kept.len) } } } };
         rt.feedOne(ev);
+        rt.ui_confirm_pending = 0;
         rt.cancelPreflight();
         // The abandoned provider request owned any outstanding function operation: its late result must never
         // enter the corrected turn.

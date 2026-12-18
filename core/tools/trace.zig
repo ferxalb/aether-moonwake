@@ -51,6 +51,7 @@ pub const Recorder = struct {
                     z.u.ax.value.ptr = if (ev.u.ax.value.ptr != null) @ptrFromInt(1) else null;
                 },
                 abi.Ev.action_propose => z.u.propose.text.ptr = if (ev.u.propose.text.ptr != null) @ptrFromInt(1) else null,
+                abi.Ev.correction => z.u.correction.text.ptr = if (ev.u.correction.text.ptr != null) @ptrFromInt(1) else null,
                 else => {},
             }
             try r.buf.appendSlice(r.gpa, std.mem.asBytes(&z));
@@ -64,6 +65,7 @@ pub const Recorder = struct {
                     try r.buf.appendSlice(r.gpa, ev.u.ax.value.slice());
                 },
                 abi.Ev.action_propose => try r.buf.appendSlice(r.gpa, ev.u.propose.text.slice()),
+                abi.Ev.correction => try r.buf.appendSlice(r.gpa, ev.u.correction.text.slice()),
                 else => {},
             }
         }
@@ -104,6 +106,7 @@ pub const Hasher = struct {
             abi.Cmd.reject, abi.Cmd.action_done => canon.u.reject = z.u.reject,
             abi.Cmd.set_capture => canon.u.capture = z.u.capture,
             abi.Cmd.gen_changed => canon.u.gen = z.u.gen,
+            abi.Cmd.cursor_update => canon.u.cursor = z.u.cursor,
             else => {},
         }
         s.h.update(std.mem.asBytes(&canon));
@@ -154,6 +157,7 @@ pub fn replay(gpa: std.mem.Allocator, data: []const u8) !ReplayResult {
             tag_feed => {
                 const now = try r.int(u64);
                 const n = try r.int(u32);
+                if (n > 65536) return error.BadCount;
                 evs.clearRetainingCapacity();
                 _ = arena_state.reset(.retain_capacity);
                 const arena = arena_state.allocator();
@@ -176,6 +180,9 @@ pub fn replay(gpa: std.mem.Allocator, data: []const u8) !ReplayResult {
                         abi.Ev.action_propose => if (ev.u.propose.text.ptr != null) {
                             ev.u.propose.text.ptr = (try r.take(ev.u.propose.text.len)).ptr;
                         },
+                        abi.Ev.correction => if (ev.u.correction.text.ptr != null) {
+                            ev.u.correction.text.ptr = (try r.take(ev.u.correction.text.len)).ptr;
+                        },
                         else => {},
                     }
                     try evs.append(gpa, ev);
@@ -187,6 +194,7 @@ pub fn replay(gpa: std.mem.Allocator, data: []const u8) !ReplayResult {
             tag_poll => {
                 const now = try r.int(u64);
                 const cap = try r.int(u32);
+                if (cap > 65536) return error.BadCap;
                 try out.resize(gpa, cap);
                 var dl: u64 = 0;
                 const n = moonwake.moonwake_poll(e, now, out.items.ptr, cap, &dl);

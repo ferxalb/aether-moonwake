@@ -179,9 +179,9 @@ pub const Msg = struct {
     };
 
     pub fn setText(m: *Msg, s: []const u8) void {
-        const n = @min(s.len, text_cap);
-        @memcpy(m.text[0..n], s[0..n]);
-        m.len = @intCast(n);
+        const kept = @import("runtime_results.zig").utf8Prefix(s, text_cap);
+        @memcpy(m.text[0..kept.len], kept);
+        m.len = @intCast(kept.len);
     }
     pub fn textSlice(m: *const Msg) []const u8 {
         return m.text[0..m.len];

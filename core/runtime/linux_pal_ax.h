@@ -25,6 +25,7 @@ typedef struct {
     int ox, oy;
     AtspiEventListener *listener;
     int events_registered;
+    uint32_t events_registered_mask;
     uint32_t ev_count;
     uint32_t ev_flags; /* ODL_AX_EV_* */
     int32_t ev_last_pid;

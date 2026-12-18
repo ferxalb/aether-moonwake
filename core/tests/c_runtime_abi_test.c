@@ -25,6 +25,12 @@ _Static_assert(offsetof(odr_event_v2, task_id) == 32, "event_v2.task_id");
 _Static_assert(offsetof(odr_event_v2, gen) == 56, "event_v2.gen");
 _Static_assert(offsetof(odr_event_v2, outcome) == 60, "event_v2.outcome");
 _Static_assert(offsetof(odr_event_v2, text) == 64, "event_v2.text");
+_Static_assert(sizeof(odr_options) == 48, "odr_options size");
+_Static_assert(offsetof(odr_options, model) == 24, "odr_options.model");
+_Static_assert(offsetof(odr_options, api_key) == 40, "odr_options.api_key");
+_Static_assert(sizeof(odr_event) == 1048, "odr_event size");
+_Static_assert(offsetof(odr_event, id) == 8, "odr_event.id");
+_Static_assert(offsetof(odr_event, text) == 24, "odr_event.text");
 
 /* Real-time producer for the voice teardown race: pushes until told to stop, whatever the voice state. */
 static volatile int g_push_run = 1;

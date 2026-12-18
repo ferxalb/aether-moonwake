@@ -40,6 +40,8 @@ static int find_x11_window(
 ) {
     *out_xwin = 0;
     if (!a->xd) {
+        XInitThreads();
+        XSetErrorHandler(odl_x11_ignore_errors);
         a->xd = XOpenDisplay(NULL);
         if (!a->xd) return 0;
     }
@@ -52,6 +54,7 @@ static int find_x11_window(
     if (list == None) return 0;
     Atom type = None; int fmt = 0; unsigned long n = 0, left = 0; unsigned char *data = NULL;
     if (XGetWindowProperty(d, root, list, 0, ODL_MAX_CLIENT_LIST, False, XA_WINDOW, &type, &fmt, &n, &left, &data) != Success || !data) return 0;
+    if (type != XA_WINDOW || fmt != 32) { XFree(data); return 0; }
     Window *ws = (Window *)data;
     int found = 0, best = -1;
     for (unsigned long i = 0; i < n; i++) {

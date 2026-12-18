@@ -13,9 +13,19 @@ const hub_linux = @import("linux.zig");
 const echo = hub_linux.echo;
 const Point = hub_linux.Point;
 
-/// Record a synthetic pointer post so the takeover monitor does not mistake it for the user.
+pub fn safeCoord(v: f64) i32 {
+    if (!std.math.isFinite(v)) return 0;
+    return @intFromFloat(std.math.clamp(v, -32768.0, 32767.0));
+}
+
+/// Record a synthetic pointer move/scroll post so the takeover monitor does not mistake it for the user.
 pub fn noteEcho(p: Point) void {
-    echo.global.notePointer(@intFromFloat(p.x), @intFromFloat(p.y), sync.now());
+    echo.global.notePointer(safeCoord(p.x), safeCoord(p.y), sync.now());
+}
+
+/// Record a synthetic click post so click echo suppression never hides a human click after a move.
+pub fn noteClickEcho(p: Point) void {
+    echo.global.noteClick(safeCoord(p.x), safeCoord(p.y), sync.now());
 }
 
 /// True when every byte of `text` maps to an X11 keysym (printable ASCII, Return, Tab, BackSpace, Escape).

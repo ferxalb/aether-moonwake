@@ -47,27 +47,31 @@ pub const Result = struct {
 pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Writer, img_buf: []u8, progress: anytype) bool {
     var tb: [4096]u8 = undefined;
     if (std.mem.eql(u8, name, "moonwake_task")) {
-        const instr = json.str(json.get(args, "instruction") orelse "\"\"", &tb) orelse "";
+        const raw_instr = json.get(args, "instruction") orelse "\"\"";
+        const instr = json.str(raw_instr, &tb) orelse return textResult(w, "instruction invalid or too long (max 4096 bytes)", true);
         if (instr.len == 0) return textResult(w, "instruction is required", true);
-        const wait_s: i64 = if (json.get(args, "wait_seconds")) |v| (json.int(v) orelse 300) else 300;
+        const wait_raw: i64 = if (json.get(args, "wait_seconds")) |v| (json.int(v) orelse 300) else 300;
+        const wait_s: u64 = @intCast(std.math.clamp(wait_raw, 1, 86400));
         const new_task = if (json.get(args, "new_task")) |v| (json.boolean(v) orelse false) else false;
         drain(rt);
         // A running task is corrected (auto); otherwise the instruction always goes to the model, even when it
         // happens to parse as a local command ("type hello" is a goal here, not a keystroke request).
         const mode: rtm.SubmitMode = if (new_task or !rt.busy()) .task else .auto;
-        const admit = rt.submitWithResult(instr, mode);
-        if (admit.status != .accepted) return textResult(w, "task rejected (runtime busy or not running)", true);
-        return waitFinished(rt, @intCast(@max(wait_s, 1)), w, progress, admit.task_id);
+        const sub = rt.submitWithResultPinned(instr, mode);
+        if (sub.admit.status != .accepted) return textResult(w, "task rejected (runtime busy or not running)", true);
+        return waitFinishedPinned(rt, wait_s, w, progress, sub.admit.task_id, sub.pinned);
     }
     if (std.mem.eql(u8, name, "moonwake_local")) {
-        const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
+        const raw_cmd = json.get(args, "command") orelse "\"\"";
+        const cmd = json.str(raw_cmd, &tb) orelse return textResult(w, "command invalid or too long (max 4096 bytes)", true);
         drain(rt);
-        const admit = rt.submitWithResult(cmd, .local);
-        if (admit.status != .accepted) return textResult(w, "command rejected", true);
-        return waitFinished(rt, 10, w, progress, admit.task_id);
+        const sub = rt.submitWithResultPinned(cmd, .local);
+        if (sub.admit.status != .accepted) return textResult(w, "command rejected", true);
+        return waitFinishedPinned(rt, 10, w, progress, sub.admit.task_id, sub.pinned);
     }
     if (std.mem.eql(u8, name, "moonwake_desk")) {
-        const cmd = json.str(json.get(args, "command") orelse "\"\"", &tb) orelse "";
+        const raw_cmd = json.get(args, "command") orelse "\"\"";
+        const cmd = json.str(raw_cmd, &tb) orelse return textResult(w, "command invalid or too long (max 4096 bytes)", true);
         const refresh = if (json.get(args, "refresh")) |v| (json.boolean(v) orelse true) else true;
         if (std.mem.startsWith(u8, cmd, "target")) {
             const t = std.mem.trim(u8, cmd[6..], " \t");
@@ -103,8 +107,8 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         return true;
     }
     if (std.mem.eql(u8, name, "moonwake_cancel")) {
-        _ = rt.stopWithResult();
-        return textResult(w, "cancelled", false);
+        const r = rt.stopWithResult();
+        return textResult(w, if (r.status == .accepted) "cancelled" else "not running", r.status != .accepted);
     }
     if (std.mem.eql(u8, name, "moonwake_pause")) {
         const r = rt.pauseWithResult();
@@ -153,7 +157,8 @@ pub fn statusText(rt: *Runtime, buf: []u8) []const u8 {
 
 fn drain(rt: *Runtime) void {
     var ev: rtm.Event = undefined;
-    while (rt.nextEvent(0, &ev)) {}
+    var n: usize = 0;
+    while (n < 256 and rt.nextEvent(0, &ev)) : (n += 1) {}
 }
 
 fn textResult(w: *json.Writer, text: []const u8, is_error: bool) bool {
@@ -168,15 +173,23 @@ fn textResult(w: *json.Writer, text: []const u8, is_error: bool) bool {
 /// it corrected. Every 250 ms, even while unrelated events keep arriving, the bounded result journal is consulted as
 /// well, so a terminal outcome, acknowledgement or correction mapping lost to ring overflow still settles the wait.
 pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, admitted_task_id: u64) bool {
-    const deadline = sync.now() + wait_s * std.time.ns_per_s;
+    const pinned = rt.pinResult(admitted_task_id);
+    return waitFinishedPinned(rt, wait_s, w, progress, admitted_task_id, pinned);
+}
+
+pub fn waitFinishedPinned(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytype, admitted_task_id: u64, pre_pinned: bool) bool {
+    const clamped_s = std.math.clamp(wait_s, 1, 86400);
+    const deadline = sync.now() +| (clamped_s *| std.time.ns_per_s);
     var expected = admitted_task_id;
-    // Pinned while waited on: overflow of the bounded journal can never evict the outcome this call depends on.
-    _ = rt.pinResult(admitted_task_id);
-    defer rt.unpinResult(admitted_task_id);
+    // Only unpin if we actually acquired a refcounted pin (never clobber another waiter's slot on saturation).
+    defer if (pre_pinned) rt.unpinResult(admitted_task_id);
+    // If `pre_pinned` is true, transitive pinning already protects the correction parent inside the journal.
+    // If `pre_pinned` was false (pin table saturated at submit time), try once when rebinding to a parent.
     var pinned_parent: u64 = 0;
     defer if (pinned_parent != 0) rt.unpinResult(pinned_parent);
     var log_buf: [16 * 1024]u8 = undefined;
     var log = json.Writer.init(&log_buf);
+    var log_truncated = false;
     var ok = true;
     var final: [rtm.text_cap]u8 = undefined;
     var final_len: usize = 0;
@@ -184,22 +197,31 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
     var ev: rtm.Event = undefined;
     var next_check = sync.now();
     while (!finished) {
-        if (expected != admitted_task_id and pinned_parent != expected) {
-            if (pinned_parent != 0) rt.unpinResult(pinned_parent);
-            _ = rt.pinResult(expected); // a correction's parent is what the waiter now depends on
-            pinned_parent = expected;
+        if (!pre_pinned and expected != admitted_task_id and pinned_parent != expected) {
+            if (pinned_parent != 0) {
+                rt.unpinResult(pinned_parent);
+                pinned_parent = 0;
+            }
+            if (rt.pinResult(expected)) pinned_parent = expected;
         }
-        if (sync.now() >= next_check) {
-            next_check = sync.now() + 250 * std.time.ns_per_ms;
+        const now = sync.now();
+        if (now >= next_check) {
+            next_check = now +| 250 * std.time.ns_per_ms;
             if (recoverResult(rt, admitted_task_id, &expected, &final, &final_len)) |rok| {
                 ok = rok;
                 finished = true;
                 break;
             }
         }
+        // Check deadline unconditionally so continuous unrelated events cannot livelock past `wait_s`.
+        if (!rt.running.load(.acquire) or now >= deadline) {
+            if (recoverResult(rt, admitted_task_id, &expected, &final, &final_len)) |rok| {
+                ok = rok;
+                finished = true;
+            }
+            break;
+        }
         if (!rt.nextEvent(@min(deadline, next_check), &ev)) {
-            // Last look before leaving: an outcome the journal or snapshot retains must not be reported as
-            // "still running" because the periodic check fell after the deadline.
             if (!rt.running.load(.acquire) or sync.now() >= deadline) {
                 if (recoverResult(rt, admitted_task_id, &expected, &final, &final_len)) |rok| {
                     ok = rok;
@@ -218,17 +240,21 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
                     log.raw(": ");
                     log.raw(t);
                     log.raw("\n");
+                } else {
+                    log_truncated = true;
                 }
             },
             else => {},
         }
-        if (ev.kind == .admitted and ev.id == admitted_task_id and ev.task_id != 0) expected = ev.task_id;
+        if (ev.kind == .admitted and ev.id == admitted_task_id and ev.task_id != 0) {
+            expected = ev.task_id;
+            next_check = 0; // check immediately in case the parent already settled
+        }
         // A local result under the expected id is final too: controls (stop, resume) are acknowledged that way.
         if (ev.task_id == expected and (ev.kind == .finished or ev.kind == .local_result)) {
             final_len = @min(t.len, final.len);
             @memcpy(final[0..final_len], t[0..final_len]);
-            if (ev.kind == .finished and ev.id != @backingInt(moonwake.agent.Outcome.done)) ok = false;
-            if (ev.kind == .local_result and ev.id != 0) ok = false; // local command failed, refused or unverified
+            ok = if (ev.kind == .finished) ev.id == @backingInt(moonwake.agent.Outcome.done) else ev.id == 0;
             finished = true;
             break;
         }
@@ -247,8 +273,9 @@ pub fn waitFinished(rt: *Runtime, wait_s: u64, w: *json.Writer, progress: anytyp
     if (log.len > 0) {
         o.raw("\n--- log ---\n");
         o.raw(log.slice());
+        if (log_truncated) o.raw("...(log truncated)\n");
     }
-    return textResult(w, o.slice(), !(ok and finished)) or (ok and finished);
+    return textResult(w, o.slice(), !(ok and finished));
 }
 
 /// The retained result for the request (following a correction to its parent), else the parent's terminal snapshot.

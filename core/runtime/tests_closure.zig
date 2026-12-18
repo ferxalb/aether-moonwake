@@ -1,0 +1,235 @@
+//! Runtime fault-injection, concurrency, stalled-pipe cancellation and delivery regression tests.
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const sync = @import("sync.zig");
+const io = @import("stdio.zig");
+const press_seq = @import("press_seq.zig");
+const results = @import("runtime_results.zig");
+const rtm = @import("runtime.zig");
+const voice_mod = @import("voice.zig");
+const mac = @import("platform.zig");
+
+const c = std.c;
+
+test "closure: press_seq ignores duplicate record for same slot" {
+    var s: press_seq.Seq = .{};
+    s.begin(&.{ "A", "B" });
+    try testing.expect(!s.record(0, true, null));
+    try testing.expect(!s.record(0, false, "dup")); // ignored: slot 0 already recorded
+    try testing.expectEqual(@as(u8, 1), s.finished);
+    try testing.expectEqual(@as(u8, 1), s.verified);
+    try testing.expect(s.fail_pos == null);
+    try testing.expect(s.record(1, true, null));
+    try testing.expect(s.ok());
+}
+
+test "closure: runtime_results concurrent pin waiters and saturation preserve outcomes" {
+    var j: results.Journal = .{};
+    var mu: sync.Mutex = .{};
+    const Workers = struct {
+        fn run(jp: *results.Journal, mp: *sync.Mutex, id: u64, ok_count: *std.atomic.Value(u32)) void {
+            mp.lock();
+            const got = jp.pin(id);
+            mp.unlock();
+            if (got) {
+                _ = ok_count.fetchAdd(1, .monotonic);
+                sync.sleepNs(2 * std.time.ns_per_ms);
+                mp.lock();
+                jp.unpin(id);
+                mp.unlock();
+            }
+        }
+    };
+    var ok_count: std.atomic.Value(u32) = .init(0);
+    var threads: [20]std.Thread = undefined;
+    // 10 waiters share id 42 (one slot refcounted to 10), 10 waiters claim unique ids 1..10.
+    for (0..10) |i| threads[i] = try std.Thread.spawn(.{}, Workers.run, .{ &j, &mu, 42, &ok_count });
+    for (10..20) |i| threads[i] = try std.Thread.spawn(.{}, Workers.run, .{ &j, &mu, i, &ok_count });
+    for (&threads) |*t| t.join();
+    try testing.expectEqual(@as(u32, 20), ok_count.load(.acquire));
+    for (j.pins) |p| try testing.expectEqual(@as(u32, 0), p.count);
+}
+
+test "closure: stdio writeAll bounds stalled full pipe and cancels promptly on write_stop" {
+    if (builtin.os.tag != .linux) return;
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer {
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+    }
+    // Fill the pipe past Linux default capacity (64 KiB) using non-blocking writes on an ephemeral fd check.
+    var payload: [128 * 1024]u8 = @splat('Z');
+    const prev_bound = io.write_bound_ms;
+    const prev_stop = io.write_stop;
+    defer {
+        io.write_bound_ms = prev_bound;
+        io.write_stop = prev_stop;
+    }
+
+    // 1. Total deadline caps stalled pipe write without mutating blocking flags.
+    io.write_bound_ms = 80;
+    io.write_stop = null;
+    const t0 = sync.now();
+    io.writeAll(fds[1], &payload);
+    const elapsed_ms = (sync.now() - t0) / std.time.ns_per_ms;
+    try testing.expect(elapsed_ms >= 60 and elapsed_ms < 500);
+
+    // 2. write_stop cancels a blocked write well before write_bound_ms.
+    var stop_flag: std.atomic.Value(bool) = .init(false);
+    const Stopper = struct {
+        fn fire(flag: *std.atomic.Value(bool)) void {
+            sync.sleepNs(30 * std.time.ns_per_ms);
+            flag.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Stopper.fire, .{&stop_flag});
+    io.write_bound_ms = 2000;
+    io.write_stop = &stop_flag;
+    const t1 = sync.now();
+    io.writeAll(fds[1], &payload);
+    const cancel_ms = (sync.now() - t1) / std.time.ns_per_ms;
+    th.join();
+    try testing.expect(cancel_ms < 300);
+
+    // 3. Trickle reader drains 1 byte every 30 ms; total deadline must still stop within bound.
+    var stop_trickle: std.atomic.Value(bool) = .init(false);
+    const Reader = struct {
+        fn run(rfd: c.fd_t, sf: *std.atomic.Value(bool)) void {
+            var b: [1]u8 = undefined;
+            while (!sf.load(.acquire)) {
+                sync.sleepNs(20 * std.time.ns_per_ms);
+                _ = c.read(rfd, &b, 1);
+            }
+        }
+    };
+    const rth = try std.Thread.spawn(.{}, Reader.run, .{ fds[0], &stop_trickle });
+    io.write_bound_ms = 120;
+    io.write_stop = null;
+    const t2 = sync.now();
+    io.writeAll(fds[1], &payload);
+    const trickle_ms = (sync.now() - t2) / std.time.ns_per_ms;
+    stop_trickle.store(true, .release);
+    rth.join();
+    try testing.expect(trickle_ms < 500);
+}
+
+test "closure: stdio writeAll returns promptly on closed reader (POLLHUP) without crashing" {
+    if (builtin.os.tag != .linux) return;
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+    var payload: [4096]u8 = @splat('Q');
+    const prev_bound = io.write_bound_ms;
+    defer io.write_bound_ms = prev_bound;
+    io.write_bound_ms = 200;
+    const t0 = sync.now();
+    io.writeAll(fds[1], &payload);
+    try testing.expect((sync.now() - t0) / std.time.ns_per_ms < 200);
+}
+
+test "closure: LineReader stop wins over buffered input and wakes blocked reader" {
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer {
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+    }
+    var stop_flag: std.atomic.Value(bool) = .init(false);
+    var buf: [256]u8 = undefined;
+    var r = io.LineReader.init(fds[0], &buf);
+    r.stop = &stop_flag;
+    _ = c.write(fds[1], "first\nsecond\n", 13);
+    try testing.expectEqualStrings("first", r.next().?);
+    stop_flag.store(true, .release);
+    try testing.expect(r.next() == null); // stop wins over buffered "second\n"
+
+    stop_flag.store(false, .release);
+    try testing.expectEqualStrings("second", r.next().?); // held back while stopped, then delivered
+    const Stopper = struct {
+        fn fire(flag: *std.atomic.Value(bool)) void {
+            sync.sleepNs(25 * std.time.ns_per_ms);
+            flag.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Stopper.fire, .{&stop_flag});
+    const t0 = sync.now();
+    try testing.expect(r.next() == null);
+    th.join();
+    try testing.expect((sync.now() - t0) / std.time.ns_per_ms < 250);
+}
+
+test "closure: linux_echo concurrent reader and writer never tear pointer tuple" {
+    if (builtin.os.tag != .linux) return;
+    const echo_mod = @import("linux_echo.zig");
+    var e: echo_mod.Echo = .{};
+    var done: std.atomic.Value(bool) = .init(false);
+    const Writer = struct {
+        fn run(ep: *echo_mod.Echo, d: *std.atomic.Value(bool)) void {
+            var i: u32 = 0;
+            while (i < 40_000) : (i += 1) {
+                const ns = sync.now();
+                if (i & 1 == 0) ep.notePointer(100, 100, ns) else ep.noteClick(500, 500, ns);
+            }
+            d.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Writer.run, .{ &e, &done });
+    var checks: usize = 0;
+    while (!done.load(.acquire)) : (checks += 1) {
+        // Click at (100, 100) must NEVER match notePointer(100, 100) or torn (100, 100, is_click=true).
+        try testing.expect(!e.isPointerEcho(100, 100, true, sync.now()));
+    }
+    th.join();
+}
+
+test "closure: fault injection on Runtime.create and Voice.create rolls back with zero leaks" {
+    if (builtin.os.tag != .linux) return;
+    // One FailingAllocator drives both Runtime.create and Voice.create sequentially with zero rt.gpa mutation.
+    var fail_at: usize = 0;
+    var reached_both = false;
+    while (fail_at < 60) : (fail_at += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        const rt = rtm.Runtime.create(fa.allocator(), .{
+            .simulate = true,
+            .manual_decision = true,
+            .takeover = false,
+            .max_width = 320,
+        }) catch {
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            continue;
+        };
+        const v = voice_mod.Voice.create(rt, .{ .external_audio = true }) catch {
+            rt.destroy();
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            continue;
+        };
+        v.destroy();
+        rt.destroy();
+        try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        reached_both = true;
+        break;
+    }
+    try testing.expect(reached_both);
+    // Also exercise Ax.init failure injection if applicable on Linux.
+    if (@hasDecl(mac.Ax, "init")) {
+        var afail: usize = 0;
+        var a_ok = false;
+        while (afail < 6) : (afail += 1) {
+            var afa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = afail });
+            var ax = mac.Ax.init(afa.allocator(), 64) catch {
+                try testing.expectEqual(afa.allocated_bytes, afa.freed_bytes);
+                continue;
+            };
+            a_ok = true;
+            ax.deinit();
+            afa.allocator().free(ax.tmp);
+            afa.allocator().free(ax.nodes);
+            try testing.expectEqual(afa.allocated_bytes, afa.freed_bytes);
+            break;
+        }
+        try testing.expect(a_ok);
+    }
+}

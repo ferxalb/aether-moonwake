@@ -241,6 +241,8 @@ test {
     _ = @import("action_ladder.zig");
     _ = @import("map_delta.zig");
     _ = @import("tests.zig");
+    _ = @import("tests_sequencer.zig");
+    _ = @import("tests_engine_closure.zig");
 }
 
 // ---------------------------------------------------------------------------------------------- desktop map (additive)
@@ -291,7 +293,8 @@ pub fn moonwake_desk_snapshot_begin(s: ?*DeskSession, slot: u32) callconv(.c) vo
 pub fn moonwake_desk_upsert(s: ?*DeskSession, now_ns: u64, slot: u32, ax: ?*const abi.AxUpsert) callconv(.c) u32 {
     const d = (s orelse return 0).desk;
     const u = ax orelse return 0;
-    if (slot >= d.wins.len) return 0;
+    if (slot >= d.wins.len or u.id == 0) return 0;
+    if ((u.label.len > 0 and u.label.ptr == null) or (u.value.len > 0 and u.value.ptr == null)) return 0;
     return @intFromBool(d.upsert(now_ns, @intCast(slot), u.*));
 }
 
@@ -310,8 +313,11 @@ pub fn moonwake_desk_damage(s: ?*DeskSession, now_ns: u64, rects: ?[*]const abi.
 pub fn moonwake_desk_pixels(s: ?*DeskSession, px: ?[*]const u8, w: u32, h: u32, stride: u32) callconv(.c) u32 {
     const d = (s orelse return 0).desk;
     const p = px orelse return 0;
-    if (w == 0 or h == 0 or stride < w *| 4) return 0;
-    const f: vision.Frame = .{ .px = p[0 .. @as(usize, stride) * (h - 1) + @as(usize, w) * 4], .w = w, .h = h, .stride = stride };
+    const row = std.math.mul(u32, w, 4) catch return 0;
+    if (w == 0 or h == 0 or stride < row) return 0;
+    const rows = std.math.mul(usize, @as(usize, stride), @as(usize, h - 1)) catch return 0;
+    const total = std.math.add(usize, rows, @as(usize, row)) catch return 0;
+    const f: vision.Frame = .{ .px = p[0..total], .w = w, .h = h, .stride = stride };
     return d.pixels(f);
 }
 

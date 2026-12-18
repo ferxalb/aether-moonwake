@@ -136,7 +136,9 @@ pub const Cursor = struct {
         const from_y = if (had_pos) c.state.y else to_y;
         const dx: i64 = @as(i64, to_x) - @as(i64, from_x);
         const dy: i64 = @as(i64, to_y) - @as(i64, from_y);
-        const dist2: u64 = @intCast(dx * dx + dy * dy);
+        const ax: u64 = @intCast(@abs(dx));
+        const ay: u64 = @intCast(@abs(dy));
+        const dist2: u64 = (ax *| ax) +| (ay *| ay);
         // Short hops snap quickly; longer hops animate smoothly up to default_move_ns.
         const dur: u64 = if (!had_pos or dist2 <= 16) 0 else @min(default_move_ns, 25 * abi.ns_per_ms + (std.math.sqrt(dist2) * abi.ns_per_ms) / 12);
 

@@ -74,9 +74,11 @@ test "self press: a result after human input records no evidence" {
 
 test "self press: a replaced target (moved, reparented or new id) never inherits evidence" {
     var r: self_press.Ring = .{};
-    var el: elements.Element = undefined;
+    var el: elements.Element = std.mem.zeroes(elements.Element);
     el.id = 7;
     el.parent = 1;
+    el.geom_ver = 1;
+    el.flags = auth;
     el.frame = button;
     const t = r.ticket(&el, 3);
     var moved = el;
@@ -160,9 +162,9 @@ test "self press: audit counters advance once per completed observation, not per
     _ = h.feed(axEv(5, abi.AxFlag.authoritative, label, "v1"));
     _ = h.frame(&.{label});
     for (0..4) |_| _ = h.e.axCoverVerify();
-    try testing.expectEqual(@as(u8, 0), h.e.store.get(5).?.audit_ctr);
+    try testing.expectEqual(@as(u32, 0), h.e.store.get(5).?.audit_ctr);
     try testing.expectEqual(@as(u64, 0), h.e.stats.ax_audits);
     h.e.commitAxEffects();
-    try testing.expectEqual(@as(u8, 1), h.e.store.get(5).?.audit_ctr);
+    try testing.expectEqual(@as(u32, 1), h.e.store.get(5).?.audit_ctr);
     try testing.expectEqual(@as(u64, 0), h.e.stats.ax_audits);
 }

@@ -84,6 +84,12 @@ pub fn admissionPending(rt: *Runtime, id: u64) bool {
     return rt.seq.isPending(id) and rt.running.load(.acquire);
 }
 
+pub fn anyAdmissionPending(rt: *Runtime) bool {
+    rt.lin_mu.lock();
+    defer rt.lin_mu.unlock();
+    return rt.seq.pending_len > 0 and rt.running.load(.acquire);
+}
+
 /// Stop linearization point (any thread): generation bump, coverage watermark and epoch in one step.
 pub fn requestStopUpto(rt: *Runtime, upto: ?u64) seqr.StopTicket {
     rt.lin_mu.lock();
@@ -121,11 +127,25 @@ pub fn releaseOwner(rt: *Runtime, task_id: u64) void {
     rt.seq.release(task_id);
 }
 
+/// Decision thread: releases a standalone desk-step owner (task_id == 0).
+pub fn releaseDeskOwner(rt: *Runtime, desk_req: u64) void {
+    rt.lin_mu.lock();
+    defer rt.lin_mu.unlock();
+    rt.seq.releaseDesk(desk_req);
+}
+
 /// Decision thread: publishes the work about to run and returns the generation it runs under.
 pub fn publishOwner(rt: *Runtime, task_id: u64, desk_req: u64) u32 {
     rt.lin_mu.lock();
     defer rt.lin_mu.unlock();
     return rt.seq.publish(gen(rt), .{ .task_id = task_id, .desk_req = desk_req });
+}
+
+/// Decision thread: publishes owner only if the engine generation still equals `expected_gen`.
+pub fn publishOwnerIfGen(rt: *Runtime, expected_gen: u32, task_id: u64, desk_req: u64) ?u32 {
+    rt.lin_mu.lock();
+    defer rt.lin_mu.unlock();
+    return rt.seq.publishIfGen(gen(rt), expected_gen, .{ .task_id = task_id, .desk_req = desk_req });
 }
 
 /// Input tap thread: bumps the generation and returns the owner it interrupted, in one step.

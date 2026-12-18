@@ -41,7 +41,9 @@ pub fn hide() void {
 }
 
 pub fn hasKeyConfigured() bool {
-    if (std.c.getenv("OPENAI_API_KEY") != null) return true;
+    if (std.c.getenv("OPENAI_API_KEY")) |p| {
+        if (std.mem.span(p).len > 0) return true;
+    }
     var buf: [256]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
     return mac_sys.keychainLoad("openai_api_key", &buf) != null;
@@ -170,10 +172,12 @@ fn syncFromDisk() void {
 }
 
 fn refreshKeyBadge() void {
-    if (std.c.getenv("OPENAI_API_KEY") != null) {
-        objc.set(state.key_badge, "setStringValue:", objc.str("● Env key active"));
-        objc.set(state.key_badge, "setTextColor:", objc.get(objc.cls("NSColor"), "systemGreenColor"));
-        return;
+    if (std.c.getenv("OPENAI_API_KEY")) |p| {
+        if (std.mem.span(p).len > 0) {
+            objc.set(state.key_badge, "setStringValue:", objc.str("● Env key active"));
+            objc.set(state.key_badge, "setTextColor:", objc.get(objc.cls("NSColor"), "systemGreenColor"));
+            return;
+        }
     }
     var buf: [256]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
@@ -250,24 +254,28 @@ fn onSave(_: Id, _: Id, _: Id) callconv(.c) void {
     const value = objc.get(state.key_field, "stringValue");
     if (value != null) {
         const length = cf.CFStringGetLength(value.?);
-        if (length > 256) {
-            setStatus("API key is too long (max 256 characters).", true);
-            return;
-        }
         if (length > 0) {
-            var buf: [256]u8 = undefined;
+            var buf: [257]u8 = undefined;
             defer std.crypto.secureZero(u8, &buf);
-            const raw = cf.toUtf8(value.?, &buf);
+            var used: cf.CFIndex = 0;
+            const converted = cf.CFStringGetBytes(value.?, .{ .location = 0, .length = length }, cf.kCFStringEncodingUTF8, 0, 0, &buf, @intCast(buf.len), &used);
+            if (converted != length or used > 256) {
+                setStatus("API key is too long or invalid (max 256 bytes).", true);
+                return;
+            }
+            const raw = buf[0..@intCast(used)];
             const key = std.mem.trim(u8, raw, " \t\r\n");
-            if (!prefs.validKey(key)) {
-                setStatus("Enter a valid OpenAI key starting with sk- or leave blank.", true);
-                return;
+            if (key.len > 0) {
+                if (!prefs.validKey(key)) {
+                    setStatus("Enter a valid OpenAI key starting with sk- or leave blank.", true);
+                    return;
+                }
+                if (!mac_sys.keychainSave("openai_api_key", key)) {
+                    setStatus("Keychain could not save the key. Check permissions.", true);
+                    return;
+                }
+                objc.set(state.key_field, "setStringValue:", objc.str(""));
             }
-            if (!mac_sys.keychainSave("openai_api_key", key)) {
-                setStatus("Keychain could not save the key. Check permissions.", true);
-                return;
-            }
-            objc.set(state.key_field, "setStringValue:", objc.str(""));
         }
     }
     if (!prefs.save(choice)) {

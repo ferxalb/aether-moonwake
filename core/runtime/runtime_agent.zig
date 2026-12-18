@@ -144,16 +144,24 @@ pub fn sendRequest(rt: *Runtime, req_id: u32) void {
         if (m.ptr != ctx[map_head.len..].ptr) ctx = m;
     }
     var w = json.Writer.init(rt.req_bufs[bi]);
-    rt.agent.writeRequest(&w, .{
-        .transport = if (rt.httpTransport()) .http else .websocket,
-        .model = rt.opts.model,
-        .instructions = rt.instructions[0..rt.instructions_len],
-        .context = ctx,
-        .reasoning_effort = rt.opts.reasoning_effort,
-        .screenshot = .{ .mime = mac.Capturer.default_mime, .bytes = rt.obs_jpeg[0..rt.obs_jpeg_len] },
-    });
+    {
+        rt.cap_mutex.lock();
+        defer rt.cap_mutex.unlock();
+        rt.agent.writeRequest(&w, .{
+            .transport = if (rt.httpTransport()) .http else .websocket,
+            .model = rt.opts.model,
+            .instructions = rt.instructions[0..rt.instructions_len],
+            .context = ctx,
+            .reasoning_effort = rt.opts.reasoning_effort,
+            .screenshot = .{ .mime = mac.Capturer.default_mime, .bytes = rt.obs_jpeg[0..rt.obs_jpeg_len] },
+        });
+    }
     if (!w.ok()) {
         rt.agent.transportError(sync.now(), req_id, false, false, "request too large");
+        return;
+    }
+    if (rt.link_dead.load(.acquire)) {
+        rt.agent.transportError(sync.now(), req_id, false, false, "link thread unavailable");
         return;
     }
     rt.agent.requestSent(sync.now());
@@ -180,6 +188,12 @@ pub fn sendSteer(rt: *Runtime, req_id: u32) void {
         // HTTP transport does not support mid-turn steering: immediately trigger clean fallback.
         var s: provider.Scratch = .{};
         s.failure.set("steering requires WebSocket transport");
+        rt.agent.providerEvent(sync.now(), req_id, .steer_failed, &s);
+        return;
+    }
+    if (rt.link_dead.load(.acquire)) {
+        var s: provider.Scratch = .{};
+        s.failure.set("link thread unavailable");
         rt.agent.providerEvent(sync.now(), req_id, .steer_failed, &s);
         return;
     }
@@ -244,6 +258,7 @@ pub fn runFunction(rt: *Runtime, i: u8) void {
             p.text = .{ .ptr = txt.ptr, .len = @intCast(@min(txt.len, 256)) };
         } else p.kind = abi.ActionKind.ax_press;
         guard.applyTaint(rt, &p);
+        if (rt.n_fn_actions == rt.fn_actions.len) return rt.fnResult(sync.now(), i, false, "busy");
         rt.trackFnAction(p.action_id, i, 0, 0);
         rt.emitf(.action, 0, "{s} \"{s}\"", .{ name, label });
         rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
@@ -266,7 +281,7 @@ pub const LabelTarget = struct {
 
 /// Resolve a control by label: spatial query over the desktop map first, then the label matcher.
 pub fn resolveLabel(rt: *Runtime, label: []const u8, why: *[300]u8) union(enum) { ok: LabelTarget, fail: []const u8 } {
-    var t: LabelTarget = .{ .id = 0, .frame = .{}, .win = rt.ax_copy[rt.lastAxIndex()].window_id };
+    var t: LabelTarget = .{ .id = 0, .frame = .{}, .win = rt.ax_copy[rt.ax_copy_held].window_id };
     {
         rt.desk_mu.lock();
         defer rt.desk_mu.unlock();

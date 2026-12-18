@@ -71,6 +71,12 @@ pub const Net = struct {
     pub fn io(n: *Net) Io {
         return n.threaded.io();
     }
+
+    pub fn deinit(n: *Net) void {
+        n.client.deinit();
+        n.proxies_arena.deinit();
+        n.threaded.deinit();
+    }
 };
 
 /// Largest plaintext write buffer the pinned TLS client flushes without loss: one TLS record.
@@ -102,6 +108,7 @@ pub const WebSocket = struct {
         w.close();
         w.dec.reset();
         w.err_len = 0;
+        w.status = 0;
         var nonce: [16]u8 = undefined;
         w.net.io().random(&nonce);
         var key: [24]u8 = undefined;
@@ -160,8 +167,8 @@ pub const WebSocket = struct {
         if (!ok) return error.HandshakeFailed;
         w.conn = w.req.connection.?;
         w.fd = w.conn.stream_reader.stream.socket.handle;
-        // Keepalive pings maintain liveness across prolonged pauses; 120s recv timeout guards against silent dead sockets.
-        setRecvTimeout(w.fd, 120);
+        // Keepalive pings maintain liveness across prolonged pauses; bounded recv/send timeouts guard against dead sockets.
+        setSocketTimeouts(w.fd, 120, 30);
         w.open = true;
     }
 
@@ -169,6 +176,7 @@ pub const WebSocket = struct {
         if (w.req.connection) |cn| cn.closing = true;
         w.req.deinit();
         w.open = false;
+        w.fd = -1;
     }
 
     pub fn close(w: *WebSocket) void {
@@ -177,7 +185,6 @@ pub const WebSocket = struct {
         var payload = [_]u8{ 0x03, 0xE8 };
         w.sendFrame(moonwake.ws.Opcode.close, &payload) catch {};
         w.abort();
-        w.fd = -1;
     }
 
     /// Sends one message. `data` is masked in place (the caller's buffer is consumed).
@@ -279,8 +286,8 @@ pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parse
     };
     defer req.deinit();
     req.transfer_encoding = .{ .content_length = body.len };
-    // A stalled stream must not block the link thread forever: reads time out (the agent retries).
-    if (req.connection) |cn| setRecvTimeout(cn.stream_reader.stream.socket.handle, 60);
+    // A stalled stream must not block the link thread forever: reads/writes time out (the agent retries).
+    if (req.connection) |cn| setSocketTimeouts(cn.stream_reader.stream.socket.handle, 60, 30);
     req.sendBodyComplete(body) catch return error.WriteFailed;
     var redir: [1024]u8 = undefined;
     var resp = req.receiveHead(&redir) catch return error.HandshakeFailed;
@@ -311,9 +318,11 @@ pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parse
     }
 }
 
-fn setRecvTimeout(fd: std.c.fd_t, seconds: i64) void {
-    const tv: std.c.timeval = .{ .sec = @intCast(seconds), .usec = 0 };
-    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(std.c.timeval));
+fn setSocketTimeouts(fd: std.c.fd_t, recv_s: i64, send_s: i64) void {
+    const rtv: std.c.timeval = .{ .sec = @intCast(recv_s), .usec = 0 };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&rtv).ptr, @sizeOf(std.c.timeval));
+    const stv: std.c.timeval = .{ .sec = @intCast(send_s), .usec = 0 };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, std.mem.asBytes(&stv).ptr, @sizeOf(std.c.timeval));
 }
 
 test "TLS write buffer never exceeds one record" {

@@ -96,11 +96,12 @@ pub const Ax = struct {
     target_title: [128]u8 = @splat(0),
 
     pub fn init(gpa: std.mem.Allocator, cap: usize) !Ax {
-        return .{
-            .raw = odl_ax_create(),
-            .tmp = try gpa.alloc(OdlAxNode, cap),
-            .nodes = try gpa.alloc(Node, cap),
-        };
+        const raw = odl_ax_create();
+        errdefer odl_ax_destroy(raw);
+        const tmp = try gpa.alloc(OdlAxNode, cap);
+        errdefer gpa.free(tmp);
+        const nodes = try gpa.alloc(Node, cap);
+        return .{ .raw = raw, .tmp = tmp, .nodes = nodes };
     }
 
     pub fn trusted() bool {
@@ -208,25 +209,26 @@ pub const TapEvent = struct {
     flags: u32 = 0,
 };
 
-/// Pointer takeover flags for one sample against the previous one. `prev_x < 0` means no baseline (first sample after arming
-/// or after an Escape-only stretch): the sample only establishes it and reports nothing.
-pub fn pointerFlags(prev_x: i32, prev_y: i32, prev_mask: u32, rx: i32, ry: i32, mask: u32) u32 {
-    if (prev_x < 0) return 0;
+/// Pointer takeover flags for one sample against the previous one.
+/// `pos_init == false` skips movement comparison (first sample after arming or Escape-only pause).
+/// `mask_init == true` enables click edge detection even when `pos_init == false` (first armed sample after Pause).
+pub fn pointerFlags(pos_init: bool, mask_init: bool, prev_x: i32, prev_y: i32, prev_mask: u32, rx: i32, ry: i32, mask: u32) u32 {
     var flags: u32 = 0;
-    const moved = @abs(rx - prev_x) + @abs(ry - prev_y) >= 6;
-    const clicked = (mask & 0x700) != 0 and (prev_mask & 0x700) == 0;
+    const moved = pos_init and (@abs(@as(i64, rx) - prev_x) + @abs(@as(i64, ry) - prev_y) >= 6);
+    const clicked = mask_init and ((mask & ~prev_mask & 0x700) != 0);
     if (moved) flags |= moonwake.abi.UserInputFlag.pointer;
     if (clicked) flags |= moonwake.abi.UserInputFlag.click | moonwake.abi.UserInputFlag.pointer;
     return flags;
 }
 
+pub const Mode = enum(u8) { off, running, escape_only };
+
 pub const Tap = struct {
     on_input: *const fn (ctx: ?*anyopaque, ev: TapEvent) void,
     ctx: ?*anyopaque,
-    armed: std.atomic.Value(bool) = .init(false),
+    /// Single atomic mode word so delayed callbacks never race across split armed/escape_only flags.
+    mode: std.atomic.Value(u8) = .init(@backingInt(Mode.off)),
     running: std.atomic.Value(bool) = .init(true),
-    /// While disarmed with a paused task: only Escape is reported (emergency Stop), other input is ignored.
-    escape_only: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     ok: std.atomic.Value(u8) = .init(0),
     last_type: std.atomic.Value(u32) = .init(0),
@@ -235,6 +237,7 @@ pub const Tap = struct {
     last_dist: std.atomic.Value(u32) = .init(0),
 
     pub fn start(t: *Tap) void {
+        t.running.store(true, .release);
         t.thread = sync.spawn(run, .{t}) catch {
             t.ok.store(2, .release);
             return;
@@ -248,32 +251,30 @@ pub const Tap = struct {
     }
 
     pub fn arm(t: *Tap, on: bool) void {
-        t.escape_only.store(false, .release);
-        t.armed.store(on, .release);
+        t.mode.store(@backingInt(if (on) Mode.running else Mode.off), .release);
     }
 
     /// Disarms only the running mode a delayed input callback observed; an Escape-only mode set by a Pause that
     /// already happened is left intact. Stop uses `arm(false)`, which clears every mode.
     pub fn disarmRunning(t: *Tap) void {
-        _ = t.armed.cmpxchgStrong(true, false, .acq_rel, .acquire);
+        _ = t.mode.cmpxchgStrong(@backingInt(Mode.running), @backingInt(Mode.off), .acq_rel, .acquire);
     }
 
     pub fn isRunning(t: *const Tap) bool {
-        return t.armed.load(.acquire);
+        return t.mode.load(.acquire) == @backingInt(Mode.running);
     }
 
     pub fn isEscapeOnly(t: *const Tap) bool {
-        return t.escape_only.load(.acquire);
+        return t.mode.load(.acquire) == @backingInt(Mode.escape_only);
     }
 
     /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
     pub fn armEscapeOnly(t: *Tap) void {
-        t.armed.store(false, .release);
-        t.escape_only.store(true, .release);
+        t.mode.store(@backingInt(Mode.escape_only), .release);
     }
 
     pub fn stop(t: *Tap) void {
-        t.armed.store(false, .release);
+        t.mode.store(@backingInt(Mode.off), .release);
         t.running.store(false, .release);
         if (t.thread) |th| {
             th.join();
@@ -289,41 +290,57 @@ pub const Tap = struct {
         defer odl_x11_close(x11);
         t.ok.store(1, .release);
 
-        var prev_x: i32 = -1;
-        var prev_y: i32 = -1;
+        var prev_x: i32 = 0;
+        var prev_y: i32 = 0;
         var prev_mask: u32 = 0;
+        var pos_init = false;
+        var mask_init = false;
         var prev_keys: [32]u8 = @splat(0);
         var keys_init = false;
 
         while (t.running.load(.acquire)) {
             sync.sleepNs(15 * std.time.ns_per_ms);
-            const armed = t.armed.load(.acquire);
-            const escape_only = !armed and t.escape_only.load(.acquire);
-            if (!armed and !escape_only) {
-                prev_x = -1;
+            const mode: Mode = @fromBackingInt(@intCast(t.mode.load(.acquire)));
+            if (mode == .off) {
+                pos_init = false;
+                mask_init = false;
                 keys_init = false;
                 continue;
             }
-            // Escape-only polling skips the pointer query: drop the baseline so movement during Pause is never
-            // reported as takeover after Resume.
-            if (escape_only) prev_x = -1;
+            const escape_only = mode == .escape_only;
             var rx: i32 = 0;
             var ry: i32 = 0;
             var mask: u32 = 0;
-            var win_id: u64 = 0;
-            var pid: i32 = 0;
-            if (!escape_only and odl_query_pointer(x11, &rx, &ry, &mask, &win_id, &pid) != 0) {
-                var flags = pointerFlags(prev_x, prev_y, prev_mask, rx, ry, mask);
-                const clicked = (flags & moonwake.abi.UserInputFlag.click) != 0;
-                prev_x = rx;
-                prev_y = ry;
-                prev_mask = mask;
-                // The agent's own XTest post landing where it put the pointer is not the user.
-                if (flags != 0 and echo.global.isPointerEcho(rx, ry, sync.now())) flags = 0;
-                if (flags != 0) {
-                    t.last_pid.store(pid, .release);
-                    t.last_type.store(if (clicked) 1 else 5, .release);
-                    t.on_input(t.ctx, .{ .x = rx, .y = ry, .pid = pid, .window_id = win_id, .flags = flags });
+            if (escape_only) {
+                // Keep button mask fresh without window-tree walks, and drop position baseline so travel during Pause never fires on Resume.
+                pos_init = false;
+                if (odl_query_pointer(x11, &rx, &ry, &mask, null, null) != 0) {
+                    prev_mask = mask;
+                    mask_init = true;
+                } else {
+                    mask_init = false;
+                }
+            } else {
+                var win_id: u64 = 0;
+                var pid: i32 = 0;
+                if (odl_query_pointer(x11, &rx, &ry, &mask, &win_id, &pid) != 0) {
+                    var flags = pointerFlags(pos_init, mask_init, prev_x, prev_y, prev_mask, rx, ry, mask);
+                    const clicked = (flags & moonwake.abi.UserInputFlag.click) != 0;
+                    prev_x = rx;
+                    prev_y = ry;
+                    prev_mask = mask;
+                    pos_init = true;
+                    mask_init = true;
+                    // The agent's own XTest post landing where it put the pointer is not the user.
+                    if (flags != 0 and echo.global.isPointerEcho(rx, ry, clicked, sync.now())) flags = 0;
+                    if (flags != 0) {
+                        t.last_pid.store(pid, .release);
+                        t.last_type.store(if (clicked) 1 else 5, .release);
+                        t.on_input(t.ctx, .{ .x = rx, .y = ry, .pid = pid, .window_id = win_id, .flags = flags });
+                    }
+                } else {
+                    pos_init = false;
+                    mask_init = false;
                 }
             }
             var keys: [32]u8 = @splat(0);
@@ -355,11 +372,20 @@ pub const Tap = struct {
 
 // ------------------------------------------------------------------------------------------------ capabilities & helpers
 
-test "pointer sample without a baseline never reports movement" {
-    // After an Escape-only stretch the baseline is invalid: the first sample must not report the pointer travel.
-    try std.testing.expectEqual(@as(u32, 0), pointerFlags(-1, -1, 0, 900, 700, 0));
-    try std.testing.expectEqual(@as(u32, 0), pointerFlags(-1, -1, 0, 900, 700, 0x100));
-    try std.testing.expect(pointerFlags(10, 10, 0, 40, 10, 0) & moonwake.abi.UserInputFlag.pointer != 0);
-    try std.testing.expect(pointerFlags(10, 10, 0, 10, 10, 0x100) & moonwake.abi.UserInputFlag.click != 0);
-    try std.testing.expectEqual(@as(u32, 0), pointerFlags(10, 10, 0, 12, 11, 0));
+test "pointer sample baselines handle first-sample clicks, negative coords, and multi-button presses" {
+    const ui = moonwake.abi.UserInputFlag;
+    // Cold start (no position or mask baseline): establish both without reporting.
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(false, false, 0, 0, 0, 900, 700, 0));
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(false, false, 0, 0, 0, 900, 700, 0x100));
+    // First armed sample after Escape-only pause (mask fresh, position dropped): click fires, travel does not.
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(false, true, 0, 0, 0, 900, 700, 0));
+    const click_only = pointerFlags(false, true, 0, 0, 0, 900, 700, 0x100);
+    try std.testing.expect(click_only & ui.click != 0);
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(false, true, 0, 0, 0x100, 900, 700, 0x100)); // already held
+    // Multi-button press (Button2 while Button1 held) is detected.
+    try std.testing.expect(pointerFlags(true, true, 10, 10, 0x100, 10, 10, 0x300) & ui.click != 0);
+    // Negative multi-monitor coordinates and extreme delta do not suppress or overflow.
+    try std.testing.expect(pointerFlags(true, true, -200, -100, 0, -190, -100, 0) & ui.pointer != 0);
+    try std.testing.expect(pointerFlags(true, true, std.math.minInt(i32), 0, 0, std.math.maxInt(i32), 0, 0) & ui.pointer != 0);
+    try std.testing.expectEqual(@as(u32, 0), pointerFlags(true, true, 10, 10, 0, 12, 11, 0));
 }

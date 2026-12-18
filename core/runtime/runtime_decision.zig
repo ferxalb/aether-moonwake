@@ -31,6 +31,8 @@ pub fn decisionLoop(rt: *Runtime) void {
 /// One non-blocking decision iteration: drain the inbox (control before data), apply stops, run the safety net,
 /// pump engine and agent, publish. Returns the engine's next deadline.
 pub fn decisionTick(rt: *Runtime) u64 {
+    // Authoritative stop epoch runs before draining so a Stop is never delayed behind a full control burst.
+    applyStopEpoch(rt, sync.now());
     // Bounded drain: continuous producers can never starve the Stop epoch, the safety net, the pump or the snapshot.
     // Control messages come first; whatever remains is handled on the next iteration.
     var budget: u32 = drain_budget;
@@ -38,6 +40,7 @@ pub fn decisionTick(rt: *Runtime) u64 {
         const m2 = rt.inbox.tryPop() orelse break;
         rt.handle(&m2);
     }
+    if (rt.ax_ready_pending.swap(false, .acq_rel)) rt.applyAx();
     const now = sync.now();
     // Authoritative stop epoch: even if the control queue saturated, an explicit stop is never lost. The epoch
     // and the queued message name the same request, so it is applied exactly once.
@@ -95,6 +98,7 @@ pub fn pump(rt: *Runtime, now: u64) u64 {
         if (n > 0) progressed = true;
         if (!progressed and rt.agent.cmd_len == 0) break;
     }
+    if (rt.agent.cmd_len > 0) return now;
     return deadline;
 }
 
@@ -144,7 +148,9 @@ fn supersede(rt: *Runtime, now: u64) void {
         while (rt.agent.nextCmd()) |c| rt.agentCmd(c);
     }
     if (rt.agent.active() or rt.local.active or rt.proc_active or rt.tracker.isActive()) {
+        rt.lin_mu.lock();
         _ = moonwake.moonwake_cancel(rt.engine);
+        rt.lin_mu.unlock();
         stopActive(rt, now, null, "Superseded.");
         _ = rt.pump(now);
     }
@@ -156,6 +162,11 @@ pub const Begun = struct { task_id: u64, gen: u32 };
 /// shared space when none was reserved). The returned generation is read after the supersession bump.
 pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text: []const u8) ?Begun {
     const now = sync.now();
+    // Check Stop coverage BEFORE supersede so a stale covered request never cancels a newer uncovered task.
+    if (rt.stopCovers(reserved_task_id)) {
+        rt.settleCovered(reserved_task_id);
+        return null;
+    }
     supersede(rt, now);
     const tid = if (reserved_task_id != 0) reserved_task_id else rt.reserveTaskId();
     // Activation step (runtime_owner.zig): Stop coverage, ownership and the generation read are one atomic step. A
@@ -164,6 +175,8 @@ pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text
         rt.settleCovered(reserved_task_id);
         return null;
     };
+    // Clear any latched engine takeover when genuinely starting a new task from idle/stopped.
+    if (rt.engine.takeover) rt.feedOne(.{ .kind = abi.Ev.resume_agent, .u = .{ .session = .{} } });
     const beg = rt.tracker.beginTask(tid, kind, gen, now, text);
     if (beg.superseded) |sup| rt.emitSuperseded(sup);
     rt.publishSnapshot();
@@ -192,10 +205,14 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
             applyStopEpoch(rt, now);
         },
         .pause => {
-            // Validated against the task the caller saw; the generation bump happens here, atomically with it.
+            // Validated against the task and revision the caller saw; the generation bump happens under lin_mu.
             if (!rt.tracker.isActive() or m.task_id != rt.tracker.task_id) return;
+            if (m.b != 0 and m.b != rt.tracker.revision) return;
             if (rt.tracker.capabilities().can_pause and rt.agent.active() and rt.agent.phase != .paused) {
-                _ = moonwake.moonwake_cancel(rt.engine);
+                rt.lin_mu.lock();
+                const pg = moonwake.moonwake_cancel(rt.engine);
+                rt.lin_mu.unlock();
+                rt.paused_gen = pg;
                 rt.ui_confirm_pending = 0;
                 rt.obs_waiting = false;
                 rt.cancelPreflight();
@@ -208,8 +225,15 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
             }
         },
         .resume_task => {
+            applyStopEpoch(rt, now);
             if (rt.agent.phase == .paused and rt.tracker.phase == .paused) {
                 if (m.task_id != rt.tracker.task_id) return;
+                // Do not adopt an external cancel bump that happened while paused.
+                const now_gen = moonwake.moonwake_current_gen(rt.engine);
+                if (now_gen != rt.paused_gen) {
+                    stopActive(rt, now, null, "Stopped.");
+                    return;
+                }
                 rt.takeover_active = false;
                 rt.feedOne(.{ .kind = abi.Ev.resume_agent, .u = .{ .session = .{} } });
                 const gen = moonwake.moonwake_current_gen(rt.engine);

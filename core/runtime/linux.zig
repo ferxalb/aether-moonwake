@@ -24,6 +24,8 @@ pub const Capturer = linux_capture.Capturer;
 pub const Monitor = linux_capture.Monitor;
 pub const Input = linux_capture.Input;
 pub const noteEcho = linux_keys.noteEcho;
+pub const noteClickEcho = linux_keys.noteClickEcho;
+pub const safeCoord = linux_keys.safeCoord;
 pub const textTypeable = linux_keys.textTypeable;
 pub const asciiToKeysym = linux_keys.asciiToKeysym;
 pub const macCodeToKeysym = linux_keys.macCodeToKeysym;
@@ -63,7 +65,7 @@ pub extern fn odl_capture_window_bgra(c: ?*OdlX11, win_id: u64, dst: [*]u8, max_
 pub extern fn odl_encode_png_bgra(bgra: [*]const u8, stride: u32, rw: u32, rh: u32, scratch: [*]u8, scratch_cap: usize, out: [*]u8, out_cap: usize) usize;
 pub extern fn odl_active_window(c: ?*OdlX11, win_id: *u64, pid: *i32) c_int;
 pub extern fn odl_list_windows(c: ?*OdlX11, out: [*]OdlWinInfo, cap: usize, out_active_id: *u64, out_complete: *c_int) usize;
-pub extern fn odl_query_pointer(c: ?*OdlX11, rx: *i32, ry: *i32, mask: *u32, win_id: *u64, pid: *i32) c_int;
+pub extern fn odl_query_pointer(c: ?*OdlX11, rx: *i32, ry: *i32, mask: *u32, win_id: ?*u64, pid: ?*i32) c_int;
 pub extern fn odl_query_keymap(c: ?*OdlX11, out_keys: *[32]u8) c_int;
 pub extern fn odl_escape_pressed(c: ?*OdlX11, keys: *const [32]u8) c_int;
 extern fn odl_window_bounds(c: ?*OdlX11, win_id: u64, x: *i32, y: *i32, w: *i32, h: *i32) c_int;
@@ -72,6 +74,7 @@ pub extern fn odl_bg_scroll(c: ?*OdlX11, win_id: u64, rx: i32, ry: i32, dx: i32,
 pub extern fn odl_bg_key(c: ?*OdlX11, win_id: u64, keysym: u32, mods: u32) c_int;
 pub extern fn odl_fg_move(c: ?*OdlX11, x: i32, y: i32) void;
 pub extern fn odl_fg_click(c: ?*OdlX11, x: i32, y: i32, button: u32, count: u32) void;
+pub extern fn odl_fg_button(c: ?*OdlX11, button: u32, down: c_int) void;
 pub extern fn odl_fg_scroll(c: ?*OdlX11, x: i32, y: i32, dx: i32, dy: i32) void;
 pub extern fn odl_fg_key(c: ?*OdlX11, keysym: u32, mods: u32) void;
 
@@ -117,8 +120,10 @@ pub const Display = struct {
             odl_x11_display_size(x11, &pw, &ph);
             odl_x11_close(x11);
         }
-        const mw = @min(max_w, pw);
-        const mh: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(mw)) * @as(f64, @floatFromInt(ph)) / @as(f64, @floatFromInt(pw))));
+        if (pw == 0) pw = 1280;
+        if (ph == 0) ph = 720;
+        const mw = @max(@as(u32, 2), @min(max_w, pw));
+        const mh: u32 = @max(@as(u32, 2), @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(mw)) * @as(f64, @floatFromInt(ph)) / @as(f64, @floatFromInt(pw))))));
         return .{
             .bounds = .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(pw), .height = @floatFromInt(ph) } },
             .px_w = pw,

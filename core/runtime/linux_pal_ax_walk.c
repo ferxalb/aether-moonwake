@@ -179,7 +179,7 @@ void odl_ax_walk(
 
     gint n_kids = atspi_accessible_get_child_count(node, &err);
     if (err) { g_error_free(err); err = NULL; return; }
-    for (gint i = 0; i < n_kids && *out_n < cap; i++) {
+    for (gint i = 0; i < n_kids && *out_n < cap && a->count < ODL_MAX_AX_REFS; i++) {
         AtspiAccessible *kid = atspi_accessible_get_child_at_index(node, i, &err);
         if (err) { g_error_free(err); err = NULL; continue; }
         if (kid) {

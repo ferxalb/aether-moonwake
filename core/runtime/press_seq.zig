@@ -11,6 +11,7 @@ pub const Seq = struct {
     total: u8 = 0,
     finished: u8 = 0,
     verified: u8 = 0,
+    done_mask: u16 = 0,
     labels: [max_labels][max_label_len]u8 = undefined,
     label_lens: [max_labels]u8 = @splat(0),
     /// First press that was not executed: its position and the reason.
@@ -35,6 +36,9 @@ pub const Seq = struct {
     /// every press has an outcome.
     pub fn record(s: *Seq, pos: u8, verified: bool, reject: ?[]const u8) bool {
         if (pos >= s.total or s.finished >= s.total) return false;
+        const bit = @as(u16, 1) << @intCast(pos);
+        if (s.done_mask & bit != 0) return false;
+        s.done_mask |= bit;
         s.finished += 1;
         if (reject) |r| {
             if (s.fail_pos == null or pos < s.fail_pos.?) {

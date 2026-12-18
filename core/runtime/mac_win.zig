@@ -178,12 +178,17 @@ pub fn signature(l: *const List) u64 {
     h.update(std.mem.asBytes(&l.n));
     h.update(std.mem.asBytes(&l.complete));
     for (l.slice()) |*c| {
-        const g = [_]i64{ c.id, c.pid, @intFromFloat(@round(c.x)), @intFromFloat(@round(c.y)), @intFromFloat(@round(c.w)), @intFromFloat(@round(c.h)) };
+        const g = [_]i64{ c.id, c.pid, roundCoord(c.x), roundCoord(c.y), roundCoord(c.w), roundCoord(c.h) };
         h.update(std.mem.sliceAsBytes(&g));
         h.update(c.titleSlice());
         h.update(&.{0});
     }
     return h.final();
+}
+
+fn roundCoord(v: f64) i64 {
+    if (!std.math.isFinite(v)) return 0;
+    return @intFromFloat(@round(std.math.clamp(v, -1e9, 1e9)));
 }
 
 // ------------------------------------------------------------------------------------------------ tests

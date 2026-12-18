@@ -69,6 +69,11 @@ odl_x11 *odl_x11_open(int enable_overlay) {
     c->has_shape = XShapeQueryExtension(dpy, &ev_base, &err_base) ? 1 : 0;
 
     c->overlay_enabled = enable_overlay;
+    if (pthread_mutex_init(&c->overlay_mu, NULL) != 0) {
+        XCloseDisplay(dpy);
+        free(c);
+        return NULL;
+    }
     return c;
 }
 
@@ -78,6 +83,7 @@ void odl_x11_close(odl_x11 *c) {
         odl_overlay_destroy(c);
         XCloseDisplay(c->dpy);
     }
+    pthread_mutex_destroy(&c->overlay_mu);
     free(c);
 }
 
@@ -96,7 +102,7 @@ int32_t odl_window_pid(Display *dpy, Atom atom_wm_pid, Window w) {
     if (XGetWindowProperty(dpy, w, atom_wm_pid, 0, 1, False, XA_CARDINAL,
                            &actual_type, &actual_format, &nitems, &bytes_after, &prop) == Success && prop) {
         /* Xlib returns format-32 items as unsigned long. */
-        int32_t pid = (nitems > 0 && actual_format == 32) ? (int32_t)(*(unsigned long *)prop) : 0;
+        int32_t pid = (nitems > 0 && actual_type == XA_CARDINAL && actual_format == 32) ? (int32_t)(*(unsigned long *)prop) : 0;
         XFree(prop);
         return pid;
     }
@@ -109,7 +115,13 @@ void odl_window_title(Display *dpy, Atom atom_wm_name, Atom atom_utf8, Window w,
     if (atom_wm_name != None && atom_utf8 != None) {
         Atom tt = None; int tf = 0; unsigned long tn = 0, tl = 0; unsigned char *td = NULL;
         if (XGetWindowProperty(dpy, w, atom_wm_name, 0, 64, False, atom_utf8, &tt, &tf, &tn, &tl, &td) == Success && td) {
-            if (tn > 0) odl_copy_trunc(buf, len, cap, (const char *)td);
+            if (tn > 0 && tt == atom_utf8 && tf == 8) {
+                size_t n = tn < cap ? (size_t)tn : cap;
+                const char *nul = (const char *)memchr(td, '\0', n);
+                if (nul) n = (size_t)(nul - (const char *)td);
+                memcpy(buf, td, n);
+                *len = (uint8_t)n;
+            }
             XFree(td);
             if (*len > 0) return;
         }
@@ -143,7 +155,7 @@ int odl_active_window(odl_x11 *c, uint64_t *win_id, int32_t *pid) {
     unsigned char *prop = NULL;
     if (XGetWindowProperty(c->dpy, c->root, c->atom_active_window, 0, 1, False, XA_WINDOW,
                            &actual_type, &actual_format, &nitems, &bytes_after, &prop) == Success && prop) {
-        if (nitems > 0) {
+        if (nitems > 0 && actual_type == XA_WINDOW && actual_format == 32) {
             Window w = *(Window *)prop;
             *win_id = (uint64_t)w;
             *pid = odl_window_pid(c->dpy, c->atom_wm_pid, w);
@@ -171,7 +183,7 @@ static int read_client_list(odl_x11 *c, Atom prop, unsigned char **data, unsigne
     Atom type = None;
     int fmt = 0;
     if (XGetWindowProperty(c->dpy, c->root, prop, 0, 256, False, XA_WINDOW, &type, &fmt, n, left, data) == Success &&
-        type == XA_WINDOW) {
+        type == XA_WINDOW && fmt == 32) {
         return 1;
     }
     if (*data) { XFree(*data); *data = NULL; }
@@ -236,10 +248,14 @@ size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out
 }
 
 /* Walk up from child window to find the top-level window with _NET_WM_PID. */
-static Window find_client_window(odl_x11 *c, Window w) {
+static Window find_client_window(odl_x11 *c, Window w, int32_t *out_pid) {
     Window cur = w;
-    while (cur != None && cur != c->root) {
-        if (odl_window_pid(c->dpy, c->atom_wm_pid, cur) != 0) return cur;
+    for (int depth = 0; depth < 32 && cur != None && cur != c->root; depth++) {
+        int32_t wp = odl_window_pid(c->dpy, c->atom_wm_pid, cur);
+        if (wp != 0) {
+            if (out_pid) *out_pid = wp;
+            return cur;
+        }
         Window root_ret = None, parent_ret = None;
         Window *children = NULL;
         unsigned int nchildren = 0;
@@ -260,9 +276,12 @@ int odl_query_pointer(odl_x11 *c, int32_t *rx, int32_t *ry, uint32_t *mask, uint
     *rx = root_x;
     *ry = root_y;
     *mask = m;
-    Window client = (child_ret != None) ? find_client_window(c, child_ret) : None;
-    *win_id = (uint64_t)client;
-    *pid = (client != None) ? odl_window_pid(c->dpy, c->atom_wm_pid, client) : 0;
+    if (win_id || pid) {
+        int32_t cpid = 0;
+        Window client = (child_ret != None) ? find_client_window(c, child_ret, &cpid) : None;
+        if (win_id) *win_id = (uint64_t)client;
+        if (pid) *pid = cpid;
+    }
     return 1;
 }
 

@@ -5,6 +5,7 @@
 #include "linux_pal_internal.h"
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -143,7 +144,9 @@ int odl_mon_poll(
             nfds = 2;
         }
         int rc = poll(fds, (nfds_t)nfds, timeout_ms);
-        if (rc <= 0) return 0;
+        if (rc == 0) return 0;
+        if (rc < 0) return (errno == EINTR) ? 0 : -1;
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
         if (nfds == 2 && (fds[1].revents & POLLIN)) {
             uint8_t tmp[64];
             while (read(m->wake_pipe[0], tmp, sizeof(tmp)) == (ssize_t)sizeof(tmp)) {
@@ -152,7 +155,9 @@ int odl_mon_poll(
     }
 
     int got_damage = 0;
-    while (XPending(m->dpy) > 0) {
+    int drained = 0;
+    while (drained < 256 && XPending(m->dpy) > 0) {
+        drained++;
         XEvent ev;
         XNextEvent(m->dpy, &ev);
         if (m->has_damage && ev.type == m->dmg_event_base + XDamageNotify) {

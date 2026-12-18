@@ -25,14 +25,14 @@ pub const Element = struct {
     ver: u64,
     label_hash: u64,
     value_hash: u64,
+    /// Untrusted AX: covered content changes since the last pixel spot check.
+    audit_ctr: u32,
     label_len: u8,
     value_len: u8,
     truncated: bool,
     /// Untrusted AX: times damage inside this element was not explained by its AX state. Any strike
     /// removes the element from AX cover until it is removed or the mirror is reset.
     strikes: u8,
-    /// Untrusted AX: covered content changes since the last pixel spot check.
-    audit_ctr: u8,
     label: [label_cap]u8,
     value: [value_cap]u8,
 };
@@ -159,7 +159,7 @@ pub const Store = struct {
         e.value_len = @intCast(value.len);
         e.truncated = label.len < u.label.len or (!secure and value.len < raw_value.len);
         @memcpy(e.label[0..label.len], label);
-        @memcpy(e.value[0..value.len], value);
+        if (secure) @memset(&e.value, 0) else @memcpy(e.value[0..value.len], value);
         e.ver = ver;
         if (ch.geometry) e.geom_ver = ver;
         return ch;

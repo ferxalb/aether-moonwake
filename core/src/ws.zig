@@ -99,6 +99,7 @@ pub const Decoder = struct {
         d.in_msg = false;
         d.dropping = false;
         d.protocol_error = false;
+        d.skip_left = 0;
     }
 
     /// Space where the host should read socket bytes into; call `commit(n)` after.
@@ -114,6 +115,14 @@ pub const Decoder = struct {
     /// call to `next`, `space`/`commit`.
     pub fn next(d: *Decoder) ?Frame {
         while (true) {
+            if (d.skip_left > 0) {
+                if (d.acc_len == 0) return null;
+                const take: usize = @intCast(@min(d.skip_left, d.acc_len));
+                d.consume(take);
+                d.skip_left -= take;
+                if (d.skip_left > 0) return null;
+                continue;
+            }
             const b = d.acc[0..d.acc_len];
             if (b.len < 2) return null;
             const fin = b[0] & 0x80 != 0;
@@ -139,16 +148,16 @@ pub const Decoder = struct {
                 return null;
             }
             // A frame larger than the accumulator can never complete: stream it into the drop counter.
-            if (hl + len > d.acc.len) {
+            if (len > d.acc.len -| hl) {
                 if (is_control) {
                     d.protocol_error = true;
                     return null;
                 }
                 return d.skipHuge(b, hl, len, op, fin);
             }
-            if (b.len < hl + len) return null;
-            const payload = b[hl .. hl + @as(usize, @intCast(len))];
             const total = hl + @as(usize, @intCast(len));
+            if (b.len < total) return null;
+            const payload = b[hl..total];
             if (is_control) {
                 // Copy into the message tail area is not needed: return a view, then shift on next call.
                 const f: Frame = .{ .opcode = op, .payload = d.stash(payload) };
@@ -197,12 +206,18 @@ pub const Decoder = struct {
 
     // Oversized frame: drop bytes as they arrive. Tracks the remainder in `skip_left`.
     fn skipHuge(d: *Decoder, b: []const u8, hl: usize, len: u64, op: u4, fin: bool) ?Frame {
-        _ = op;
         if (d.skip_left == 0) {
             if (b.len < hl) return null;
             d.skip_left = len;
             d.consume(hl);
-            if (fin) d.dropped += 1 else d.dropping = true;
+            if (op != Opcode.continuation) d.in_msg = true;
+            if (fin) {
+                d.in_msg = false;
+                d.dropping = false;
+                d.dropped += 1;
+            } else {
+                d.dropping = true;
+            }
         }
         const take: usize = @intCast(@min(d.skip_left, d.acc_len));
         d.consume(take);

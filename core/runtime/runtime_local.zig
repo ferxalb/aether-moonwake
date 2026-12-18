@@ -170,12 +170,13 @@ pub fn finishLocalOutcome(rt: *Runtime, outcome: moonwake.task_lifecycle.Termina
     rt.local.desk_req = 0;
     if (desk_internal) {
         if (rt.desk_confirm.confirm_id != 0) rt.setDeskConfirm(.{});
+        rt.releaseDeskOwner(desk_req);
         publishDeskResult(rt, desk_req, if (ok) .done else if (unverified) .unverified else .not_executed);
     } else {
         rt.emit(.local_result, if (ok) 0 else 1, text);
         _ = rt.finishTracked(tid, outcome, text);
     }
-    if (!rt.agent.active()) rt.tap.arm(false);
+    if (!rt.agent.active() and !rt.proc_active) rt.tap.arm(false);
 }
 
 /// Keeps the submitted request for escalateLocal. Called right after startLocal, before its result comes back.
@@ -198,10 +199,10 @@ pub fn escalateLocal(rt: *Runtime, reason: []const u8) bool {
     var buf: [256]u8 = undefined;
     const n = rt.local.request_len;
     @memcpy(buf[0..n], rt.local.request[0..n]);
+    if (!rt.tracker.escalate(tid, cur_gen, buf[0..n])) return false;
     rt.local.active = false;
     rt.local.from_task = false;
     rt.local.waiting_ax = false;
-    if (!rt.tracker.escalate(tid, cur_gen, buf[0..n])) return false;
     rt.publishSnapshot();
     rt.emitf(.status, 0, "{s}; asking the model", .{reason});
     rt.startModel(buf[0..n], .task, tid, true);

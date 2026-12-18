@@ -97,6 +97,7 @@ fn createFloatingPanel(w: f64, h: f64) Id {
 pub fn build(target: Id, mic_img: Id) ?Views {
     const win = createFloatingPanel(bar_w, win_h) orelse return null;
     const root_view = objc.view("MoonwakeHudRootView", 0, 0, bar_w, win_h) orelse return null;
+    objc.set(root_view, "setAccessibilityLabel:", objc.str("AETHER Moonwake"));
     objc.set(win, "setContentView:", root_view);
 
     const merge = glass.mergeContainer(bar_w, win_h, 14) orelse return null;
@@ -155,6 +156,7 @@ pub fn build(target: Id, mic_img: Id) ?Views {
     const esc = objc.button(0, 0, 0, 0, "", target, "onStop:") orelse return null;
     objc.setBool(esc, "setBordered:", false);
     objc.set(esc, "setKeyEquivalent:", objc.str("\x1b"));
+    objc.setBool(esc, "setAccessibilityElement:", false);
     objc.set(content, "addSubview:", esc);
 
     const menu = buildMenu(content, target) orelse return null;
