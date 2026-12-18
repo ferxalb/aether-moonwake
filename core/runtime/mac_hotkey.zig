@@ -48,9 +48,9 @@ pub fn register(callback: *const fn () void) bool {
     if (registered) return true;
     const rtld_now = 2;
     const lib = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", rtld_now) orelse return false;
-    const get_target: GetTargetFn = @ptrCast(dlsym(lib, "GetApplicationEventTarget") orelse return false);
-    const install: InstallFn = @ptrCast(dlsym(lib, "InstallEventHandler") orelse return false);
-    const reg: RegisterFn = @ptrCast(dlsym(lib, "RegisterEventHotKey") orelse return false);
+    const get_target: GetTargetFn = @ptrCast(@alignCast(dlsym(lib, "GetApplicationEventTarget") orelse return false));
+    const install: InstallFn = @ptrCast(@alignCast(dlsym(lib, "InstallEventHandler") orelse return false));
+    const reg: RegisterFn = @ptrCast(@alignCast(dlsym(lib, "RegisterEventHotKey") orelse return false));
 
     const target = get_target() orelse return false;
     on_press = callback;

@@ -14,7 +14,7 @@ const priority_high: isize = 90; // NSAccessibilityPriorityHigh
 /// Asks VoiceOver (when running) to speak `text` at high priority. Silent no-op without assistive technology.
 pub fn announce(text: []const u8) void {
     if (text.len == 0) return;
-    const post: PostFn = @ptrCast(dlsym(rtld_default, "NSAccessibilityPostNotificationWithUserInfo") orelse return);
+    const post: PostFn = @ptrCast(@alignCast(dlsym(rtld_default, "NSAccessibilityPostNotificationWithUserInfo") orelse return));
     const app = objc.get(objc.cls("NSApplication"), "sharedApplication") orelse return;
     const num: *const fn (Id, Id, isize) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     var values = [_]Id{ objc.strSlice(text), num(objc.cls("NSNumber"), objc.sel("numberWithInteger:"), priority_high) };
