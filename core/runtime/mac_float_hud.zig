@@ -61,7 +61,6 @@ const Hud = struct {
     bar_tint: Id = null,
     drop: glass.Surface = .{ .root = null, .content = null, .liquid = false },
     drop_dot: Id = null,
-    status_lbl: Id = null,
     prompt_field: Id = null,
     mic_btn: Id = null,
     stop_btn: Id = null,
@@ -94,7 +93,6 @@ pub fn init(cbs: Callbacks) bool {
     hud.bar_tint = v.bar_tint;
     hud.drop = v.drop;
     hud.drop_dot = v.drop_dot;
-    hud.status_lbl = v.status_lbl;
     hud.prompt_field = v.prompt_field;
     hud.mic_btn = v.mic_btn;
     hud.stop_btn = v.stop_btn;
@@ -123,7 +121,7 @@ pub fn show(mode: Mode, has_mic: bool) void {
         placeControls(false);
         glass.present(hud.win, frame, rise);
     }
-    if (hud.mode == .prompt) focusPrompt();
+    focusPrompt();
     applyState();
 }
 
@@ -160,14 +158,18 @@ pub fn setMode(mode: Mode, has_mic: bool) void {
     hud.mode = if (has_mic) mode else .prompt;
     if (!hud.ready or !hud.visible) return;
     applyMode();
-    if (hud.mode == .prompt) focusPrompt();
+    focusPrompt();
 }
 
 pub fn setState(vstate: VisualState, text: []const u8) void {
     const changed = vstate != hud.vstate;
     hud.vstate = vstate;
     if (!hud.ready) return;
-    if (text.len > 0) objc.set(hud.status_lbl, "setStringValue:", objc.strSlice(text));
+    if (vstate == .idle) {
+        setPlaceholder(defaultPlaceholder());
+    } else if (text.len > 0) {
+        setPlaceholder(objc.strSlice(text));
+    }
     if (changed or !hud.state_applied) applyState();
 }
 
@@ -234,9 +236,9 @@ fn retained(obj: Id) Id {
     return if (obj != null) objc.get(obj, "retain") else null;
 }
 
+/// Makes the bar the key window with the caret in the field. The panel is non-activating, so the app you were
+/// using stays frontmost while you type here.
 fn focusPrompt() void {
-    const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
-    objc.setBool(app, "activateIgnoringOtherApps:", true);
     objc.set(hud.win, "makeKeyAndOrderFront:", null);
     objc.set(hud.win, "makeFirstResponder:", hud.prompt_field);
 }
@@ -287,9 +289,7 @@ fn animated(obj: Id, animate: bool) Id {
 
 fn applyMode() void {
     const is_prompt = hud.mode == .prompt;
-    objc.setBool(hud.status_lbl, "setHidden:", is_prompt);
-    objc.setBool(hud.prompt_field, "setHidden:", !is_prompt);
-    objc.set(hud.prompt_field, "setPlaceholderString:", objc.str(if (hud.has_mic) "Control computer" else "No microphone — type a command"));
+    if (is_prompt or hud.vstate == .idle) setPlaceholder(defaultPlaceholder());
     const on = hud.has_mic and !is_prompt;
     const img = if (on) hud.mic_on else hud.mic_off;
     if (img != null) objc.set(hud.mic_btn, "setImage:", img);
@@ -391,4 +391,12 @@ fn doCommand(_: Id, _: Id, _: Id, text_view: Id, cmd: Id) callconv(.c) u8 {
     objc.set(hud.prompt_field, "setStringValue:", objc.strSlice(text));
     objc.set(text_view, "moveToEndOfDocument:", null);
     return 1;
+}
+
+fn defaultPlaceholder() Id {
+    return objc.str(if (!hud.has_mic) "No microphone — type a command" else if (hud.mode == .voice) "Speak or type to control your Mac" else "Control computer");
+}
+
+fn setPlaceholder(text: Id) void {
+    objc.set(hud.prompt_field, "setPlaceholderString:", text);
 }

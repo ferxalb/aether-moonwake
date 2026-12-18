@@ -27,7 +27,6 @@ pub const Views = struct {
     bar_tint: Id,
     drop: glass.Surface,
     drop_dot: Id,
-    status_lbl: Id,
     prompt_field: Id,
     mic_btn: Id,
     stop_btn: Id,
@@ -99,11 +98,8 @@ pub fn build(target: Id, mic_img: Id) ?Views {
 
     const ink = glass.systemColor("labelColor");
     const text_w = bar_w - text_x - btn - 16;
-    const status = objc.label(text_x, 12, text_w, 20, "Listening…", 15.0, 0.0, ink) orelse return null;
-    objc.setInt(status, "setLineBreakMode:", 4); // truncate tail
-    objc.setUInt(status, "setAutoresizingMask:", mask_width);
-    objc.set(content, "addSubview:", status);
-
+    // The field is always present and editable: typing works in voice mode too, and voice status shows as its
+    // placeholder, so the bar never has a state where you cannot type.
     const field = objc.view("NSTextField", text_x, 11, text_w, 22) orelse return null;
     objc.setBool(field, "setBordered:", false);
     objc.setBool(field, "setDrawsBackground:", false);
@@ -154,7 +150,6 @@ pub fn build(target: Id, mic_img: Id) ?Views {
         .bar_tint = tint,
         .drop = drop,
         .drop_dot = dot,
-        .status_lbl = status,
         .prompt_field = field,
         .mic_btn = mic,
         .stop_btn = stop,
