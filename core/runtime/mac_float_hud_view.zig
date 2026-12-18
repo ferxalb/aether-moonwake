@@ -47,7 +47,10 @@ fn canBecomeKey(_: Id, _: Id) callconv(.c) u8 {
 /// Custom root view hitTest: clicks in the transparent drop_gap below the bar pass through to underlying apps.
 fn rootHitTest(self: Id, _: Id, pt: cf.CGPoint) callconv(.c) Id {
     const bounds = objc.getRect(self, "bounds");
-    if (!model.pointInBar(pt.x, pt.y, bounds.size.width)) return null;
+    // hitTest: receives the point in the superview's coordinates; test the bar in this view's own coordinates.
+    const convert: *const fn (Id, Id, cf.CGPoint, Id) callconv(.c) cf.CGPoint = @ptrCast(&objc.objc_msgSend);
+    const local = convert(self, objc.sel("convertPoint:fromView:"), pt, objc.get(self, "superview"));
+    if (!model.pointInBar(local.x, local.y, bounds.size.width)) return null;
     const Super = extern struct { receiver: Id, super_class: Id };
     var sup: Super = .{ .receiver = self, .super_class = objc.cls("NSView") };
     const send_super: *const fn (*Super, Id, cf.CGPoint) callconv(.c) Id = @ptrCast(&objc_msgSendSuper);

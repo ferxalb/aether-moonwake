@@ -52,3 +52,41 @@ test "task_lifecycle: single terminal outcome, escalation, stale op and cross-ta
     try std.testing.expectEqual(b2.task_id, b3.superseded.?.task_id);
     try std.testing.expect(tr.revision > b3.superseded.?.revision);
 }
+
+test "task_lifecycle: generation zero is a real generation, never a wildcard" {
+    var tr: tl.Tracker = .{};
+    const b = tr.beginTask(7, .local, 0, 10, "type hi");
+    const op = tr.allocOp();
+    try std.testing.expect(tr.matchesOp(b.task_id, op, 0));
+    try std.testing.expect(!tr.matchesOp(b.task_id, op, 1)); // a bump away from 0 is stale
+    try std.testing.expect(!tr.matchesOp(0, op, 0)); // missing task identity is rejected
+    try std.testing.expect(!tr.matchesOp(b.task_id, 0, 0)); // missing op identity is rejected
+    try std.testing.expect(tr.matchesTask(b.task_id, 0));
+    try std.testing.expect(!tr.matchesTask(0, 0));
+    try std.testing.expect(!tr.matchesTask(b.task_id, 3));
+    try std.testing.expect(tr.beginConfirm(.action, 5, 1, "x") == null); // stale gen cannot open a prompt
+    const cid = tr.beginConfirm(.action, 5, 0, "x").?;
+    try std.testing.expect(!tr.resolveConfirm(0, cid, 5, .action, 0)); // legacy zero task id is not a wildcard
+    try std.testing.expect(!tr.resolveConfirm(b.task_id, 0, 5, .action, 0)); // zero confirm id is not a wildcard
+    try std.testing.expect(!tr.resolveConfirm(b.task_id, cid, 5, .action, 9));
+    try std.testing.expect(tr.resolveConfirm(b.task_id, cid, 5, .action, 0));
+    try std.testing.expect(tr.finish(0, .done, 20, "x") == null); // finish needs the exact task
+    try std.testing.expect(tr.finish(b.task_id, .done, 20, "x") != null);
+}
+
+test "task_lifecycle: retiring a rejected action keeps newer and safety prompts" {
+    var tr: tl.Tracker = .{};
+    const b = tr.beginTask(3, .model, 4, 10, "send");
+    _ = tr.beginConfirm(.action, 11, 4, "send?").?;
+    try std.testing.expect(!tr.retireConfirm(12)); // a different (older) action does not clear the prompt
+    try std.testing.expect(tr.capabilities().needs_confirm);
+    try std.testing.expect(tr.retireConfirm(11));
+    try std.testing.expect(!tr.capabilities().needs_confirm);
+    try std.testing.expectEqual(tl.TaskPhase.working, tr.phase);
+    const scid = tr.beginConfirm(.safety, 0, 4, "allow?").?;
+    try std.testing.expect(!tr.retireConfirm(0)); // safety prompts are never retired by an action rejection
+    try std.testing.expect(tr.resolveConfirm(b.task_id, scid, 0, .safety, 4));
+    const r = tr.reserveConfirmId();
+    try std.testing.expect(r > scid);
+    try std.testing.expect(!tr.capabilities().needs_confirm); // reserving changes no state
+}

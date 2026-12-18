@@ -45,7 +45,7 @@ pub fn formatCapabilitiesJson(buf: []u8) []const u8 {
     }) catch "{}";
 }
 
-pub fn confirmAlert(_: []const u8, _: []const u8, _: f64) bool {
+pub fn confirmAlert(_: []const u8, _: []const u8, _: f64, _: anytype) bool {
     return false; // headless Linux defaults to deny unless UI/explicit confirmation approves
 }
 

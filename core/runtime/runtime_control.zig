@@ -3,6 +3,7 @@ const std = @import("std");
 const moonwake = @import("moonwake");
 const sync = @import("sync.zig");
 const runtime = @import("runtime.zig");
+const jobs = @import("runtime_jobs.zig");
 
 const tl = moonwake.task_lifecycle;
 const Runtime = runtime.Runtime;
@@ -33,6 +34,11 @@ pub fn busy(rt: *Runtime) bool {
     return rt.snapshot().caps.is_active;
 }
 
+/// True while an accepted submission with this id is still queued for the decision thread (not yet handled).
+pub fn admissionPending(rt: *const Runtime, id: u64) bool {
+    return id != 0 and rt.handled_admission.load(.acquire) < id and rt.running.load(.acquire);
+}
+
 pub fn postControl(rt: *Runtime, m: Msg) bool {
     var tries: u32 = 0;
     while (!rt.inbox.pushControl(m)) : (tries += 1) {
@@ -42,11 +48,16 @@ pub fn postControl(rt: *Runtime, m: Msg) bool {
     return true;
 }
 
+/// Reserves a task id from the single id space shared by admissions and decision-thread tasks.
+pub fn reserveTaskId(rt: *Runtime) u64 {
+    return rt.next_reserved_task_id.fetchAdd(1, .acq_rel);
+}
+
 pub fn submitWithResult(rt: *Runtime, text: []const u8, mode: SubmitMode) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return .{ .status = .rejected_empty };
-    const tid = rt.next_reserved_task_id.fetchAdd(1, .acq_rel);
+    const tid = rt.reserveTaskId();
     var m: Msg = .{ .kind = .submit, .a = @backingInt(mode), .task_id = tid };
     m.setText(trimmed);
     if (!rt.postControl(m)) return .{ .status = .rejected_queue_full };
@@ -59,30 +70,35 @@ pub fn submitWithResult(rt: *Runtime, text: []const u8, mode: SubmitMode) tl.Adm
     };
 }
 
-pub fn stopWithResult(rt: *Runtime) tl.AdmitResult {
-    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+/// Records a stop request: the generation bump halts input at once; the watermark limits the stop to tasks admitted
+/// before it, and the epoch lets the decision thread apply it exactly once even if the queued message is lost.
+pub fn requestStop(rt: *Runtime) struct { epoch: u32, gen: u32 } {
     const new_gen = moonwake.moonwake_cancel(rt.engine);
-    _ = rt.stop_epoch.fetchAdd(1, .acq_rel);
-    rt.pause_target_gen.store(0, .release);
-    _ = rt.inbox.pushControl(.{ .kind = .stop, .gen = new_gen });
-    const s = rt.snapshot();
-    return .{ .status = .accepted, .task_id = s.task_id, .gen = new_gen, .revision = s.revision };
+    _ = rt.stop_watermark.fetchMax(rt.next_reserved_task_id.load(.acquire), .acq_rel);
+    const ep = rt.stop_epoch.fetchAdd(1, .acq_rel) +% 1;
+    return .{ .epoch = ep, .gen = new_gen };
 }
 
+pub fn stopWithResult(rt: *Runtime) tl.AdmitResult {
+    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    const s = rt.snapshot();
+    const req = rt.requestStop();
+    _ = rt.inbox.pushControl(.{ .kind = .stop, .a = req.epoch, .gen = req.gen });
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = req.gen, .revision = s.revision };
+}
+
+/// Pause is validated and applied atomically on the decision thread (target check, generation bump, agent pause), so
+/// a Pause aimed at a finished task can never bump or pause its replacement.
 pub fn pauseWithResult(rt: *Runtime) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
     const s = rt.snapshot();
     if (!s.caps.can_pause) {
         return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     }
-    const new_gen = moonwake.moonwake_cancel(rt.engine);
-    rt.pause_target_gen.store(new_gen, .release);
-    if (!rt.postControl(.{ .kind = .pause, .task_id = s.task_id, .gen = new_gen })) {
-        // Clear target gen so safety net cancels cleanly instead of stranding pause state.
-        _ = rt.pause_target_gen.cmpxchgStrong(new_gen, 0, .acq_rel, .monotonic);
-        return .{ .status = .rejected_queue_full, .task_id = s.task_id, .gen = new_gen, .revision = s.revision };
+    if (!rt.postControl(.{ .kind = .pause, .task_id = s.task_id, .b = s.revision })) {
+        return .{ .status = .rejected_queue_full, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     }
-    return .{ .status = .accepted, .task_id = s.task_id, .gen = new_gen, .revision = s.revision };
+    return .{ .status = .accepted, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
 }
 
 pub fn resumeWithResult(rt: *Runtime) tl.AdmitResult {
@@ -97,11 +113,38 @@ pub fn resumeWithResult(rt: *Runtime) tl.AdmitResult {
     return .{ .status = .accepted, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
 }
 
+pub fn deskConfirmSnapshot(rt: *Runtime) jobs.DeskConfirm {
+    rt.snap_mu.lock();
+    defer rt.snap_mu.unlock();
+    return rt.desk_confirm;
+}
+
+/// Decision thread: publishes (or clears, with confirm_id 0) the standalone desk-step confirmation.
+pub fn setDeskConfirm(rt: *Runtime, dc: jobs.DeskConfirm) void {
+    rt.snap_mu.lock();
+    rt.desk_confirm = dc;
+    rt.snap_mu.unlock();
+}
+
+/// Confirms a pending action. A zero `task_id`/`confirm_id` (legacy callers) is resolved here, at admission, to the
+/// exact pending confirmation published at that moment; the decision thread only ever sees exact identities.
 pub fn confirmWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, action_id: u64, approved: bool) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
     const s = rt.snapshot();
+    // An approval must name its action: action ids are unique for the runtime's lifetime, so a stale approval can
+    // only ever match its own prompt. An unidentified approval is never bound to whatever prompt is current.
+    if (action_id == 0) return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     if (!s.caps.needs_confirm or s.confirm_kind != .action) {
-        return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+        // A standalone desk step (no tracked task) awaiting confirmation.
+        const dc = rt.deskConfirmSnapshot();
+        if (dc.confirm_id == 0) return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
+        if (task_id != 0 or (confirm_id != 0 and confirm_id != dc.confirm_id) or action_id != dc.action_id) {
+            return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = dc.gen, .revision = s.revision };
+        }
+        if (!rt.postControl(.{ .kind = .confirm, .a = action_id, .confirm_id = dc.confirm_id, .gen = dc.gen, .flag = approved })) {
+            return .{ .status = .rejected_queue_full, .gen = dc.gen, .revision = s.revision };
+        }
+        return .{ .status = .accepted, .gen = dc.gen, .revision = s.revision };
     }
     if ((task_id != 0 and task_id != s.task_id) or (confirm_id != 0 and confirm_id != s.confirm_id) or action_id != s.confirm_action_id) {
         return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
@@ -109,8 +152,8 @@ pub fn confirmWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, action_id:
     if (!rt.postControl(.{
         .kind = .confirm,
         .a = action_id,
-        .task_id = if (task_id != 0) task_id else s.task_id,
-        .confirm_id = if (confirm_id != 0) confirm_id else s.confirm_id,
+        .task_id = s.task_id,
+        .confirm_id = s.confirm_id,
         .gen = s.gen,
         .flag = approved,
     })) {
@@ -125,13 +168,16 @@ pub fn safetyAnswerWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, appro
     if (!s.caps.needs_confirm or s.confirm_kind != .safety) {
         return .{ .status = .rejected_invalid_state, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     }
+    // A safety check has no action id: an approval must carry the confirmation id it answers, so a stale approval
+    // can never authorize a newer prompt. An unidentified denial is still honored (it grants nothing).
+    if (approved and confirm_id == 0) return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     if ((task_id != 0 and task_id != s.task_id) or (confirm_id != 0 and confirm_id != s.confirm_id)) {
         return .{ .status = .rejected_stale, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
     }
     if (!rt.postControl(.{
         .kind = .safety_answer,
-        .task_id = if (task_id != 0) task_id else s.task_id,
-        .confirm_id = if (confirm_id != 0) confirm_id else s.confirm_id,
+        .task_id = s.task_id,
+        .confirm_id = s.confirm_id,
         .gen = s.gen,
         .flag = approved,
     })) {
@@ -140,22 +186,16 @@ pub fn safetyAnswerWithResult(rt: *Runtime, task_id: u64, confirm_id: u64, appro
     return .{ .status = .accepted, .task_id = s.task_id, .gen = s.gen, .revision = s.revision };
 }
 
-/// Decision thread: finishes the tracked task with a single guaranteed terminal `.finished` event.
+/// Decision thread: finishes the tracked task with a single guaranteed terminal `.finished` event. The terminal
+/// state is published before the event, so a consumer that lost the event to ring overflow still recovers the
+/// outcome from the snapshot.
 pub fn finishTracked(rt: *Runtime, task_id: u64, outcome: tl.TerminalOutcome, text: []const u8) bool {
     const now = sync.now();
     const res = rt.tracker.finish(task_id, outcome, now, text) orelse return false;
-    rt.last_finish_ns = now;
-    rt.last_finish = switch (outcome) {
-        .done => .done,
-        .stopped => .stopped,
-        .failed, .unverified => .failed,
-        .none => .none,
-    };
     rt.publishSnapshot();
     rt.emitCorrelated(.finished, outcome.toLegacyOutcome(), res.task_id, 0, res.revision, res.gen, @backingInt(outcome), text);
     return true;
 }
-
 /// Decision thread: emits a superseded `.finished(.stopped)` event for a displaced active task.
 pub fn emitSuperseded(rt: *Runtime, sup: tl.Superseded) void {
     rt.emitCorrelated(.finished, tl.TerminalOutcome.stopped.toLegacyOutcome(), sup.task_id, 0, sup.revision, sup.gen, @backingInt(tl.TerminalOutcome.stopped), "Superseded.");
@@ -182,7 +222,21 @@ pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_i
     if (n > 0) @memcpy(e.text[0..n], text[0..n]);
     e.len = @intCast(n);
     rt.ev_len += 1;
+    // Results a waiter needs are also retained apart from the ring (bounded; see runtime_results.zig).
+    switch (kind) {
+        .finished => rt.results.put(task_id, .finished, 0, id, outcome, text),
+        .local_result => rt.results.put(task_id, .local_result, 0, id, outcome, text),
+        .admitted => rt.results.put(id, .admitted, task_id, 0, 0, text),
+        else => {},
+    }
     rt.ev_cond.broadcast();
+}
+
+/// Thread-safe. How the request or task `id` ended (or which task it joined), if still retained.
+pub fn resultOf(rt: *Runtime, id: u64) ?@import("runtime_results.zig").Record {
+    rt.ev_mutex.lock();
+    defer rt.ev_mutex.unlock();
+    return rt.results.get(id);
 }
 
 pub fn nextEvent(rt: *Runtime, deadline_ns: u64, out: *runtime.Event) bool {
@@ -223,17 +277,23 @@ pub fn post(rt: *Runtime, m: Msg) void {
     }
 }
 
+/// Decision thread only: stamps the event with the live (possibly not yet published) tracker identity.
 pub fn emit(rt: *Runtime, kind: EventKind, id: u64, text: []const u8) void {
-    const s = rt.tracker.snapshot(rt.voice_active.load(.acquire));
+    rt.emitCorrelated(kind, id, rt.tracker.task_id, 0, rt.tracker.revision, rt.tracker.gen, 0, text);
+}
+
+/// Any other thread (voice, link, tools): stamps the event from the published snapshot, never the live tracker.
+pub fn emitAsync(rt: *Runtime, kind: EventKind, id: u64, text: []const u8) void {
+    const s = rt.snapshot();
     rt.emitCorrelated(kind, id, s.task_id, 0, s.revision, s.gen, 0, text);
 }
 
 pub fn emitWarning(rt: *Runtime, text: []const u8) void {
-    rt.emit(.warning, 0, text);
+    rt.emitAsync(.warning, 0, text);
 }
 
 pub fn emitPartial(rt: *Runtime, text: []const u8) void {
-    rt.emit(.transcript_partial, 0, text);
+    rt.emitAsync(.transcript_partial, 0, text);
 }
 
 pub fn emitf(rt: *Runtime, kind: EventKind, id: u64, comptime fmt: []const u8, args: anytype) void {
@@ -245,6 +305,12 @@ pub fn emitf(rt: *Runtime, kind: EventKind, id: u64, comptime fmt: []const u8, a
 pub fn feedOne(rt: *Runtime, ev: moonwake.abi.Event) void {
     var acc: u32 = 0;
     _ = rt.engine.feed(sync.now(), &.{ev}, &acc);
+}
+
+/// Decision thread: feeds one event and returns whether the engine applied it.
+pub fn feedStatus(rt: *Runtime, ev: moonwake.abi.Event) moonwake.abi.Status {
+    var acc: u32 = 0;
+    return rt.engine.feed(sync.now(), &.{ev}, &acc);
 }
 
 pub fn statsSnapshot(rt: *Runtime) runtime.Stats {

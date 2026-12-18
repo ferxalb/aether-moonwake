@@ -67,11 +67,10 @@ test "regression: stop is never lost when data inbox is saturated with frames" {
     while (pushed < 200) : (pushed += 1) {
         if (!rt.inbox.push(.{ .kind = .frame })) break;
     }
-    // Control lane must still accept stop immediately and leave pause_target_gen clear.
+    // Control lane must still accept stop immediately.
     const st = rt.stopWithResult();
     try std.testing.expectEqual(tl.AdmitStatus.accepted, st.status);
     sync.sleepNs(20 * std.time.ns_per_ms);
-    try std.testing.expectEqual(@as(u32, 0), rt.pause_target_gen.load(.acquire));
     try std.testing.expect(!rt.busy());
 }
 
@@ -162,7 +161,7 @@ test "regression: voice start/stop/recreate and destroy cleanly tracks voice_act
     try std.testing.expect(rt.snapshot().voice_active);
     v1.destroy();
     try std.testing.expect(!rt.snapshot().voice_active);
-    try std.testing.expect(rt.voice == null);
+    try std.testing.expect(rt.voice.load(.acquire) == null);
 
     // Recreate cleanly on same runtime.
     const v2 = try Voice.create(rt, .{ .external_audio = true });

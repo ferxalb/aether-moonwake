@@ -87,6 +87,18 @@ pub const Capturer = struct {
         return c;
     }
 
+    /// Releases the bitmap contexts, colour space and frame buffers. Call only after the capture worker has been
+    /// joined. The process-wide ScreenCaptureKit stream is left to the PAL; it holds no reference to these buffers.
+    pub fn deinit(c: *Capturer, gpa: std.mem.Allocator) void {
+        for (0..2) |i| {
+            cf.CGContextRelease(c.ctxs[i]);
+            gpa.free(c.bufs[i]);
+        }
+        cf.CGContextRelease(c.scratch_ctx);
+        gpa.free(c.scratch);
+        cf.CGColorSpaceRelease(c.cs);
+    }
+
     fn bitmap(buf: []u8, display: Display, cs: cf.CGColorSpaceRef) !cf.CGContextRef {
         return cf.CGBitmapContextCreate(buf.ptr, display.model_w, display.model_h, 8, display.model_w * 4, cs, cf.kCGImageAlphaNoneSkipFirst | cf.kCGBitmapByteOrder32Little) orelse error.BitmapContext;
     }

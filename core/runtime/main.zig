@@ -15,6 +15,7 @@ const moonwake = @import("moonwake");
 const rtm = @import("runtime.zig");
 const mac = @import("platform.zig");
 const sync = @import("sync.zig");
+const signals = @import("main_signal.zig");
 const io = @import("stdio.zig");
 const mcp = @import("mcp.zig");
 const service = @import("service.zig");
@@ -198,7 +199,7 @@ pub fn main(init: std.process.Init) u8 {
     @import("model_preferences.zig").apply(&f);
     var key_buf: [256]u8 = undefined;
     const key = loadKey(&key_buf);
-    const sigset = blockSignals(); // before any runtime thread exists, so all of them inherit the mask
+    const sigset = signals.blockSignals(); // before any runtime thread exists, so all of them inherit the mask
     const rt = rtm.Runtime.create(gpa, .{
         .model = f.model,
         .reasoning_effort = f.effort,
@@ -221,8 +222,11 @@ pub fn main(init: std.process.Init) u8 {
         io.print(2, "moonwake: cannot start runtime: {s}\n", .{@errorName(e)});
         return 3;
     };
-    defer rt.destroy();
-    installSigint(rt, sigset);
+    defer {
+        signals.clear();
+        rt.destroy();
+    }
+    signals.install(rt, sigset);
 
     if (eq(cmd, "run")) {
         if (f.n_pos == 0) {
@@ -271,43 +275,6 @@ pub fn loadKey(buf: []u8) ?[]const u8 {
     return mac.keychainLoad("openai_api_key", buf);
 }
 
-// ------------------------------------------------------------------------------------------------ SIGINT
-
-// SIGINT/SIGTERM are blocked in every thread and received by one thread with sigwait, so stopping runs in normal
-// context (it may lock and queue). First signal: stop the task (generation bump first, then the agent). Second
-// signal within a task: exit.
-var sig_rt: ?*rtm.Runtime = null;
-var sig_count: std.atomic.Value(u32) = .init(0);
-
-fn blockSignals() std.c.sigset_t {
-    var set: std.c.sigset_t = undefined;
-    _ = std.c.sigemptyset(&set);
-    _ = std.c.sigaddset(&set, std.c.SIG.INT);
-    _ = std.c.sigaddset(&set, std.c.SIG.TERM);
-    // An inherited SIG_IGN (background jobs of non-interactive shells) would discard the signal even while blocked.
-    var dfl: std.c.Sigaction = .{ .handler = .{ .handler = std.c.SIG.DFL }, .mask = std.mem.zeroes(std.c.sigset_t), .flags = 0 };
-    _ = std.c.sigaction(std.c.SIG.INT, &dfl, null);
-    _ = std.c.sigaction(std.c.SIG.TERM, &dfl, null);
-    var old: std.c.sigset_t = undefined;
-    _ = std.c.pthread_sigmask(std.c.SIG.BLOCK, &set, &old);
-    return set;
-}
-
-fn signalThread(set_in: std.c.sigset_t) void {
-    var set = set_in;
-    while (true) {
-        var sig: c_int = 0;
-        if (std.c.sigwait(&set, &sig) != 0) continue;
-        if (sig == @backingInt(std.c.SIG.TERM) or sig_count.fetchAdd(1, .monotonic) >= 1) std.c._exit(130);
-        if (sig_rt) |rt| rt.stop();
-    }
-}
-
-fn installSigint(rt: *rtm.Runtime, set: std.c.sigset_t) void {
-    sig_rt = rt;
-    _ = sync.spawn(signalThread, .{set}) catch {};
-}
-
 // ------------------------------------------------------------------------------------------------ output
 
 fn printEvent(ev: *const rtm.Event, f: *const Flags, t0: u64) void {
@@ -322,7 +289,7 @@ fn printEvent(ev: *const rtm.Event, f: *const Flags, t0: u64) void {
         return;
     }
     switch (ev.kind) {
-        .assistant_delta, .transcript_partial, .speech => return,
+        .assistant_delta, .transcript_partial, .speech, .admitted => return,
         .usage => io.print(2, "  [{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
         .assistant, .local_result => io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
         .finished => if (ev.id != @backingInt(moonwake.agent.Outcome.done)) io.print(1, "[{d:7.2}s] {s}\n", .{ t, ev.textSlice() }),
@@ -358,7 +325,7 @@ fn stdinToRuntime(rt: *rtm.Runtime) void {
     while (reader.next()) |line| {
         const t = std.mem.trim(u8, line, " \t");
         if (t.len == 0) continue;
-        sig_count.store(0, .monotonic);
+        signals.count.store(0, .monotonic);
         rt.submit(t, .auto);
     }
 }
@@ -394,7 +361,7 @@ fn chat(gpa: std.mem.Allocator, rt: *rtm.Runtime, f: *const Flags) u8 {
     while (reader.next()) |line| {
         const t = std.mem.trim(u8, line, " \t");
         if (t.len == 0) continue;
-        sig_count.store(0, .monotonic);
+        signals.count.store(0, .monotonic);
         rt.submit(t, .auto);
     }
     _ = gpa;
@@ -446,5 +413,5 @@ fn keyCmd(f: *const Flags) u8 {
 test {
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = .{ @import("mac.zig"), @import("mac_float_place.zig"), @import("mac_float_history.zig"), @import("mac_hotkey.zig"), @import("mac_hud_test.zig") };
-    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig") };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig") };
 }

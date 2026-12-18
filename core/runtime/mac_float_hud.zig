@@ -40,7 +40,13 @@ const Hud = struct {
     mode: Mode = .voice,
     has_mic: bool = true,
     show_stop: bool = false,
+    /// Desired spinner state from the view model; `drop_out` is what is rendered. They are reconciled on every
+    /// visibility transition and view-model update (rendered = desired and visible), so the spinner returns on
+    /// reopen and never animates while hidden.
     show_spinner: bool = false,
+    drop_out: bool = false,
+    /// Desired corner control; shown only while visible.
+    corner_kind: corner.Kind = .hidden,
     bar_tint_kind: model.BarTint = .none,
     mic_visual: model.MicVisual = .off,
     cbs: ?Callbacks = null,
@@ -111,6 +117,10 @@ pub fn show(mode: Mode, has_mic: bool) void {
         hud.placed = frame.origin;
         placeControls(false);
         glass.present(hud.win, frame, rise);
+        // Reopen with the current base tint, spinner and corner control (all may have changed while hidden).
+        glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
+        syncDroplet();
+        corner.update(hud.corner_kind);
     }
     focusPrompt();
 }
@@ -119,15 +129,12 @@ pub fn hide() void {
     if (!hud.ready or !hud.visible) return;
     hud.visible = false;
     glass.cancelPerform(hud.target, "onRestoreTint:");
+    // The cancelled timer would have ended a success flash: restore the base tint now so the bar never reopens green.
+    glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
     const cur = objc.getRect(hud.win, "frame");
     if (place.dragged(cur.origin, hud.placed)) hud.pin = place.pinOf(cur);
     glass.dismiss(hud.win, rise);
-    if (hud.show_spinner) {
-        hud.show_spinner = false;
-        setDroplet(false);
-    } else {
-        objc.set(hud.drop_spinner, "stopAnimation:", null);
-    }
+    syncDroplet(); // the desired state is kept for reopen; nothing animates while hidden
     corner.update(.hidden);
     hideBubble();
 }
@@ -179,16 +186,16 @@ pub fn applyViewModel(vm: model.ViewModel) void {
         if (hud.visible) layout(false) else placeControls(false);
     }
 
-    if (vm.show_spinner != hud.show_spinner or !hud.applied_once) {
-        hud.show_spinner = vm.show_spinner;
-        setDroplet(vm.show_spinner and hud.visible);
-    }
+    hud.show_spinner = vm.show_spinner;
+    if (!hud.applied_once) setDroplet(hud.drop_out); // establish the initial rendered state
+    syncDroplet();
 
     const ck: corner.Kind = switch (vm.corner) {
         .hidden => .hidden,
         .pausable => .pausable,
         .resumable => .resumable,
     };
+    hud.corner_kind = ck;
     corner.update(if (hud.visible) ck else .hidden);
     hud.applied_once = true;
 }
@@ -221,7 +228,13 @@ pub fn hideBubble() void {
 }
 
 fn flashSuccess() void {
-    if (!hud.ready or !hud.visible) return;
+    if (!hud.ready) return;
+    if (!hud.visible) {
+        // No flash while hidden, but the base tint still changes, so the bar does not reopen with a stale tint.
+        glass.cancelPerform(hud.target, "onRestoreTint:");
+        glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
+        return;
+    }
     glass.applyTint(hud.bar, hud.bar_tint, glass.withAlpha(glass.systemColor("systemGreenColor"), 0.30));
     glass.performLater(hud.target, "onRestoreTint:", success_s);
 }
@@ -329,7 +342,15 @@ fn tintFor(kind: model.BarTint) Id {
     };
 }
 
+/// Renders the spinner droplet as desired-and-visible when that differs from what is on screen.
+fn syncDroplet() void {
+    const want = hud.show_spinner and hud.visible;
+    if (want == hud.drop_out) return;
+    setDroplet(want);
+}
+
 fn setDroplet(out: bool) void {
+    hud.drop_out = out;
     const motion = !glass.reduceMotion();
     const cur = objc.getRect(hud.drop.root, "frame");
     const frame: cf.CGRect = .{ .origin = .{ .x = cur.origin.x, .y = view.dropY(out) }, .size = cur.size };

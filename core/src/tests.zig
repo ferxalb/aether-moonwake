@@ -10,6 +10,7 @@ const tests_engine_b = @import("tests_engine_b.zig");
 const tests_engine_c = @import("tests_engine_c.zig");
 const tests_engine_d = @import("tests_engine_d.zig");
 const tests_engine_risk = @import("tests_engine_risk.zig");
+const tests_engine_self_press = @import("tests_engine_self_press.zig");
 pub const axEv = tests_engine_a.axEv;
 pub const propose = tests_engine_a.propose;
 pub const result = tests_engine_a.result;
@@ -97,5 +98,6 @@ test {
     _ = tests_engine_b;
     _ = tests_engine_c;
     _ = tests_engine_d;
+    _ = tests_engine_self_press;
     _ = @import("task_lifecycle_test.zig");
 }

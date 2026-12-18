@@ -76,7 +76,7 @@ pub const Voice = struct {
             v.running.store(false, .release);
             return e;
         };
-        v.rt.voice = v;
+        v.rt.voice.store(v, .release);
         v.rt.setVoiceActive(true);
     }
 
@@ -87,7 +87,7 @@ pub const Voice = struct {
         }
         v.mic.stop();
         v.ws.close();
-        if (v.rt.voice == v) v.rt.voice = null;
+        _ = v.rt.voice.cmpxchgStrong(v, null, .acq_rel, .acquire);
         v.rt.setVoiceActive(false);
     }
 

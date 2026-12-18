@@ -21,10 +21,16 @@ pub const Tap = struct {
     ctx: ?*anyopaque,
     /// only report while armed (a task is running); disarmed costs one branch per event
     armed: std.atomic.Value(bool) = .init(false),
+    /// While disarmed with a paused task: only a hardware Escape is reported (emergency Stop), even with the bar hidden.
+    escape_only: std.atomic.Value(bool) = .init(false),
     run_loop: ?cf.CFRunLoopRef = null,
     port: ?cf.CFMachPortRef = null,
     thread: ?std.Thread = null,
     ok: std.atomic.Value(u8) = .init(0), // 0 starting, 1 tap, 2 failed
+    /// Persistent shutdown request, synchronized with run-loop publication by `life_mu`: a worker that finishes
+    /// starting after `stop` sees it and exits instead of entering its run loop.
+    shutdown: std.atomic.Value(bool) = .init(false),
+    life_mu: sync.Mutex = .{},
     last_x: f64 = -1,
     last_y: f64 = -1,
     /// Diagnostics of the event that last fired `on_input` (which input counted as a takeover): CGEventType,
@@ -40,6 +46,7 @@ pub const Tap = struct {
 
     pub fn start(t: *Tap) void {
         t.own_pid = std.c.getpid();
+        t.shutdown.store(false, .release);
         t.thread = sync.spawn(run, .{t}) catch {
             t.ok.store(2, .release);
             return;
@@ -60,16 +67,41 @@ pub const Tap = struct {
             t.ok.store(2, .release);
             return;
         };
-        t.port = port;
         const src = cf.CFMachPortCreateRunLoopSource(null, port, 0) orelse {
+            cf.CFRelease(port);
             t.ok.store(2, .release);
             return;
         };
-        t.run_loop = cf.CFRunLoopGetCurrent();
-        cf.CFRunLoopAddSource(t.run_loop.?, src, cf.kCFRunLoopCommonModes);
-        cf.CGEventTapEnable(port, true);
-        t.ok.store(1, .release);
-        cf.CFRunLoopRun();
+        defer cf.CFRelease(src);
+        defer cf.CFRelease(port);
+        {
+            t.life_mu.lock();
+            defer t.life_mu.unlock();
+            if (t.shutdown.load(.acquire)) {
+                t.ok.store(2, .release);
+                return;
+            }
+            t.port = port;
+            t.run_loop = cf.CFRunLoopGetCurrent();
+            cf.CFRunLoopAddSource(t.run_loop.?, src, cf.kCFRunLoopCommonModes);
+            cf.CGEventTapEnable(port, true);
+            t.ok.store(1, .release);
+        }
+        // Bounded slices instead of CFRunLoopRun: a CFRunLoopStop that lands before the loop starts running would
+        // be lost, so the shutdown flag is rechecked every slice (stop latency <= 100 ms, no busy wait).
+        // kCFRunLoopRunFinished means the mode has no source left (the tap port was invalidated): the loop would
+        // return at once forever, so the tap reports itself unavailable instead of spinning.
+        while (!t.shutdown.load(.acquire)) {
+            if (cf.CFRunLoopRunInMode(cf.kCFRunLoopDefaultMode, 0.1, 0) == cf.kCFRunLoopRunFinished) {
+                t.ok.store(2, .release);
+                break;
+            }
+        }
+        t.life_mu.lock();
+        cf.CGEventTapEnable(port, false);
+        t.port = null;
+        t.run_loop = null;
+        t.life_mu.unlock();
     }
 
     fn callback(_: cf.CGEventTapProxy, ty: cf.CGEventType, e: cf.CGEventRef, info: ?*anyopaque) callconv(.c) ?cf.CGEventRef {
@@ -78,7 +110,8 @@ pub const Tap = struct {
             if (t.port) |p| cf.CGEventTapEnable(p, true);
             return e;
         }
-        if (!t.armed.load(.acquire)) return e;
+        const armed = t.armed.load(.acquire);
+        if (!armed and !t.escape_only.load(.acquire)) return e;
         const p = cf.CGEventGetLocation(e);
         const tag = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUserData);
         const pid = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUnixProcessID);
@@ -89,6 +122,7 @@ pub const Tap = struct {
             }
             return e;
         }
+        if (!armed and (ty != cf.EventType.key_down or cf.CGEventGetIntegerValueField(e, cf.kCGKeyboardEventKeycode) != 0x35)) return e;
         if (ty == cf.EventType.scroll_wheel) {
             if (cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventMomentumPhase) != 0) return e;
             if (cf.CGEventGetIntegerValueField(e, cf.kCGScrollWheelEventPointDeltaAxis1) == 0 and
@@ -151,18 +185,27 @@ pub const Tap = struct {
 
     pub fn arm(t: *Tap, on: bool) void {
         t.last_x = -1;
+        t.escape_only.store(false, .release);
         t.armed.store(on, .release);
+    }
+
+    /// Disarmed except for Escape (a paused task stays stoppable while the bar is hidden).
+    pub fn armEscapeOnly(t: *Tap) void {
+        t.armed.store(false, .release);
+        t.escape_only.store(true, .release);
     }
 
     pub fn stop(t: *Tap) void {
         t.armed.store(false, .release);
-        if (t.port) |p| cf.CGEventTapEnable(p, false);
-        if (t.run_loop) |rl| cf.CFRunLoopStop(rl);
+        {
+            t.life_mu.lock();
+            defer t.life_mu.unlock();
+            t.shutdown.store(true, .release);
+            if (t.run_loop) |rl| cf.CFRunLoopStop(rl);
+        }
         if (t.thread) |th| {
             th.join();
             t.thread = null;
         }
-        t.run_loop = null;
-        t.port = null;
     }
 };

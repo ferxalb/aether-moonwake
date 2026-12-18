@@ -360,7 +360,7 @@ pub fn applyAx(rt: *Runtime) void {
     std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &rt.ax_ids, &rt.ax_seen);
     rt.ax_fresh_seq = rt.engine.seq;
     if (rt.local.active and rt.local.waiting_ax) {
-        if (rt.local.gen != 0 and rt.local.gen != moonwake.moonwake_current_gen(rt.engine)) {
+        if (rt.local.gen != moonwake.moonwake_current_gen(rt.engine)) {
             rt.finishLocalOutcome(.stopped, "Stopped.");
         } else {
             rt.resolveLocal();

@@ -88,4 +88,15 @@ pub const LocalCmd = struct {
     request: [256]u8 = undefined,
     request_len: u16 = 0, // 0: no handoff (local-only mode, or the request did not fit)
     gen: u32 = 0, // engine generation at start: a stop or takeover since then cancels the handoff
+    desk_req: u64 = 0, // desk-step request this command answers (desk_internal only)
 };
+
+/// A pending confirmation for a standalone desk step (no tracked task). `confirm_id` 0 means none pending.
+pub const DeskConfirm = struct {
+    confirm_id: u64 = 0,
+    action_id: u64 = 0,
+    gen: u32 = 0,
+};
+
+/// Desk-step outcomes published through Runtime.desk_result (low two bits).
+pub const DeskOutcome = enum(u2) { not_executed = 0, done = 1, unverified = 2 };

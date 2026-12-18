@@ -97,7 +97,7 @@ pub fn engineCmd(rt: *Runtime, c: *const abi.Command) void {
                     rt.bumpStats("takeovers", 1);
                     rt.takeover_active = true;
                     rt.setCapture(0);
-                    rt.tap.arm(false);
+                    rt.tap.armEscapeOnly(); // paused: Escape still stops it, even with the bar hidden
                     rt.publishSnapshot();
                 }
                 if (rt.local.active) rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
@@ -139,6 +139,7 @@ pub fn labelOf(rt: *Runtime, action_id: u64) []const u8 {
 
 pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
     const now = sync.now();
+    if (reason != 0) retireRejectedConfirm(rt, id);
     // function-tool actions
     for (rt.fn_actions[0..rt.n_fn_actions], 0..) |fa, k| {
         if (fa.action_id != id) continue;
@@ -178,12 +179,25 @@ pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
     rt.agent.actionOutcome(now, id, reason, detail);
 }
 
+/// An engine rejection (expired, declined, cancelled or replaced action) retires the matching pending action
+/// confirmation, so a late answer cannot report "Confirmed." for an action that no longer exists.
+fn retireRejectedConfirm(rt: *Runtime, action_id: u64) void {
+    var changed = rt.tracker.retireConfirm(action_id);
+    if (rt.desk_confirm.confirm_id != 0 and rt.desk_confirm.action_id == action_id) {
+        rt.setDeskConfirm(.{});
+        changed = true;
+    }
+    if (!changed) return;
+    if (rt.ui_confirm_pending == action_id) rt.ui_confirm_pending = 0;
+    rt.publishSnapshot();
+}
+
 pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
     const ckind: moonwake.task_lifecycle.ConfirmKind = if (kind == .safety) .safety else .action;
     const is_desk_step = kind != .safety and rt.local.active and rt.local.desk_internal and rt.local.action_id == id;
     var tid: u64 = 0;
     var cid: u64 = 0;
-    var gen: u32 = moonwake.moonwake_current_gen(rt.engine);
+    var gen: u32 = undefined;
     if (rt.tracker.isActive()) {
         gen = rt.tracker.gen;
         cid = rt.tracker.beginConfirm(ckind, id, gen, text) orelse return;
@@ -191,32 +205,29 @@ pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
         rt.publishSnapshot();
         rt.emitCorrelated(.confirm_request, id, tid, cid, rt.tracker.revision, gen, 0, text);
     } else if (is_desk_step) {
+        // Standalone desk step: published apart from the tracker so Runtime.confirm/odr_confirm can admit it.
         gen = rt.local.gen;
-        rt.emitCorrelated(.confirm_request, id, 0, 0, rt.tracker.revision, gen, 0, text);
+        cid = rt.tracker.reserveConfirmId();
+        rt.setDeskConfirm(.{ .confirm_id = cid, .action_id = id, .gen = gen });
+        rt.emitCorrelated(.confirm_request, id, 0, cid, rt.tracker.revision, gen, 0, text);
     } else {
         return;
     }
+    const deny: Msg = if (kind == .safety)
+        .{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false }
+    else
+        .{ .kind = .confirm, .a = id, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false };
     switch (rt.opts.confirm) {
         .ui => rt.ui_confirm_pending = id, // the attached UI answers with confirm()/safety
-        .deny => {
-            if (kind == .safety) {
-                _ = rt.postControl(.{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
-            } else {
-                _ = rt.postControl(.{ .kind = .confirm, .a = id, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
-            }
-        },
+        // Automatic denials are applied here, on the decision thread, through the same correlated handler: they
+        // never wait for space in the inbox this thread drains, so they cannot be lost.
+        .deny => rt.handle(&deny),
         .dialog => {
             var j: ConfirmJob = .{ .kind = kind, .id = id, .task_id = tid, .confirm_id = cid, .gen = gen };
             const n = @min(text.len, j.text.len);
             @memcpy(j.text[0..n], text[0..n]);
             j.len = @intCast(n);
-            if (!rt.confirm_q.push(j)) {
-                if (kind == .safety) {
-                    _ = rt.postControl(.{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
-                } else {
-                    _ = rt.postControl(.{ .kind = .confirm, .a = id, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false });
-                }
-            }
+            if (!rt.confirm_q.push(j)) rt.handle(&deny);
         },
     }
 }
@@ -231,24 +242,43 @@ pub fn safetyAnswer(rt: *Runtime, approved: bool) void {
 pub fn onTapInput(ctx: ?*anyopaque, ev: mac.TapEvent) void {
     const rt: *Runtime = @ptrCast(@alignCast(ctx.?));
     const emergency = (ev.flags & abi.UserInputFlag.emergency) != 0;
+    // Escape on a paused task (reported only by an Escape-only tap) is an emergency Stop of that task.
+    if (emergency and rt.snapshot().phase == .paused) {
+        _ = rt.stopWithResult();
+        return;
+    }
+    var bumped = false;
     var bumped_gen: u32 = 0;
+    // Without a bump the event names the published task; a bump captures its owner atomically with the bump
+    // (runtime_owner.zig), so a delayed event can never interrupt a replacement.
+    var owner = rt.snapshot().task_id;
+    var owner_desk: u64 = 0;
     // Immediate atomic cancel on emergency kill-switch or in legacy (non-background-first) mode.
     // In background-first mode, non-emergency human input is evaluated by the engine's conflict detector
     // so unrelated human activity in another window never causes a false-positive takeover.
     if (emergency or !rt.opts.background_first) {
-        bumped_gen = moonwake.moonwake_cancel(rt.engine);
-        rt.takeover_target_gen.store(bumped_gen, .release);
+        const tc = rt.tapCancel();
+        bumped_gen = tc.gen;
+        owner = tc.task_id;
+        owner_desk = tc.desk_req;
+        bumped = true;
         rt.tap.arm(false);
     }
-    if (!rt.inbox.pushControl(.{ .kind = .user_input, .tap_ev = ev, .gen = bumped_gen }) and bumped_gen != 0) {
-        _ = rt.takeover_target_gen.cmpxchgStrong(bumped_gen, 0, .acq_rel, .monotonic);
+    if (!rt.inbox.pushControl(.{ .kind = .user_input, .tap_ev = ev, .flag = bumped, .gen = bumped_gen, .task_id = owner, .op_id = owner_desk }) and bumped) {
+        _ = rt.takeover_target_gen.cmpxchgStrong(@as(u64, bumped_gen) + 1, 0, .acq_rel, .monotonic);
     }
 }
 
-pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped_gen: u32) void {
-    defer if (bumped_gen != 0) {
-        _ = rt.takeover_target_gen.cmpxchgStrong(bumped_gen, 0, .acq_rel, .monotonic);
+pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped: bool, bumped_gen: u32, owner: u64, owner_desk: u64) void {
+    defer if (bumped) {
+        _ = rt.takeover_target_gen.cmpxchgStrong(@as(u64, bumped_gen) + 1, 0, .acq_rel, .monotonic);
     };
+    // A bumped event that arrives after its task was replaced is not fed: the replacement (which may already run
+    // at the bumped generation) is not paused or stopped by input aimed at its predecessor.
+    // A standalone desk step it interrupted is settled (and its prompt cleared) only if it is that same request.
+    if (bumped and !rt.tracker.isActive() and owner == 0 and owner_desk != 0 and rt.local.active and
+        rt.local.desk_internal and rt.local.desk_req == owner_desk) return rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
+    if (bumped and (!rt.tracker.isActive() or rt.tracker.task_id != owner)) return;
     const before_gen = moonwake.moonwake_current_gen(rt.engine);
     rt.feedOne(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{
         .flags = ev.flags,
@@ -259,7 +289,7 @@ pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped_gen: u32) void {
     } } });
     const after_gen = moonwake.moonwake_current_gen(rt.engine);
     // Only cancel preflight / pause if the engine's conflict detector actually triggered a takeover/conflict.
-    if (!rt.opts.background_first or after_gen != before_gen or bumped_gen != 0) {
+    if (!rt.opts.background_first or after_gen != before_gen or bumped) {
         rt.cancelPreflight();
         if (!rt.opts.background_first and rt.agent.active() and rt.agent.phase != .paused) {
             rt.agent.takeover(sync.now());
@@ -267,12 +297,12 @@ pub fn onUserInput(rt: *Runtime, ev: mac.TapEvent, bumped_gen: u32) void {
             rt.bumpStats("takeovers", 1);
             rt.takeover_active = true;
             rt.setCapture(0);
+            rt.tap.armEscapeOnly();
             rt.publishSnapshot();
         }
         if (!rt.opts.background_first and rt.local.active) rt.finishLocalOutcome(.stopped, "Stopped: you took over.");
     }
 }
-
 pub fn rejectName(reason: u32) []const u8 {
     return switch (reason) {
         abi.RejectReason.cancelled => "cancelled",

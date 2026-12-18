@@ -47,7 +47,11 @@ const Handle = struct {
     model: [128]u8 = undefined,
     effort: [16]u8 = undefined,
     key: [256]u8 = undefined,
+    /// Voice ownership shared with the embedder's real-time audio thread (lock-free for odr_push_audio).
+    voice: VoiceSlot = .{},
 };
+
+const VoiceSlot = @import("voice_slot.zig").Slot(Voice);
 
 const gpa = std.heap.c_allocator;
 
@@ -97,19 +101,16 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
 
 export fn odr_destroy(h: ?*Handle) void {
     const x = h orelse return;
-    x.rt.destroy();
-    // Runtime memory is process-lifetime by design (threads may still be unwinding a blocking OS call).
+    odr_voice_stop(x);
+    x.rt.destroy(); // joins every worker (a system confirmation alert is withdrawn) and frees the runtime
+    gpa.destroy(x);
 }
 
-/// mode: 0 auto (local command, correction or task), 1 new model task, 2 local command only.
+/// mode: 0 auto (local command, correction or task), 1 new model task, 2 local command only; -3 unknown mode.
 export fn odr_submit(h: ?*Handle, text: ?[*]const u8, len: usize, mode: u32) i32 {
     const x = h orelse return -1;
     const p = text orelse return -1;
-    x.rt.submit(p[0..len], switch (mode) {
-        1 => .task,
-        2 => .local,
-        else => .auto,
-    });
+    x.rt.submit(p[0..len], submitMode(mode) orelse return -3);
     return 0;
 }
 
@@ -212,25 +213,33 @@ export fn odr_cursor_state(h: ?*Handle, out: ?*moonwake.abi.CursorState) i32 {
 /// default microphone. Returns 0 on success.
 export fn odr_voice_start(h: ?*Handle, external: u32) i32 {
     const x = h orelse return -1;
-    if (x.rt.voice != null) return 0;
+    x.voice.lockOwner();
+    defer x.voice.unlockOwner();
+    if (x.voice.current() != null) return 0;
     const v = Voice.create(x.rt, .{ .external_audio = external != 0 }) catch return -2;
     v.start() catch {
         v.destroy();
         return -3;
     };
+    x.voice.install(v);
     return 0;
 }
 
+/// Unpublishes the voice, waits for in-flight odr_push_audio calls to leave, then frees it.
 export fn odr_voice_stop(h: ?*Handle) void {
     const x = h orelse return;
-    if (x.rt.voice) |v| v.destroy();
+    x.voice.lockOwner();
+    defer x.voice.unlockOwner();
+    if (x.voice.take()) |v| v.destroy();
 }
 
-/// Real-time safe (copies into a lock-free ring).
+/// Real-time safe: no lock, allocation or logging (copies into a lock-free ring under the voice slot).
 export fn odr_push_audio(h: ?*Handle, pcm: ?[*]const u8, len: usize) void {
     const x = h orelse return;
     const p = pcm orelse return;
-    if (x.rt.voice) |v| v.push(p[0..len]);
+    const g = x.voice.enter();
+    if (g.obj) |v| v.push(p[0..len]);
+    x.voice.leave(g);
 }
 
 /// Bit 0 Accessibility, bit 1 Screen Recording.
@@ -345,40 +354,57 @@ export fn odr_snapshot(h: ?*Handle, out: ?*LifecycleSnapshotC) i32 {
     return 0;
 }
 
+/// Validates an optional output header before any side effect (null is allowed).
+fn admitHeaderOk(out: ?*AdmitResultC) bool {
+    const o = out orelse return true;
+    return o.struct_size >= @sizeOf(AdmitResultC) and o.abi_version == odr_abi_version;
+}
+
+/// Raw inbound discriminant: 0 auto, 1 task, 2 local; anything else is rejected, never coerced.
+fn submitMode(mode: u32) ?rtm.SubmitMode {
+    return switch (mode) {
+        0 => .auto,
+        1 => .task,
+        2 => .local,
+        else => null,
+    };
+}
+
 export fn odr_submit_v2(h: ?*Handle, text: ?[*]const u8, len: usize, mode: u32, out: ?*AdmitResultC) i32 {
     const x = h orelse return -1;
     const p = text orelse return -1;
-    if (out) |o| if (o.struct_size < @sizeOf(AdmitResultC) or o.abi_version != odr_abi_version) return -2;
-    const r = x.rt.submitWithResult(p[0..len], switch (mode) {
-        1 => .task,
-        2 => .local,
-        else => .auto,
-    });
-    return writeAdmit(out, r);
+    if (!admitHeaderOk(out)) return -2;
+    const m = submitMode(mode) orelse return -3;
+    return writeAdmit(out, x.rt.submitWithResult(p[0..len], m));
 }
 
 export fn odr_pause(h: ?*Handle, out: ?*AdmitResultC) i32 {
     const x = h orelse return -1;
+    if (!admitHeaderOk(out)) return -2;
     return writeAdmit(out, x.rt.pauseWithResult());
 }
 
 export fn odr_resume_v2(h: ?*Handle, out: ?*AdmitResultC) i32 {
     const x = h orelse return -1;
+    if (!admitHeaderOk(out)) return -2;
     return writeAdmit(out, x.rt.resumeWithResult());
 }
 
 export fn odr_stop_v2(h: ?*Handle, out: ?*AdmitResultC) i32 {
     const x = h orelse return -1;
+    if (!admitHeaderOk(out)) return -2;
     return writeAdmit(out, x.rt.stopWithResult());
 }
 
 export fn odr_confirm_v2(h: ?*Handle, task_id: u64, confirm_id: u64, action_id: u64, approved: u32, out: ?*AdmitResultC) i32 {
     const x = h orelse return -1;
+    if (!admitHeaderOk(out)) return -2;
     return writeAdmit(out, x.rt.confirmWithResult(task_id, confirm_id, action_id, approved != 0));
 }
 
 export fn odr_safety_answer_v2(h: ?*Handle, task_id: u64, confirm_id: u64, approved: u32, out: ?*AdmitResultC) i32 {
     const x = h orelse return -1;
+    if (!admitHeaderOk(out)) return -2;
     return writeAdmit(out, x.rt.safetyAnswerWithResult(task_id, confirm_id, approved != 0));
 }
 

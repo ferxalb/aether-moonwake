@@ -98,6 +98,17 @@ pub fn pointInBar(px: f64, py: f64, cur_bar_w: f64) bool {
     return px >= 0 and px <= cur_bar_w and py >= drop_gap and py <= drop_gap + bar_h;
 }
 
+/// Whether a warning or error event's text should be announced on its own. A transition is announced once by
+/// `project` from the snapshot (its summary or confirmation text), so only that exact text is left to it; every
+/// other diagnostic is announced, whatever revision the snapshot reached meanwhile (an unrelated revision bump must
+/// not swallow it).
+pub fn announceDiagnostic(snap: *const tl.Snapshot, text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (snap.summary_len > 0 and std.mem.eql(u8, text, snap.summarySlice())) return false;
+    if (snap.confirm_text_len > 0 and std.mem.eql(u8, text, snap.confirmTextSlice())) return false;
+    return true;
+}
+
 /// Pure projection from authoritative task snapshot + independent mic state to HUD presentation.
 /// `prev_rev` is the last revision rendered by the UI (used to emit VoiceOver announcements once).
 pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev: u64) ViewModel {
@@ -263,4 +274,42 @@ test "mac_hud_model: spinner never runs in terminal, paused or confirm states; s
     // Re-rendering same revision does not repeat announcement.
     const v4_dup = project(&s4, mic, true, s4.revision);
     try std.testing.expectEqual(@as(usize, 0), v4_dup.announcement.len);
+}
+
+/// The longest prefix of `s` that fits `cap` bytes and ends on a UTF-8 character boundary, so a truncated live
+/// transcript is always valid UTF-8 for Foundation (an invalid string would clear the placeholder).
+pub fn utf8Prefix(s: []const u8, cap: usize) []const u8 {
+    if (s.len <= cap) return s;
+    var n = cap;
+    // Step back over continuation bytes (10xxxxxx) to the lead byte of the cut character, then drop it.
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
+test "utf8Prefix never splits a multibyte character" {
+    try std.testing.expectEqualStrings("abc", utf8Prefix("abc", 8));
+    try std.testing.expectEqualStrings("ab", utf8Prefix("abcd", 2));
+    // "é" is 2 bytes, "€" 3 bytes, "😀" 4 bytes.
+    try std.testing.expectEqualStrings("a", utf8Prefix("aé", 2));
+    try std.testing.expectEqualStrings("aé", utf8Prefix("aé", 3));
+    try std.testing.expectEqualStrings("x", utf8Prefix("x€", 3));
+    try std.testing.expectEqualStrings("", utf8Prefix("😀", 3));
+    var buf: [300]u8 = undefined;
+    @memset(buf[0..255], 'a');
+    @memcpy(buf[255..259], "😀");
+    const p = utf8Prefix(buf[0..259], 256);
+    try std.testing.expectEqual(@as(usize, 255), p.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(p));
+}
+
+test "hud model: diagnostics are announced regardless of unrelated revisions, transitions only once" {
+    var tr: tl.Tracker = .{};
+    _ = tr.beginTask(0, .model, 1, 10, "Open Notes");
+    const s1 = tr.snapshot(true);
+    try std.testing.expect(announceDiagnostic(&s1, "voice: transcription failed"));
+    try std.testing.expect(tr.pause(.takeover, "Paused: you took over."));
+    const s2 = tr.snapshot(true); // a later revision
+    try std.testing.expect(announceDiagnostic(&s2, "voice: transcription failed"));
+    try std.testing.expect(!announceDiagnostic(&s2, "Paused: you took over.")); // announced by `project`
+    try std.testing.expect(!announceDiagnostic(&s2, ""));
 }

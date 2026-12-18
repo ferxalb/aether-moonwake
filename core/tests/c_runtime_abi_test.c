@@ -1,7 +1,9 @@
 /* C consumer of libmoonwake.a (include/moonwake.h): verifies additive ABI v1 lifecycle layout and behavior. */
 #include "moonwake.h"
 
+#include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -24,6 +26,16 @@ _Static_assert(offsetof(odr_event_v2, gen) == 56, "event_v2.gen");
 _Static_assert(offsetof(odr_event_v2, outcome) == 60, "event_v2.outcome");
 _Static_assert(offsetof(odr_event_v2, text) == 64, "event_v2.text");
 
+/* Real-time producer for the voice teardown race: pushes until told to stop, whatever the voice state. */
+static volatile int g_push_run = 1;
+static void *push_loop(void *arg) {
+  odr_runtime *rt = (odr_runtime *)arg;
+  uint8_t pcm[480];
+  memset(pcm, 0, sizeof pcm);
+  while (__atomic_load_n(&g_push_run, __ATOMIC_ACQUIRE)) odr_push_audio(rt, pcm, sizeof pcm);
+  return NULL;
+}
+
 int main(void) {
   CHECK(odr_abi_version_get() == ODR_ABI_VERSION);
 
@@ -32,6 +44,8 @@ int main(void) {
   opts.struct_size = sizeof opts;
   opts.confirm_mode = ODR_CONFIRM_UI;
   opts.flags = ODR_OPT_SIMULATE | ODR_OPT_NO_TAKEOVER;
+  /* Empty key: no OPENAI_API_KEY or Keychain fallback, so no test ever opens a live provider connection. */
+  opts.api_key = "";
 
   odr_runtime *rt = NULL;
   CHECK(odr_create(&opts, &rt) == 0 && rt != NULL);
@@ -79,6 +93,35 @@ int main(void) {
   admit.abi_version = ODR_ABI_VERSION;
   CHECK(odr_confirm_v2(rt, 9999, 9999, 1, 1, &admit) == 0);
   CHECK(admit.status == ODR_ADMIT_REJECTED_STALE || admit.status == ODR_ADMIT_REJECTED_INVALID_STATE);
+
+  /* Unknown submit discriminants are rejected, never coerced, and a bad output header is refused before any side
+     effect (no task is admitted, so the snapshot revision is unchanged). */
+  CHECK(odr_snapshot(rt, &snap) == 0);
+  const uint64_t rev0 = snap.revision;
+  CHECK(odr_submit(rt, "help", 4, 7) == -3);
+  memset(&admit, 0, sizeof admit);
+  admit.struct_size = sizeof admit;
+  admit.abi_version = ODR_ABI_VERSION;
+  CHECK(odr_submit_v2(rt, "help", 4, 7, &admit) == -3);
+  admit.struct_size = 4;
+  CHECK(odr_submit_v2(rt, "help", 4, ODR_SUBMIT_AUTO, &admit) == -2);
+  CHECK(odr_stop_v2(rt, &admit) == -2);
+  admit.struct_size = sizeof admit;
+  admit.abi_version = ODR_ABI_VERSION + 1;
+  CHECK(odr_pause(rt, &admit) == -2);
+  CHECK(odr_snapshot(rt, &snap) == 0);
+  CHECK(snap.revision == rev0);
+
+  /* Voice teardown while a real-time producer keeps pushing: every stop waits for in-flight pushes. */
+  pthread_t pusher;
+  CHECK(pthread_create(&pusher, NULL, push_loop, rt) == 0);
+  for (int i = 0; i < 20; i++) {
+    CHECK(odr_voice_start(rt, 1) == 0);
+    odr_voice_stop(rt);
+  }
+  CHECK(odr_voice_start(rt, 1) == 0); /* left running: odr_destroy stops it after the producer quits */
+  __atomic_store_n(&g_push_run, 0, __ATOMIC_RELEASE);
+  CHECK(pthread_join(pusher, NULL) == 0);
 
   /* Version mismatch rejected without UB. */
   snap.struct_size = 4;

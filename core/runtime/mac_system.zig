@@ -8,7 +8,9 @@ const app_name = @import("moonwake").app_name;
 
 /// System alert with Allow/Deny, blocking the calling (worker) thread up to `timeout_s`. Works without a window
 /// server connection of our own, so headless runs keep human authorization. Timeout or error = deny.
-pub fn confirmAlert(title: []const u8, message: []const u8, timeout_s: f64) bool {
+/// `still.ok()` is polled every 250 ms: once it is false (the task was stopped or replaced, or the runtime is shutting
+/// down) the alert is withdrawn and the answer is deny, so teardown never waits for a person or the full timeout.
+pub fn confirmAlert(title: []const u8, message: []const u8, timeout_s: f64, still: anytype) bool {
     const h = cf.str(title) orelse return false;
     defer cf.CFRelease(h);
     const m = cf.str(message) orelse return false;
@@ -17,10 +19,26 @@ pub fn confirmAlert(title: []const u8, message: []const u8, timeout_s: f64) bool
     defer cf.CFRelease(allow);
     const deny = cf.str("Deny") orelse return false;
     defer cf.CFRelease(deny);
-    var resp: cf.CFOptionFlags = 0;
-    const rc = cf.CFUserNotificationDisplayAlert(timeout_s, cf.kCFUserNotificationCautionAlertLevel, null, null, null, h, m, deny, allow, null, &resp);
     // Default (safe) button is Deny; Allow is the alternate button.
-    return rc == 0 and (resp & 3) == cf.kCFUserNotificationAlternateResponse;
+    const d = cf.dict(
+        &.{ cf.kCFUserNotificationAlertHeaderKey, cf.kCFUserNotificationAlertMessageKey, cf.kCFUserNotificationDefaultButtonTitleKey, cf.kCFUserNotificationAlternateButtonTitleKey },
+        &.{ h, m, deny, allow },
+    ) orelse return false;
+    defer cf.CFRelease(d);
+    var err: i32 = 0;
+    const n = cf.CFUserNotificationCreate(null, timeout_s, cf.kCFUserNotificationCautionAlertLevel, &err, d) orelse return false;
+    defer cf.CFRelease(n);
+    const deadline = sync.now() + @as(u64, @intFromFloat(@max(timeout_s, 0) * std.time.ns_per_s));
+    var resp: cf.CFOptionFlags = 0;
+    while (true) {
+        if (cf.CFUserNotificationReceiveResponse(n, 0.25, &resp) == 0) {
+            return (resp & 3) == cf.kCFUserNotificationAlternateResponse;
+        }
+        if (!still.ok() or sync.now() >= deadline) {
+            _ = cf.CFUserNotificationCancel(n);
+            return false;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ keychain

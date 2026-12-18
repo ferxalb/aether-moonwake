@@ -14,6 +14,7 @@ const provider = moonwake.provider;
 const openai = moonwake.openai;
 const json = moonwake.json;
 const intent = moonwake.intent;
+const jobs = @import("runtime_jobs.zig");
 
 const Runtime = runtime.Runtime;
 const Options = runtime.Options;
@@ -40,17 +41,14 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
     const raw = text; // intent offsets are relative to `text` (trimmed input)
     const payload = if (it.arg_len > 0) raw[it.arg_off .. it.arg_off + it.arg_len] else "";
     const K = intent.IntentKind;
-    const now = sync.now();
-    if (rt.local.active) rt.finishLocalOutcome(.stopped, "Superseded.");
-    const gen = moonwake.moonwake_current_gen(rt.engine);
-    const beg = rt.tracker.beginTask(reserved_task_id, .local, gen, now, text);
-    if (beg.superseded) |sup| rt.emitSuperseded(sup);
+    const begun = rt.beginTracked(reserved_task_id, .local, text);
+    const gen = begun.gen;
     const op_id = rt.tracker.allocOp();
     rt.publishSnapshot();
     rt.local = .{
         .active = true,
         .from_task = from_task,
-        .task_id = beg.task_id,
+        .task_id = begun.task_id,
         .op_id = op_id,
         .kind = it.kind,
         .gen = gen,
@@ -68,7 +66,7 @@ pub fn startLocal(rt: *Runtime, text: []const u8, it: intent.Intent, from_task: 
             var j: AuxJob = .{
                 .kind = .open_app,
                 .local = true,
-                .task_id = beg.task_id,
+                .task_id = begun.task_id,
                 .op_id = op_id,
                 .gen = gen,
             };
@@ -139,14 +137,14 @@ pub fn targetCenter(rt: *Runtime) [2]i32 {
 pub fn localPropose(rt: *Runtime, p_in: abi.Propose) void {
     // Never let cancelled local work adopt a newer generation.
     const cur_gen = moonwake.moonwake_current_gen(rt.engine);
-    if (rt.local.gen != 0 and rt.local.gen != cur_gen) {
+    if (rt.local.gen != cur_gen) {
         rt.finishLocalOutcome(.stopped, "Stopped.");
         return;
     }
     var p = p_in;
     p.action_id = rt.local_next_id;
     rt.local_next_id += 1;
-    p.gen = if (rt.local.gen != 0) rt.local.gen else cur_gen;
+    p.gen = rt.local.gen;
     rt.local.action_id = p.action_id;
     rt.tap.arm(true);
     rt.feedOne(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = p } });
@@ -161,16 +159,19 @@ pub fn finishLocalOutcome(rt: *Runtime, outcome: moonwake.task_lifecycle.Termina
     if (!rt.local.active) return;
     const tid = rt.local.task_id;
     const desk_internal = rt.local.desk_internal;
+    const desk_req = rt.local.desk_req;
     const ok = outcome == .done;
+    const unverified = outcome == .unverified or rt.local.unverified;
     rt.local.active = false;
     rt.local.from_task = false;
     rt.local.desk_internal = false;
     rt.local.waiting_ax = false;
-    rt.local_ok.store(ok, .release);
-    rt.local_unverified.store(outcome == .unverified or rt.local.unverified, .release);
     rt.local.unverified = false;
-    _ = rt.local_seq.fetchAdd(1, .release);
-    if (!desk_internal) {
+    rt.local.desk_req = 0;
+    if (desk_internal) {
+        if (rt.desk_confirm.confirm_id != 0) rt.setDeskConfirm(.{});
+        publishDeskResult(rt, desk_req, if (ok) .done else if (unverified) .unverified else .not_executed);
+    } else {
         rt.emit(.local_result, if (ok) 0 else 1, text);
         _ = rt.finishTracked(tid, outcome, text);
     }
@@ -325,4 +326,11 @@ pub fn resolveLocal(rt: *Runtime) void {
         p.arg = if (rt.local.kind == K.right_click) 1 else 0;
     }
     rt.localPropose(p);
+}
+
+/// Decision thread: settles exactly the desk-step request `req` (0 = none). Waiters match on the request id, so a
+/// stale or superseded step can never settle a newer call.
+pub fn publishDeskResult(rt: *Runtime, req: u64, outcome: jobs.DeskOutcome) void {
+    if (req == 0) return;
+    rt.desk_result.store((req << 2) | @as(u64, @backingInt(outcome)), .release);
 }

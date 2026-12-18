@@ -58,14 +58,21 @@ enum {
     ODR_EV_ACTION = 4,
     ODR_EV_WARNING = 5,
     ODR_EV_USAGE = 6,
-    ODR_EV_CONFIRM_REQUEST = 7, /* id = action id (0 = provider safety check: answer with odr_safety_answer) */
-    ODR_EV_FINISHED = 8,        /* id = 1 done, 2 failed, 3 stopped */
+    ODR_EV_CONFIRM_REQUEST = 7, /* id = action id (0 = provider safety check: approve with odr_safety_answer_v2
+                                   and the confirm_id from odr_snapshot) */
+    ODR_EV_FINISHED = 8,        /* id = 1 done, 2 failed, 3 stopped. A request accepted before a Stop is settled
+                                   as stopped under its own admitted task_id without starting */
     ODR_EV_TRANSCRIPT = 9,
-    ODR_EV_LOCAL_RESULT = 10,   /* id = 0 succeeded (verified), 1 failed, refused, ambiguous or unverified */
+    ODR_EV_LOCAL_RESULT = 10,   /* id = 0 succeeded (verified), 1 failed, refused, ambiguous or unverified. Text
+                                   controls submitted with odr_submit or odr_submit_v2 ("stop", "resume") are
+                                   acknowledged with this kind under their own admitted task_id; the direct
+                                   control calls (odr_stop_v2, odr_resume_v2, odr_pause) emit no acknowledgement:
+                                   their odr_admit_result and the snapshot report them */
     ODR_EV_TAKEOVER = 11,
     ODR_EV_ERROR = 12,
     ODR_EV_TRANSCRIPT_PARTIAL = 13,
     ODR_EV_SPEECH = 14,
+    ODR_EV_ADMITTED = 15,       /* id = admitted request id; task_id = the task it joined (a live correction keeps its parent) */
 };
 
 typedef struct odr_event {
@@ -76,10 +83,13 @@ typedef struct odr_event {
     char text[1024];
 } odr_event;
 
+/* Submission modes. Any other value is rejected with -3 by odr_submit and odr_submit_v2 (nothing is submitted). */
 enum { ODR_SUBMIT_AUTO = 0, ODR_SUBMIT_TASK = 1, ODR_SUBMIT_LOCAL = 2 };
 
 uint32_t odr_abi_version_get(void);
 int32_t odr_create(const odr_options *ODR_NULLABLE opts, odr_runtime *ODR_NULLABLE *ODR_NONNULL out);
+/* Stops every worker (a pending system confirmation alert is withdrawn and counts as denied), joins them and frees
+ * the runtime. No other call on the same handle may be in progress or follow; the handle is invalid afterwards. */
 void odr_destroy(odr_runtime *ODR_NULLABLE rt);
 int32_t odr_submit(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE text, size_t len, uint32_t mode);
 void odr_cancel(odr_runtime *ODR_NULLABLE rt);
@@ -200,6 +210,13 @@ typedef struct odr_event_v2 {
     char text[1024];
 } odr_event_v2;
 
+/* The *_v2 controls validate a non-NULL `out` header (struct_size, abi_version) before acting: -2 means nothing
+   was applied. odr_confirm_v2 with task_id or confirm_id 0 binds by action_id (unique for the runtime's
+   lifetime) to the confirmation pending when the call is admitted (a standalone desk step has task_id 0); an
+   approval with action_id 0 is rejected as stale. A safety-check approval (odr_safety_answer_v2, and the legacy
+   odr_safety_answer) must carry the confirm_id it answers, so a stale approval can never authorize a newer prompt;
+   an unidentified denial is still honored. Audio: odr_push_audio may race
+   odr_voice_stop from another thread; stop waits for in-flight pushes before freeing (push never blocks). */
 int32_t odr_snapshot(odr_runtime *ODR_NULLABLE rt, odr_lifecycle_snapshot *ODR_NULLABLE out);
 int32_t odr_submit_v2(odr_runtime *ODR_NULLABLE rt, const char *ODR_NULLABLE text, size_t len, uint32_t mode,
                       odr_admit_result *ODR_NULLABLE out);

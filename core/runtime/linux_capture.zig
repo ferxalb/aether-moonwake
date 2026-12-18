@@ -82,6 +82,16 @@ pub const Capturer = struct {
         };
     }
 
+    /// Releases the frame buffers and the X11 connection. Call only after the capture worker has been joined.
+    pub fn deinit(c: *Capturer, gpa: std.mem.Allocator) void {
+        if (c.x11) |x| odl_x11_close(x);
+        c.x11 = null;
+        gpa.free(c.bufs[0]);
+        gpa.free(c.bufs[1]);
+        gpa.free(c.redact_buf);
+        gpa.free(c.png_scratch);
+    }
+
     pub fn current(c: *const Capturer) []const u8 {
         return c.bufs[c.cur];
     }
