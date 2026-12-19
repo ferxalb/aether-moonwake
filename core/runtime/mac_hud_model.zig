@@ -6,6 +6,7 @@ const std = @import("std");
 const moonwake = @import("moonwake");
 const strings = @import("mac_hud_strings.zig");
 const tl = moonwake.task_lifecycle;
+const cm = moonwake.confirm_meta;
 
 const Str = strings.Str;
 
@@ -51,6 +52,10 @@ pub const ViewModel = struct {
     detail: []const u8 = "",
     /// Explanatory text shown in the body: the confirmation request, failure or verification guidance.
     body: []const u8 = "",
+    /// The instruction the active task was admitted with (the task summary while it runs; empty in a result).
+    request: []const u8 = "",
+    /// What the pending confirmation asks to do, as the engine described it; `.what == .none` keeps generic wording.
+    meta: cm.Meta = .{},
     /// Placeholder of the editable field (idle and listening only).
     placeholder: []const u8 = "",
     a11y_status: []const u8 = "",
@@ -102,6 +107,7 @@ pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev:
             vm.tone = .accent;
             vm.show_spinner = true;
             vm.show_pause = caps.can_pause;
+            vm.request = snap.summarySlice();
             vm.show_disclosure = true;
             vm.title = if (ctx.action.len > 0) ctx.action else strings.tr(l, if (snap.phase == .starting) .starting else .working);
             const req = snap.summarySlice();
@@ -110,6 +116,7 @@ pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev:
         },
         .stopping => {
             vm.mode = .stopping;
+            vm.request = snap.summarySlice();
             vm.title = strings.tr(l, .stopping);
             vm.detail = strings.tr(l, .stopping_sub);
             vm.show_disclosure = true;
@@ -123,12 +130,15 @@ pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev:
             vm.title = strings.tr(l, if (snap.confirm_kind == .safety) .safety_title else .confirm_title);
             vm.detail = strings.tr(l, .confirm_sub);
             vm.body = if (snap.confirm_text_len > 0) snap.confirmTextSlice() else strings.tr(l, .confirm_fallback);
+            vm.request = snap.summarySlice();
+            if (snap.confirm_kind == .action) vm.meta = snap.confirm_meta;
             vm.confirm = .{ .task_id = snap.task_id, .confirm_id = snap.confirm_id, .action_id = snap.confirm_action_id, .kind = snap.confirm_kind };
             vm.a11y_status = vm.title;
             if (rev_changed) vm.announcement = vm.body;
         },
         .paused => {
             vm.mode = .paused;
+            vm.request = snap.summarySlice();
             vm.tone = .paused;
             vm.show_resume = caps.can_resume;
             vm.show_disclosure = true;
@@ -358,4 +368,43 @@ test "model: every mode has text in all six languages" {
             try std.testing.expect(vm.title.len > 0 and vm.a11y_status.len > 0);
         }
     }
+}
+
+/// The localized name of what a confirmed action does, or null when the engine did not describe it.
+pub fn actionName(what: cm.What) ?Str {
+    return switch (what) {
+        .none => null,
+        .click => .act_click,
+        .double_click => .act_double_click,
+        .type_text => .act_type,
+        .key => .act_key,
+        .scroll => .act_scroll,
+        .drag => .act_drag,
+        .press => .act_press,
+        .set_text => .act_set_text,
+    };
+}
+
+test "model: a confirmation names its action only from the engine's description" {
+    var tr: tl.Tracker = .{};
+    _ = tr.beginTask(0, .model, 1, 10, "Press Save");
+    _ = tr.beginConfirm(.action, 5, 1, "AETHER Moonwake wants to press \"Save\".");
+    const plain = tr.snapshot(true);
+    try std.testing.expectEqual(cm.What.none, project(&plain, .{}, true, 0, .{}).meta.what);
+    tr.confirm_meta = cm.Meta.of(.press, "Save", "");
+    const s = tr.snapshot(true);
+    const vm = project(&s, .{}, true, 0, .{});
+    try std.testing.expectEqual(cm.What.press, vm.meta.what);
+    try std.testing.expectEqualStrings("Save", vm.meta.labelSlice());
+    try std.testing.expectEqualStrings("Press Save", vm.request);
+    try std.testing.expect(actionName(vm.meta.what) != null and actionName(.none) == null);
+}
+
+test "model: a safety check never carries an action description" {
+    var tr: tl.Tracker = .{};
+    _ = tr.beginTask(0, .model, 1, 10, "x");
+    _ = tr.beginConfirm(.safety, 0, 1, "");
+    tr.confirm_meta = cm.Meta.of(.press, "Save", "");
+    const s = tr.snapshot(true);
+    try std.testing.expectEqual(cm.What.none, project(&s, .{}, true, 0, .{}).meta.what);
 }

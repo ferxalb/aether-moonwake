@@ -6,6 +6,7 @@ const objc = @import("mac_objc.zig");
 const glass = @import("mac_glass.zig");
 const layout = @import("mac_hud_layout.zig");
 const wave = @import("mac_hud_wave.zig");
+const timeline = @import("mac_float_hud_timeline.zig");
 
 const Id = objc.Id;
 const Z = objc.Z;
@@ -14,6 +15,8 @@ const mask_top_pinned: usize = 1 << 3; // NSViewMinYMargin: the distance to the 
 
 pub const Images = struct {
     moon: Id = null,
+    /// The current lunar phase, shown while idle (refreshed each time the bar opens).
+    moon_phase: Id = null,
     pause_c: Id = null,
     shield: Id = null,
     check: Id = null,
@@ -51,8 +54,7 @@ pub const Views = struct {
     action: Id,
     rule: Id,
     body: Id,
-    act_head: Id,
-    act_text: Id,
+    tl: timeline.Timeline,
     deny: Id,
     allow: Id,
     ret: Id,
@@ -186,13 +188,7 @@ pub fn build(target: Id, img: Images, font_prompt: f64) ?Views {
     text(body, "labelColor", 0);
     objc.setBool(body, "setSelectable:", true);
     objc.set(canvas, "addSubview:", body);
-    const act_head = objc.label(0, 0, layout.body_w, layout.line_h, "", 11.0, 0.3, null) orelse return null;
-    text(act_head, "tertiaryLabelColor", 1);
-    objc.set(canvas, "addSubview:", act_head);
-    const act_text = objc.label(0, 0, layout.body_w, 60, "", 12.0, 0.0, null) orelse return null;
-    text(act_text, "secondaryLabelColor", 0);
-    objc.setBool(act_text, "setSelectable:", true);
-    objc.set(canvas, "addSubview:", act_text);
+    const tl = timeline.build(canvas) orelse return null;
 
     const deny = glass.textButton(0, 0, layout.ctl, "", target, "onDeny:", false) orelse return null;
     const allow = glass.textButton(0, 0, layout.ctl, "", target, "onAllow:", true) orelse return null;
@@ -232,8 +228,7 @@ pub fn build(target: Id, img: Images, font_prompt: f64) ?Views {
         .action = action,
         .rule = rule,
         .body = body,
-        .act_head = act_head,
-        .act_text = act_text,
+        .tl = tl,
         .deny = deny,
         .allow = allow,
         .ret = ret,

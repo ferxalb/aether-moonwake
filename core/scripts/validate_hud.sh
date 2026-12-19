@@ -13,7 +13,7 @@ fail=0
 # scenario <name> <scene> <script>: the script must print SCRIPT PASSED within 20 seconds.
 scenario() {
     out=$(mktemp)
-    MOONWAKE_HUD_PREVIEW="$2" MOONWAKE_HUD_SCRIPT="$3" "$BIN" app >"$out" 2>&1 &
+    MOONWAKE_INPUT=typed MOONWAKE_HUD_PREVIEW="$2" MOONWAKE_HUD_SCRIPT="$3" "$BIN" app >"$out" 2>&1 &
     pid=$!
     i=0
     while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done
@@ -40,6 +40,9 @@ scenario "Dismiss returns a result to idle" completed "wait:6,expect:completed,c
 scenario "Edit reopens the failed request; Return sends it as a new task" failed "wait:6,expect:failed,click:action,wait:2,field:,type:retry the move,key:return,wait:3,expect:working"
 scenario "Hide and reopen keep the bar idle" idle "wait:6,expect:idle,hide,wait:6,show,wait:4,expect:idle"
 scenario "Disclosure toggles without changing the task" working "wait:6,click:disclosure,wait:3,expect:working,click:disclosure,wait:3,expect:working"
+scenario "A described action is allowed once, by its own label" confirm-press "wait:6,expect:confirm,click:allow,wait:2,expect:completed,click:allow,wait:2,expect:completed"
+scenario "A described action is denied with Deny" confirm-type "wait:6,expect:confirm,click:deny,wait:2,expect:stopped"
+scenario "The activity timeline opens and closes while the task keeps working" activity-full "wait:6,expect:working,click:disclosure,wait:3,expect:working,click:disclosure,wait:3,expect:working"
 scenario "A typed correction is sent with Return" working "wait:6,click:disclosure,wait:3,type:use the other folder,key:return,wait:3,expect:working"
 
 [ "$fail" -eq 0 ] && echo "HUD_VALIDATION: COMPLETE" || { echo "HUD_VALIDATION: FAILED"; exit 1; }

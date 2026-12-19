@@ -95,6 +95,8 @@ fn take(x: *f64, w: f64, h: f64) Rect {
 /// What the body below the header must hold. Heights of wrapped text are measured by the caller.
 pub const BodyIn = struct {
     text_h: f64 = 0,
+    /// The original instruction block (header plus text), kept apart from the execution history below it.
+    request_h: f64 = 0,
     activity_h: f64 = 0,
     input: bool = false,
     buttons: bool = false,
@@ -107,6 +109,8 @@ pub const Body = struct {
     height: f64,
     rule: Rect,
     text: Rect,
+    request_head: Rect,
+    request: Rect,
     activity_head: Rect,
     activity: Rect,
     input: Rect,
@@ -119,8 +123,8 @@ pub const body_x: f64 = inset + glyph_w + gap;
 pub const body_w: f64 = width - body_x - inset;
 
 pub fn body(b: BodyIn) Body {
-    var out: Body = .{ .height = row_h, .rule = none, .text = none, .activity_head = none, .activity = none, .input = none, .deny = none, .allow = none };
-    const any = b.text_h > 0 or b.activity_h > 0 or b.input or b.buttons;
+    var out: Body = .{ .height = row_h, .rule = none, .text = none, .request_head = none, .request = none, .activity_head = none, .activity = none, .input = none, .deny = none, .allow = none };
+    const any = b.text_h > 0 or b.request_h > 0 or b.activity_h > 0 or b.input or b.buttons;
     if (!any) return out;
     out.rule = .{ .x = inset, .y = row_h, .w = width - 2 * inset, .h = 1 };
     var y: f64 = row_h + body_pad;
@@ -128,10 +132,17 @@ pub fn body(b: BodyIn) Body {
         out.text = .{ .x = body_x, .y = y, .w = body_w, .h = b.text_h };
         y += b.text_h + section_gap;
     }
+    if (b.request_h > 0) {
+        out.request_head = .{ .x = body_x, .y = y, .w = body_w, .h = line_h };
+        y += line_h + 2;
+        out.request = .{ .x = body_x, .y = y, .w = body_w, .h = b.request_h };
+        y += b.request_h + section_gap + 2;
+    }
     if (b.activity_h > 0) {
         out.activity_head = .{ .x = body_x, .y = y, .w = body_w, .h = line_h };
         y += line_h + 2;
-        out.activity = .{ .x = body_x, .y = y, .w = body_w, .h = b.activity_h };
+        // The timeline spans the glyph column too: its symbols sit under the header glyph, its text under the header text.
+        out.activity = .{ .x = inset, .y = y, .w = width - 2 * inset, .h = b.activity_h };
         y += b.activity_h + section_gap;
     }
     if (b.input) {
@@ -203,11 +214,11 @@ test "layout: controls are at least 32 pt and stop never moves when others come 
 test "layout: the body grows downward and leaves the header row untouched" {
     const compact = body(.{});
     try std.testing.expectEqual(row_h, compact.height);
-    const open = body(.{ .text_h = 48, .activity_h = 80, .input = true, .buttons = true });
+    const open = body(.{ .text_h = 48, .request_h = 32, .activity_h = 80, .input = true, .buttons = true });
     try std.testing.expect(open.height > compact.height);
     try std.testing.expect(open.rule.y == row_h);
     // Sections are stacked top to bottom without overlap and stay inside the window.
-    const parts = [_]Rect{ open.text, open.activity_head, open.activity, open.input, open.allow };
+    const parts = [_]Rect{ open.text, open.request_head, open.request, open.activity_head, open.activity, open.input, open.allow };
     for (parts, 0..) |a, i| {
         try std.testing.expect(a.bottom() <= open.height);
         for (parts[i + 1 ..]) |b| try std.testing.expect(!a.overlaps(b));

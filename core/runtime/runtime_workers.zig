@@ -69,6 +69,12 @@ pub fn captureLoop(rt: *Runtime) void {
     var delivered_frames: u64 = 0;
     while (rt.running.load(.acquire)) {
         rt.cap_mutex.lock();
+        // Re-checked under the mutex: destroy clears `running` and then broadcasts under this same mutex, so a worker
+        // that passed the loop test just before the clear still sees it here and never sleeps past the broadcast.
+        if (!rt.running.load(.acquire)) {
+            rt.cap_mutex.unlock();
+            break;
+        }
         var interval = rt.cap_interval;
         var want_obs = rt.cap_obs_req != rt.cap_obs_done;
         var want_pre = rt.cap_preflight_req != rt.cap_preflight_done;
@@ -315,15 +321,6 @@ pub const GenCheck = struct {
     }
 };
 
-/// GenCheck that also fails once the runtime stops, so a blocking prompt ends at teardown.
-const LiveCheck = struct {
-    rt: *Runtime,
-    gen: u32,
-    pub fn ok(g: LiveCheck) bool {
-        return g.rt.running.load(.acquire) and moonwake.moonwake_current_gen(g.rt.engine) == g.gen;
-    }
-};
-
 pub fn inputLoop(rt: *Runtime) void {
     while (rt.input_q.pop(std.math.maxInt(u64))) |job| {
         if (job.quit) return;
@@ -423,26 +420,4 @@ pub fn auxLoop(rt: *Runtime) void {
     }
 }
 
-pub fn confirmLoop(rt: *Runtime) void {
-    while (rt.confirm_q.pop(std.math.maxInt(u64))) |job| {
-        switch (job.kind) {
-            .quit => return,
-            .action, .safety => {
-                // Never show a confirmation dialog for an already-cancelled or superseded generation.
-                if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
-                // Withdrawn as soon as the task is stopped or replaced, or the runtime shuts down (bounded teardown).
-                const still: LiveCheck = .{ .rt = rt, .gen = job.gen };
-                const ok = mac.confirmAlert("AETHER Moonwake needs your confirmation", job.text[0..job.len], rt.opts.confirm_timeout_s, still);
-                if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
-                const msg: Msg = if (job.kind == .safety)
-                    .{ .kind = .safety_answer, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok }
-                else
-                    .{ .kind = .confirm, .a = job.id, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok };
-                while (!rt.postControl(msg)) {
-                    if (!rt.running.load(.acquire) or job.gen != moonwake.moonwake_current_gen(rt.engine)) break;
-                    sync.sleepNs(2 * std.time.ns_per_ms);
-                }
-            },
-        }
-    }
-}
+pub const confirmLoop = @import("runtime_confirm_loop.zig").confirmLoop;

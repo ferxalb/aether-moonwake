@@ -62,6 +62,24 @@ pub const Str = enum {
     ann_paused,
     ann_unverified,
     ann_failed,
+    request,
+    ev_warning,
+    ev_failure,
+    ev_takeover,
+    ev_done,
+    ev_unverified,
+    ev_stopped,
+    act_click,
+    act_double_click,
+    act_type,
+    act_key,
+    act_scroll,
+    act_drag,
+    act_press,
+    act_set_text,
+    confirm_target,
+    confirm_text,
+    confirm_review,
 };
 
 const Row = [6][]const u8;
@@ -125,6 +143,24 @@ const table: Table = .init(.{
     .ann_paused = .{ "Paused.", "En pausa.", "Em pausa.", "En pause.", "Pausiert.", "In pausa." },
     .ann_unverified = .{ "Unverified: action sent, no visible change confirmed.", "Sin verificar: acción enviada, sin cambio visible confirmado.", "Não verificado: ação enviada, nenhuma mudança visível confirmada.", "Non vérifié : action envoyée, aucun changement visible confirmé.", "Nicht überprüft: Aktion gesendet, keine sichtbare Änderung bestätigt.", "Non verificato: azione inviata, nessuna modifica visibile confermata." },
     .ann_failed = .{ "Moonwake could not finish the task.", "Moonwake no pudo completar la tarea.", "O Moonwake não conseguiu concluir a tarefa.", "Moonwake n'a pas pu terminer la tâche.", "Moonwake konnte die Aufgabe nicht abschließen.", "Moonwake non è riuscito a completare l'attività." },
+    .request = .{ "Request", "Petición", "Pedido", "Demande", "Anfrage", "Richiesta" },
+    .ev_warning = .{ "Warning", "Advertencia", "Aviso", "Avertissement", "Warnung", "Avviso" },
+    .ev_failure = .{ "Failed", "Falló", "Falhou", "Échec", "Fehlgeschlagen", "Non riuscito" },
+    .ev_takeover = .{ "You took over", "Tomaste el control", "Você assumiu o controle", "Vous avez pris la main", "Sie haben übernommen", "Hai preso il controllo" },
+    .ev_done = .{ "Done", "Hecho", "Concluído", "Terminé", "Fertig", "Fatto" },
+    .ev_unverified = .{ "Not verified", "Sin verificar", "Não verificado", "Non vérifié", "Nicht überprüft", "Non verificato" },
+    .ev_stopped = .{ "Stopped", "Detenida", "Interrompida", "Arrêtée", "Gestoppt", "Arrestata" },
+    .act_click = .{ "Click", "Hacer clic", "Clicar", "Cliquer", "Klicken", "Fai clic" },
+    .act_double_click = .{ "Double-Click", "Doble clic", "Clique duplo", "Double-cliquer", "Doppelklicken", "Doppio clic" },
+    .act_type = .{ "Type Text", "Escribir texto", "Digitar texto", "Saisir du texte", "Text eingeben", "Scrivi testo" },
+    .act_key = .{ "Press Key", "Pulsar tecla", "Pressionar tecla", "Appuyer sur une touche", "Taste drücken", "Premi tasto" },
+    .act_scroll = .{ "Scroll", "Desplazar", "Rolar", "Faire défiler", "Scrollen", "Scorri" },
+    .act_drag = .{ "Drag", "Arrastrar", "Arrastar", "Faire glisser", "Ziehen", "Trascina" },
+    .act_press = .{ "Press Control", "Pulsar control", "Pressionar controle", "Activer le contrôle", "Steuerelement drücken", "Premi controllo" },
+    .act_set_text = .{ "Set Text", "Establecer texto", "Definir texto", "Définir le texte", "Text festlegen", "Imposta testo" },
+    .confirm_target = .{ "Target", "Objetivo", "Alvo", "Cible", "Ziel", "Bersaglio" },
+    .confirm_text = .{ "Text", "Texto", "Texto", "Texte", "Text", "Testo" },
+    .confirm_review = .{ "Review before you allow it.", "Revísalo antes de permitirlo.", "Revise antes de permitir.", "Vérifiez avant d'autoriser.", "Prüfen Sie vor dem Erlauben.", "Controlla prima di consentire." },
 });
 
 pub fn tr(lang: Lang, s: Str) []const u8 {
@@ -163,4 +199,10 @@ test "language tags resolve and fall back to English" {
     try std.testing.expectEqual(Lang.en, langFromTag("ja-JP"));
     try std.testing.expectEqual(Lang.en, langFromTag("fra"));
     try std.testing.expectEqual(Lang.en, langFromTag(""));
+}
+
+test "words spoken before a timeline entry stay short enough for the fixed buffer" {
+    for ([_]Str{ .ev_warning, .ev_failure, .ev_takeover, .ev_done, .ev_unverified, .ev_stopped }) |s| {
+        for (std.enums.values(Lang)) |l| try std.testing.expect(tr(l, s).len <= 32);
+    }
 }

@@ -37,6 +37,7 @@ pub const Texts = struct {
     body: [512]u8 = undefined,
     placeholder: [256]u8 = undefined,
     status: [256]u8 = undefined,
+    request: [256]u8 = undefined,
 };
 
 pub const Hud = struct {

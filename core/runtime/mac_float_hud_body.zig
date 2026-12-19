@@ -8,7 +8,8 @@ const glass = @import("mac_glass.zig");
 const layout = @import("mac_hud_layout.zig");
 const model = @import("mac_hud_model.zig");
 const place = @import("mac_float_place.zig");
-const act = @import("mac_hud_activity.zig");
+const timeline = @import("mac_float_hud_timeline.zig");
+const rich = @import("mac_float_hud_confirm.zig");
 const st = @import("mac_float_hud_state.zig");
 const sync = @import("sync.zig");
 
@@ -82,13 +83,12 @@ pub fn buttonWidth(b: Id, min: f64) f64 {
 pub const Plan = struct {
     body: layout.Body,
     show_text: bool,
+    show_request: bool,
     show_activity: bool,
     show_input: bool,
     show_buttons: bool,
 };
 
-var act_cache: Cache = .{};
-var head_cache: Cache = .{};
 var body_cache: Cache = .{};
 var deny_cache: Cache = .{};
 var allow_cache: Cache = .{};
@@ -105,29 +105,34 @@ pub fn plan(field_in_body: bool) Plan {
 
     var text_h: f64 = 0;
     if (text.len > 0) {
-        setText(v.body, &body_cache, text);
+        const styled = if (vm.mode == .confirm) rich.build(hud.lang, &vm.meta) else null;
+        if (styled != null) {
+            objc.set(v.body, "setAttributedStringValue:", styled);
+            body_cache.reset(); // the next plain text must be written again
+        } else {
+            setText(v.body, &body_cache, text);
+        }
         objc.set(v.body, "setTextColor:", glass.systemColor(if (vm.mode == .confirm) "labelColor" else "secondaryLabelColor"));
         text_h = textHeight(v.body, layout.body_w, 150);
     }
     var act_h: f64 = 0;
+    var req_h: f64 = 0;
     if (show_activity) {
-        var buf: [act.capacity * act.text_cap]u8 = undefined;
-        const lines = hud.activity.render(vm.task_id, &buf);
-        const shown = if (lines.len > 0) lines else st.t(.activity_empty);
-        setText(v.act_text, &act_cache, shown);
-        setText(v.act_head, &head_cache, st.t(.activity));
-        act_h = textHeight(v.act_text, layout.body_w, layout.line_h * 2 * act.visible_max);
+        const m = timeline.fill(&v.tl, &hud.activity, vm.task_id, hud.lang);
+        req_h = m.request_h;
+        act_h = m.visible_h;
     }
     var deny_w: f64 = 80;
     var allow_w: f64 = 80;
     if (buttons) {
         setTitle(v.deny, &deny_cache, st.t(.deny));
-        setTitle(v.allow, &allow_cache, st.t(.allow));
+        const verb = model.actionName(vm.meta.what);
+        setTitle(v.allow, &allow_cache, st.t(verb orelse .allow));
         deny_w = buttonWidth(v.deny, 80);
         allow_w = buttonWidth(v.allow, 80);
     }
-    const b = layout.body(.{ .text_h = text_h, .activity_h = act_h, .input = field_in_body, .buttons = buttons, .deny_w = deny_w, .allow_w = allow_w });
-    return .{ .body = b, .show_text = text_h > 0, .show_activity = show_activity, .show_input = field_in_body, .show_buttons = buttons };
+    const b = layout.body(.{ .text_h = text_h, .request_h = req_h, .activity_h = act_h, .input = field_in_body, .buttons = buttons, .deny_w = deny_w, .allow_w = allow_w });
+    return .{ .body = b, .show_text = text_h > 0, .show_request = show_activity and req_h > 0, .show_activity = show_activity, .show_input = field_in_body, .show_buttons = buttons };
 }
 
 /// Places and shows the body views of `p`.
@@ -138,11 +143,17 @@ pub fn place_views(p: Plan) void {
     if (b.height > layout.row_h) put(v.rule, b.rule);
     show(v.body, p.show_text);
     if (p.show_text) put(v.body, b.text);
-    show(v.act_head, p.show_activity);
-    show(v.act_text, p.show_activity);
+    show(v.tl.req_head, p.show_request);
+    show(v.tl.req_text, p.show_request);
+    if (p.show_request) {
+        put(v.tl.req_head, b.request_head);
+        put(v.tl.req_text, b.request);
+    }
+    show(v.tl.act_head, p.show_activity);
+    show(v.tl.scroll, p.show_activity);
     if (p.show_activity) {
-        put(v.act_head, b.activity_head);
-        put(v.act_text, b.activity);
+        put(v.tl.act_head, b.activity_head);
+        put(v.tl.scroll, b.activity);
     }
     show(v.deny, p.show_buttons);
     show(v.allow, p.show_buttons);
@@ -169,7 +180,7 @@ pub fn place_views(p: Plan) void {
 
 /// Forgets cached label text, so the next render writes every label (after a language change or a rebuild).
 pub fn resetCaches() void {
-    for ([_]*Cache{ &act_cache, &head_cache, &body_cache, &deny_cache, &allow_cache }) |c| c.reset();
+    for ([_]*Cache{ &body_cache, &deny_cache, &allow_cache }) |c| c.reset();
 }
 
 // ------------------------------------------------------------------------------------------------ window

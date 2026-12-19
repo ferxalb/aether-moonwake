@@ -70,7 +70,9 @@ pub fn engineCmd(rt: *Runtime, c: *const abi.Command) void {
             var buf: [480]u8 = undefined;
             const label = rt.labelOf(c.id);
             const what = describePost(c.u.post, &buf, label);
-            rt.askConfirm(.action, c.id, what);
+            const post = c.u.post;
+            const meta = moonwake.confirm_meta.Meta.of(moonwake.confirm_meta.whatOf(post.kind), label, post.text.slice());
+            rt.askConfirmMeta(.action, c.id, what, meta);
         },
         abi.Cmd.reject, abi.Cmd.action_done => {
             const reason: u32 = if (c.kind == abi.Cmd.reject) c.u.reject.reason else 0;
@@ -194,6 +196,11 @@ fn retireRejectedConfirm(rt: *Runtime, action_id: u64) void {
 }
 
 pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
+    askConfirmMeta(rt, kind, id, text, .{});
+}
+
+/// As `askConfirm`, with the engine's structured description of the action, published in the same snapshot.
+pub fn askConfirmMeta(rt: *Runtime, kind: anytype, id: u64, text: []const u8, meta: moonwake.confirm_meta.Meta) void {
     const ckind: moonwake.task_lifecycle.ConfirmKind = if (kind == .safety) .safety else .action;
     const is_desk_step = kind != .safety and rt.local.active and rt.local.desk_internal and rt.local.action_id == id;
     var tid: u64 = 0;
@@ -202,6 +209,7 @@ pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
     if (rt.tracker.isActive()) {
         gen = rt.tracker.gen;
         cid = rt.tracker.beginConfirm(ckind, id, gen, text) orelse return;
+        rt.tracker.confirm_meta = meta;
         tid = rt.tracker.task_id;
         rt.publishSnapshot();
         rt.emitCorrelated(.confirm_request, id, tid, cid, rt.tracker.revision, gen, 0, text);

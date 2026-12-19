@@ -43,9 +43,16 @@ const Session = struct {
     confirm_since_ns: u64 = 0,
     /// Last accepted submission: the ticker keeps running while it is still queued (not yet a task).
     pending_id: u64 = 0,
+    /// Typed prompts only: the microphone is never opened, not at launch, by Option-Space or by the menu.
+    typed_only: bool = false,
 };
 
 var sess: Session = .{};
+
+/// Typed mode: the bar opens as a text prompt and the microphone stays closed (an explicit dictation request is refused).
+pub fn setTypedOnly(on: bool) void {
+    sess.typed_only = on;
+}
 
 pub fn init(on_ui_sync: ?OnUiSync) bool {
     sess.on_ui_sync = on_ui_sync;
@@ -93,8 +100,8 @@ pub fn startFloating(forced_mode: ?hud.Mode) void {
         hud.setNotice(strings.tr(hud.language(), .notice_runtime));
         return;
     }
-    sess.has_mic = mac_mic.hasInputDevice();
-    const want_voice = if (forced_mode) |m| m == .voice else true;
+    sess.has_mic = !sess.typed_only and mac_mic.hasInputDevice(); // typed mode never probes or opens the microphone
+    const want_voice = !sess.typed_only and (if (forced_mode) |m| m == .voice else true);
     if (want_voice and sess.has_mic and startVoice()) {
         hud.show(.voice, true);
     } else {
@@ -308,6 +315,10 @@ fn onSubmit(text: []const u8) void {
 }
 
 fn onToggleMic() void {
+    if (sess.typed_only) {
+        events.notify(strings.tr(hud.language(), .notice_no_mic), 4);
+        return;
+    }
     if (sess.voice_on) {
         stopVoice();
         hud.setMode(.prompt, sess.has_mic);

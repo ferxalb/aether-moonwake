@@ -350,6 +350,7 @@ pub const Runtime = struct {
     pub const sendSteer = agent_cmds.sendSteer;
     pub const trackFnAction = agent_cmds.trackFnAction;
     pub const askConfirm = engine_cmds.askConfirm;
+    pub const askConfirmMeta = engine_cmds.askConfirmMeta;
     pub const cursorState = engine_cmds.cursorState;
     pub const engineCmd = engine_cmds.engineCmd;
     pub const focusedElement = engine_cmds.focusedElement;

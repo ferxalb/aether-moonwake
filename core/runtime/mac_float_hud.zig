@@ -17,6 +17,9 @@ const render = @import("mac_float_hud_render.zig");
 const actions = @import("mac_float_hud_actions.zig");
 const st = @import("mac_float_hud_state.zig");
 const sync = @import("sync.zig");
+const moon = @import("mac_hud_moon.zig");
+
+extern "c" fn time(t: ?*i64) i64;
 
 const Id = objc.Id;
 const hud = &st.hud;
@@ -47,6 +50,7 @@ fn retained(obj: Id) Id {
 fn loadImages() view.Images {
     return .{
         .moon = retained(objc.sfSymbol("moon.stars", 20.0, 0.0)),
+        .moon_phase = retained(objc.sfSymbol(moon.symbol(moon.phaseAt(time(null))), 20.0, 0.0)),
         .pause_c = retained(objc.sfSymbol("pause.circle.fill", 20.0, 0.0)),
         .shield = retained(objc.sfSymbol("exclamationmark.shield.fill", 20.0, 0.0)),
         .check = retained(objc.sfSymbol("checkmark.circle.fill", 20.0, 0.0)),
@@ -99,7 +103,15 @@ pub fn reveal() void {
     present();
 }
 
+/// Replaces the idle glyph with the Moon's phase of this moment (a symbol that is missing leaves the old one).
+fn refreshMoon() void {
+    const fresh = retained(objc.sfSymbol(moon.symbol(moon.phaseAt(time(null))), 20.0, 0.0)) orelse return;
+    if (hud.img.moon_phase) |old| _ = objc.get(old, "release");
+    hud.img.moon_phase = fresh;
+}
+
 fn present() void {
+    refreshMoon();
     render.render(); // places the window silently for the current state while it is still hidden
     hud.visible = true;
     const frame = body.homeFrame(hud.window_h);
@@ -155,9 +167,9 @@ pub fn refreshBadge() void {
 }
 
 /// Records a real runtime event of `task_id` for the activity view.
-pub fn recordEvent(task_id: u64, kind: act.Kind, text: []const u8) void {
+pub fn recordEvent(task_id: u64, kind: act.Kind, outcome: act.Outcome, text: []const u8) void {
     if (task_id == 0) return;
-    hud.activity.push(task_id, kind, text);
+    hud.activity.pushOutcome(task_id, kind, outcome, text);
     if (hud.visible and hud.expanded and task_id == hud.shown_task) render.render();
 }
 

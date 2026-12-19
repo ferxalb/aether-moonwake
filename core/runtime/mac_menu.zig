@@ -52,6 +52,9 @@ pub fn run() u8 {
         }
     }
     if (!session.init(syncMenuState)) return 3;
+    // MOONWAKE_INPUT=typed keeps the microphone closed for the whole run (launch, Option-Space and the menu).
+    if (std.c.getenv("MOONWAKE_INPUT")) |m| session.setTypedOnly(std.mem.eql(u8, std.mem.span(m), "typed"));
+    if (comptime @import("builtin").mode == .debug) _ = @import("mac_hud_shot.zig").startLive();
     // Option-Space summons the bar from any app; without it the menu bar item still works.
     const has_hotkey = hotkey.register(session.toggleFloating);
 

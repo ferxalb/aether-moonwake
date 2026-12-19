@@ -6,13 +6,16 @@ const std = @import("std");
 
 pub const capacity = 16;
 pub const text_cap = 160;
-/// Lines the bar shows at once (the newest).
-pub const visible_max = 6;
 
 pub const Kind = enum(u8) { said, action, status, warning, failure, takeover, result };
 
-const Entry = struct {
+/// The terminal outcome a runtime result event reported (`finished`). Never derived from anything else: a result
+/// without one is shown neutrally, so a dispatched action is never presented as a success.
+pub const Outcome = enum(u8) { none, done, failed, stopped, unverified };
+
+pub const Entry = struct {
     kind: Kind = .status,
+    outcome: Outcome = .none,
     len: u8 = 0,
     text: [text_cap]u8 = undefined,
 };
@@ -22,15 +25,40 @@ pub const Activity = struct {
     count: usize = 0,
     head: usize = 0,
     task_id: u64 = 0,
+    /// The instruction the task was admitted with, kept apart from the execution history.
+    request: [text_cap]u8 = undefined,
+    request_len: u8 = 0,
 
     pub fn clear(a: *Activity) void {
         a.count = 0;
         a.head = 0;
         a.task_id = 0;
+        a.request_len = 0;
+    }
+
+    /// Records the original instruction of `task_id` once; later calls for the same task keep the first one.
+    pub fn setRequest(a: *Activity, task_id: u64, text: []const u8) void {
+        if (task_id == 0) return;
+        if (task_id != a.task_id) {
+            a.clear();
+            a.task_id = task_id;
+        }
+        if (a.request_len != 0) return;
+        const line = firstLine(utf8Prefix(text, text_cap));
+        @memcpy(a.request[0..line.len], line);
+        a.request_len = @intCast(line.len);
+    }
+
+    pub fn requestOf(a: *const Activity, task_id: u64) []const u8 {
+        return if (task_id != 0 and a.task_id == task_id) a.request[0..a.request_len] else "";
     }
 
     /// Records `text` for `task_id`. Empty text is ignored.
     pub fn push(a: *Activity, task_id: u64, kind: Kind, text: []const u8) void {
+        a.pushOutcome(task_id, kind, .none, text);
+    }
+
+    pub fn pushOutcome(a: *Activity, task_id: u64, kind: Kind, outcome: Outcome, text: []const u8) void {
         if (text.len == 0) return;
         if (task_id != a.task_id) {
             a.clear();
@@ -41,6 +69,7 @@ pub const Activity = struct {
         if (a.count > 0 and std.mem.eql(u8, a.at(0).text[0..a.at(0).len], line)) return;
         const e = &a.entries[a.head];
         e.kind = kind;
+        e.outcome = outcome;
         e.len = @intCast(line.len);
         @memcpy(e.text[0..line.len], line);
         a.head = (a.head + 1) % capacity;
@@ -71,32 +100,6 @@ pub const Activity = struct {
         }
         return "";
     }
-
-    /// Writes the newest `visible_max` lines, oldest first, one per line, into `out`; returns the used slice.
-    /// Lines that do not fit are dropped whole, newest kept.
-    pub fn render(a: *const Activity, task_id: u64, out: []u8) []const u8 {
-        const n = @min(a.countFor(task_id), visible_max);
-        var fit: usize = 0;
-        var total: usize = 0;
-        while (fit < n) : (fit += 1) {
-            const need = textOf(a.at(fit)).len + @intFromBool(fit > 0);
-            if (total + need > out.len) break;
-            total += need;
-        }
-        var len: usize = 0;
-        var i: usize = fit;
-        while (i > 0) {
-            i -= 1;
-            const t = textOf(a.at(i));
-            if (len > 0) {
-                out[len] = 0x0A;
-                len += 1;
-            }
-            @memcpy(out[len..][0..t.len], t);
-            len += t.len;
-        }
-        return out[0..len];
-    }
 };
 
 fn firstLine(s: []const u8) []const u8 {
@@ -118,8 +121,7 @@ test "activity: records real lines newest-last and reports the current action" {
     a.push(7, .warning, "slow response");
     try std.testing.expectEqual(@as(usize, 3), a.countFor(7));
     try std.testing.expectEqualStrings("Pressed New Note", a.current(7));
-    var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("open Notes\nPressed New Note\nslow response", a.render(7, &buf));
+    try std.testing.expectEqualStrings("slow response", Activity.textOf(a.at(0)));
 }
 
 test "activity: another task never sees this log, and a new task starts clean" {
@@ -149,19 +151,32 @@ test "activity: overflow drops the oldest, repeats collapse, text stays valid UT
     try std.testing.expect(Activity.textOf(a.at(0)).len <= text_cap);
 }
 
-test "activity: render keeps the newest lines when the buffer is small and only the first line of multi-line text" {
+test "activity: only the first line is kept and the newest entry is at(0)" {
     var a: Activity = .{};
     a.push(1, .action, "alpha\nignored");
     a.push(1, .action, "bravo");
-    a.push(1, .action, "charlie");
-    var small: [13]u8 = undefined;
-    try std.testing.expectEqualStrings("bravo\ncharlie", a.render(1, &small));
-    var many: [64]u8 = undefined;
-    for (0..10) |i| {
-        var n: [8]u8 = undefined;
-        a.push(1, .action, std.fmt.bufPrint(&n, "e{d}", .{i}) catch unreachable);
-    }
-    const out = a.render(1, &many);
-    try std.testing.expectEqual(@as(usize, visible_max - 1), std.mem.count(u8, out, "\n"));
-    try std.testing.expect(std.mem.endsWith(u8, out, "e9"));
+    try std.testing.expectEqualStrings("bravo", Activity.textOf(a.at(0)));
+    try std.testing.expectEqualStrings("alpha", Activity.textOf(a.at(1)));
+}
+
+test "activity: the original request is kept once, per task, apart from the history" {
+    var a: Activity = .{};
+    a.setRequest(4, "Open Notes\nand type hello");
+    a.setRequest(4, "a later status");
+    a.push(4, .action, "Pressed New Note");
+    try std.testing.expectEqualStrings("Open Notes", a.requestOf(4));
+    try std.testing.expectEqual(@as(usize, 1), a.countFor(4));
+    try std.testing.expectEqualStrings("", a.requestOf(5));
+    a.setRequest(5, "Next");
+    try std.testing.expectEqualStrings("", a.requestOf(4));
+    try std.testing.expectEqualStrings("Next", a.requestOf(5));
+    try std.testing.expectEqual(@as(usize, 0), a.countFor(5));
+}
+
+test "activity: a result keeps exactly the outcome the runtime reported" {
+    var a: Activity = .{};
+    a.push(2, .result, "Opened");
+    try std.testing.expectEqual(Outcome.none, a.at(0).outcome);
+    a.pushOutcome(2, .result, .unverified, "Unverified");
+    try std.testing.expectEqual(Outcome.unverified, a.at(0).outcome);
 }

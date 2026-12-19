@@ -4,6 +4,7 @@
 //! monotonic state revisions, capability derivation, and the single-terminal-outcome invariant.
 //! Mutated exclusively on the single decision thread; published as value Snapshots to readers.
 const std = @import("std");
+const cm = @import("confirm_meta.zig");
 
 pub const summary_cap = 256;
 pub const confirm_text_cap = 512;
@@ -106,6 +107,8 @@ pub const Snapshot = struct {
     summary_len: u16 = 0,
     confirm_text: [confirm_text_cap]u8 = @splat(0),
     confirm_text_len: u16 = 0,
+    /// What the pending action does, when the engine described it; `.none` keeps the generic wording.
+    confirm_meta: cm.Meta = .{},
 
     pub fn summarySlice(s: *const Snapshot) []const u8 {
         return s.summary[0..s.summary_len];
@@ -183,6 +186,7 @@ pub const Tracker = struct {
     summary_len: u16 = 0,
     confirm_text: [confirm_text_cap]u8 = @splat(0),
     confirm_text_len: u16 = 0,
+    confirm_meta: cm.Meta = .{},
 
     pub fn isActive(t: *const Tracker) bool {
         return !t.terminal_emitted and deriveCapabilities(t.phase, t.kind).is_active;
@@ -404,6 +408,7 @@ pub const Tracker = struct {
             .summary_len = t.summary_len,
             .confirm_text = t.confirm_text,
             .confirm_text_len = t.confirm_text_len,
+            .confirm_meta = t.confirm_meta,
         };
     }
 
@@ -418,6 +423,7 @@ pub const Tracker = struct {
         t.confirm_action_id = 0;
         t.confirm_gen = 0;
         t.confirm_text_len = 0;
+        t.confirm_meta = .{};
     }
 
     fn utf8Len(s: []const u8, cap: usize) usize {

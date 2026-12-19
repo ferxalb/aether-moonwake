@@ -13,6 +13,7 @@ const model = @import("mac_hud_model.zig");
 const strings = @import("mac_hud_strings.zig");
 const act = @import("mac_hud_activity.zig");
 const script = @import("mac_hud_preview_script.zig");
+const shot = @import("mac_hud_shot.zig");
 
 const Id = objc.Id;
 
@@ -41,7 +42,12 @@ fn set(phase: tl.TaskPhase, summary: []const u8) void {
 }
 
 fn confirmText(text: []const u8) void {
+    confirmWith(text, .{});
+}
+
+fn confirmWith(text: []const u8, meta: moonwake.confirm_meta.Meta) void {
     set(.awaiting_confirm, task_text);
+    snap.confirm_meta = meta;
     snap.confirm_id = 1;
     snap.confirm_action_id = 1;
     snap.confirm_kind = .action;
@@ -51,13 +57,12 @@ fn confirmText(text: []const u8) void {
 }
 
 fn log(kind: act.Kind, text: []const u8) void {
-    hud.recordEvent(task, kind, text);
+    hud.recordEvent(task, kind, .none, text);
 }
 
 fn working(summary: []const u8) void {
     task += 1;
     set(.working, summary);
-    log(.said, summary);
     log(.action, "Looked for Report.pdf in Downloads");
     log(.action, "Found Report.pdf");
     log(.action, "Dragged Report.pdf to Projects");
@@ -82,14 +87,26 @@ fn scene(name: []const u8) bool {
     } else if (eq(u8, name, "confirm")) {
         working(task_text);
         confirmText("Move Report.pdf from Downloads to Projects?");
+    } else if (eq(u8, name, "confirm-press")) {
+        working("Save the document");
+        confirmWith("AETHER Moonwake wants to press \"Save\".", moonwake.confirm_meta.Meta.of(.press, "Save", ""));
+    } else if (eq(u8, name, "confirm-type")) {
+        working("Reply to the thread");
+        confirmWith("AETHER Moonwake wants to type.", moonwake.confirm_meta.Meta.of(.type_text, "Message body", "Thanks, see you at ten."));
     } else if (eq(u8, name, "confirm-long")) {
         working(long_text);
         confirmText("Send the summary of 42 invoices to finance@example.com and attach the folder Invoices Q3 with every renamed document?");
     } else if (eq(u8, name, "stopping")) {
         working(task_text);
         set(.stopping, task_text);
+    } else if (eq(u8, name, "activity-full")) {
+        working(task_text);
+        log(.warning, "Projects was slow to respond");
+        log(.action, "Retried the drop on Projects");
+        want_expand = true;
     } else if (eq(u8, name, "completed")) {
         working(task_text);
+        hud.recordEvent(task, .result, .done, "Moved Report.pdf to Projects");
         set(.completed, "Report.pdf moved to Projects");
     } else if (eq(u8, name, "unverified")) {
         working(task_text);
@@ -97,6 +114,7 @@ fn scene(name: []const u8) bool {
     } else if (eq(u8, name, "failed")) {
         working(task_text);
         log(.failure, "Access to Projects was denied");
+        hud.recordEvent(task, .result, .failed, "The task ended without finishing");
         set(.failed, "Access to Projects was denied");
     } else if (eq(u8, name, "stopped")) {
         working(task_text);
@@ -221,75 +239,12 @@ pub fn start() bool {
 
 // ------------------------------------------------------------------------------------------------ capture
 
-extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
-extern "c" fn CFArrayCreate(alloc: ?*anyopaque, values: [*]const ?*anyopaque, n: isize, callbacks: ?*anyopaque) Id;
-extern "c" fn exit(code: c_int) noreturn;
-
-const cf = @import("cf.zig");
-const CaptureFn = *const fn (rect: cf.CGRect, array: Id, image_options: u32) callconv(.c) Id;
-const backdrop_w: f64 = 548;
-const backdrop_h: f64 = 380;
-
-var backdrop: Id = null;
-
-/// A stand-in desktop behind the bar: light, saturated and dark bands, so the glass shows over varied content.
-fn makeBackdrop() void {
-    const win = objc.createPanel(0, 0, backdrop_w, backdrop_h, objc.style_borderless) orelse return;
-    objc.setUInt(win, "setSharingType:", 1);
-    objc.setBool(win, "setHasShadow:", false);
-    objc.setInt(win, "setLevel:", 0); // below the floating bar
-    const root = objc.view("NSView", 0, 0, backdrop_w, backdrop_h) orelse return;
-    objc.setBool(root, "setWantsLayer:", true);
-    const layer = objc.get(root, "layer") orelse return;
-    objc.setLayerColor(layer, "setBackgroundColor:", 0.86, 0.90, 0.96, 1.0);
-    const bands = [_][4]f64{ .{ 190, 0.95, 0.62, 0.30 }, .{ 330, 0.10, 0.16, 0.30 } };
-    for (bands) |b| {
-        const l = objc.get(objc.cls("CALayer"), "layer") orelse return;
-        objc.setFrame(l, .{ .origin = .{ .x = b[0], .y = 0 }, .size = .{ .width = backdrop_w - b[0], .height = backdrop_h } });
-        objc.setLayerColor(l, "setBackgroundColor:", b[1], b[2], b[3], 1.0);
-        objc.set(layer, "addSublayer:", l);
-    }
-    objc.set(win, "setContentView:", root);
-    backdrop = win;
-}
-
-/// Places the stand-in desktop around the bar's current frame and puts it behind the bar.
-fn placeBackdrop() void {
-    if (backdrop == null) makeBackdrop();
-    const f = hud.previewFrame();
-    const top = f.origin.y + f.size.height + 40;
-    objc.setWindowFrame(backdrop, .{ .origin = .{ .x = f.origin.x - 60, .y = top - backdrop_h }, .size = .{ .width = backdrop_w, .height = backdrop_h } }, false);
-    objc.set(backdrop, "orderFrontRegardless", null);
-}
-
-/// Writes the bar over the stand-in desktop (these two windows only, never the real desktop) as a PNG to `path`.
-fn capture(path: [*:0]const u8) bool {
-    const rtld_default: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))));
-    const sym = dlsym(rtld_default, "CGWindowListCreateImageFromArray") orelse return false;
-    const create: CaptureFn = @ptrCast(sym);
-    const inf = std.math.inf(f64);
-    const null_rect: cf.CGRect = .{ .origin = .{ .x = inf, .y = inf }, .size = .{ .width = 0, .height = 0 } };
-    // The array holds raw window numbers (no retain callbacks), not objects.
-    var ids = [_]?*anyopaque{
-        @ptrFromInt(@as(usize, @intCast(hud.previewWindowNumber()))),
-        @ptrFromInt(@as(usize, @intCast(objc.getInt(backdrop, "windowNumber")))),
-    };
-    const arr = CFArrayCreate(null, &ids, ids.len, null);
-    const img = create(null_rect, arr, 8) orelse return false; // best resolution, only the listed windows
-    const init_img: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const rep = init_img(objc.get(objc.cls("NSBitmapImageRep"), "alloc"), objc.sel("initWithCGImage:"), img) orelse return false;
-    const to_data: *const fn (Id, Id, usize, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const data = to_data(rep, objc.sel("representationUsingType:properties:"), 4, null) orelse return false; // PNG
-    const write: *const fn (Id, Id, Id, u8) callconv(.c) u8 = @ptrCast(&objc.objc_msgSend);
-    return write(data, objc.sel("writeToFile:atomically:"), objc.str(path), 1) != 0;
-}
-
 var ticks: u32 = 0;
 
 /// With `MOONWAKE_HUD_SHOT=<file>` set, captures once the layout has settled and exits.
 pub fn maybeCapture() void {
     const path = std.c.getenv("MOONWAKE_HUD_SHOT") orelse return;
     ticks += 1;
-    if (ticks == 12) placeBackdrop();
-    if (ticks == 22) exit(if (capture(path)) 0 else 3);
+    if (ticks == 12) shot.placeBackdrop();
+    if (ticks == 22) shot.exit(if (shot.capture(path)) 0 else 3);
 }

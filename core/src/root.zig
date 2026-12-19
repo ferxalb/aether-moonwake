@@ -31,6 +31,7 @@ pub const injection = @import("injection.zig");
 pub const action_ladder = @import("action_ladder.zig");
 pub const map_delta = @import("map_delta.zig");
 pub const task_lifecycle = @import("task_lifecycle.zig");
+pub const confirm_meta = @import("confirm_meta.zig");
 pub const sequencer = @import("sequencer.zig");
 const Engine = engine.Engine;
 

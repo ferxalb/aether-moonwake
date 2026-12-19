@@ -43,7 +43,8 @@ fn toneColor(tone: model.Tone) objc.Z {
 
 fn glyphImage(m: model.Mode) Id {
     return switch (m) {
-        .idle, .listening, .working => hud.img.moon,
+        .idle => hud.img.moon_phase orelse hud.img.moon,
+        .listening, .working => hud.img.moon,
         .paused => hud.img.pause_c,
         .confirm => hud.img.shield,
         .stopping, .stopped => hud.img.stop_c,
@@ -163,10 +164,11 @@ pub fn apply(new: model.ViewModel) void {
     probe.body = old.body;
     probe.placeholder = old.placeholder;
     probe.a11y_status = old.a11y_status;
+    probe.request = old.request;
     probe.announcement = old.announcement;
     probe.state_changed = old.state_changed;
     const same_text = hud.applied_once and std.mem.eql(u8, old.title, new.title) and std.mem.eql(u8, old.detail, new.detail) and
-        std.mem.eql(u8, old.body, new.body) and std.mem.eql(u8, old.placeholder, new.placeholder) and std.mem.eql(u8, old.a11y_status, new.a11y_status);
+        std.mem.eql(u8, old.body, new.body) and std.mem.eql(u8, old.placeholder, new.placeholder) and std.mem.eql(u8, old.a11y_status, new.a11y_status) and std.mem.eql(u8, old.request, new.request);
     if (same_text and std.meta.eql(probe, old) and hud.ready) return;
 
     const mode_changed = !hud.applied_once or new.mode != old.mode;
@@ -181,6 +183,8 @@ pub fn apply(new: model.ViewModel) void {
     kept.body = keep(&hud.tx.body, new.body);
     kept.placeholder = keep(&hud.tx.placeholder, new.placeholder);
     kept.a11y_status = keep(&hud.tx.status, new.a11y_status);
+    kept.request = keep(&hud.tx.request, new.request);
+    hud.activity.setRequest(new.task_id, kept.request);
     kept.announcement = "";
     hud.vm = kept;
     hud.shown = new.mode;

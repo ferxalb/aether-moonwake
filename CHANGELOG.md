@@ -6,6 +6,11 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ### Added
 
+- Activity timeline in the macOS floating bar: the original instruction is shown apart from a chronological, scrollable list of the runtime events of the task, with a distinct symbol for actions, warnings, failures, takeover and results. A result shows the outcome the runtime reported (done, failed, stopped or not verified), never one inferred from a dispatched action. Rows come from a fixed pool of 16, so memory stays bounded.
+- Confirmations name the action only from the engine's own description of it (`core/src/confirm_meta.zig`: the kind of input, the target control and the text it carries). The approval button then reads the action (for example Press Control or Type Text); a confirmation without that description keeps the generic Allow. Task, confirmation and action ids, timeouts and duplicate rejection are unchanged.
+- The idle bar shows the Moon's current phase (SF Symbols moon phases, from the mean synodic cycle).
+- `MOONWAKE_INPUT=typed` keeps the macOS microphone closed for the whole run.
+- Debug-only live capture (`MOONWAKE_HUD_LIVE_SHOT`) of the real bar over a neutral backdrop.
 - Authoritative, platform-independent task lifecycle (`core/src/task_lifecycle.zig`) with correlated task, child-operation and confirmation identities, monotonic state revisions, capability derivation and a single-terminal-outcome guarantee (`done`, `unverified`, `failed`, `stopped`).
 - Dual-lane priority inbox (`PriorityInbox`) protecting critical control transitions (`stop`, `pause`, `resume`, confirmations, takeover, submit) against data/frame queue saturation, plus coherent thread-safe runtime snapshots and explicit admission results.
 - Additive C ABI 1 runtime extensions (`odr_snapshot`, `odr_submit_v2`, `odr_pause`, `odr_resume_v2`, `odr_stop_v2`, `odr_confirm_v2`, `odr_safety_answer_v2`, `odr_next_event_v2`) and lifecycle status fields in `moonwake_status`.
@@ -18,6 +23,7 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ### Fixed
 
+- A teardown hang in the runtime: the capture worker could pass its loop test just before `destroy` cleared `running` and then wait on its condition without seeing the broadcast, so `destroy` joined it forever (seen in about one ReleaseSafe test run in four). The flag is now re-checked under the capture mutex.
 - Automatic local commands and procedures no longer leave tasks orphaned without a terminal `finished` outcome, and escalation preserves the parent task identity.
 - Stop is now authoritative across workers, queued actions, procedure replay steps, confirmation dialogs and provider requests (`link_current_req` invalidation); cancelled work never adopts a newer generation and stale completions or cross-task confirmations are rejected before mutation or dispatch.
 - Eliminated unsafe `busy()` reads, orphaned `pause_pending`/`takeover_pending` flags, non-expiring conversations (`last_finish_ns`), dangling `Voice` pointers across runtime recreation, and unjoined takeover tap threads on teardown.

@@ -60,8 +60,26 @@ pub fn handle(rt: *rtm.Runtime, ev: *const rtm.Event, last_rev: u64) void {
         else => return,
     };
     if (ev.task_id != 0) {
-        hud.recordEvent(ev.task_id, kind, text);
+        hud.recordEvent(ev.task_id, kind, if (ev.kind == .finished) observedOutcome(ev.outcome) else .none, text);
     } else if (kind == .warning or kind == .failure) {
         notify(text, 4);
     }
+}
+
+/// The outcome a terminal event reported. Anything the runtime did not state stays `.none`.
+fn observedOutcome(code: u32) act.Outcome {
+    return switch (code) {
+        1 => .done,
+        2 => .failed,
+        3 => .stopped,
+        4 => .unverified,
+        else => .none,
+    };
+}
+
+test "events: only a reported terminal outcome becomes an outcome" {
+    try std.testing.expectEqual(act.Outcome.done, observedOutcome(1));
+    try std.testing.expectEqual(act.Outcome.unverified, observedOutcome(4));
+    try std.testing.expectEqual(act.Outcome.none, observedOutcome(0));
+    try std.testing.expectEqual(act.Outcome.none, observedOutcome(99));
 }
