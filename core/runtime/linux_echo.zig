@@ -13,21 +13,22 @@ pub const window_ns: u64 = 300 * std.time.ns_per_ms;
 /// Pointer distance (Manhattan, pixels) still attributed to the synthetic target (rounding of scaled points).
 pub const tolerance_px: u32 = 2;
 
+/// One synthetic pointer post: where it leaves the pointer, when, and whether a button was involved.
+const Post = struct { x: i32 = 0, y: i32 = 0, ns: u64 = 0, is_click: bool = false };
+
 pub const Echo = struct {
     mu: sync.Mutex = .{},
-    pointer_x: i32 = 0,
-    pointer_y: i32 = 0,
-    pointer_ns: u64 = 0,
-    pointer_is_click: bool = false,
+    /// The newest post and the one before it. A post is recorded just before the X server applies it, so a sample
+    /// taken in between still shows the previous post's position (during a drag: with the button held).
+    cur: Post = .{},
+    prev: Post = .{},
     key_ns: std.atomic.Value(u64) = .init(0),
 
     fn storePointer(e: *Echo, x: i32, y: i32, now_ns: u64, is_click: bool) void {
         e.mu.lock();
         defer e.mu.unlock();
-        e.pointer_x = x;
-        e.pointer_y = y;
-        e.pointer_ns = now_ns;
-        e.pointer_is_click = is_click;
+        e.prev = e.cur;
+        e.cur = .{ .x = x, .y = y, .ns = now_ns, .is_click = is_click };
     }
 
     /// Call before posting a synthetic pointer move or scroll that leaves the pointer at (x, y).
@@ -47,15 +48,16 @@ pub const Echo = struct {
 
     pub fn isPointerEcho(e: *Echo, x: i32, y: i32, is_click: bool, now_ns: u64) bool {
         e.mu.lock();
-        const px = e.pointer_x;
-        const py = e.pointer_y;
-        const t = e.pointer_ns;
-        const was_click = e.pointer_is_click;
+        const posts = [2]Post{ e.cur, e.prev };
         e.mu.unlock();
-        if (t == 0 or now_ns -| t > window_ns) return false;
-        if (is_click and !was_click) return false;
-        const d = @abs(@as(i64, x) - px) + @abs(@as(i64, y) - py);
-        return d <= tolerance_px;
+        // Each post is judged on its own: a button change matches only a post that involved the button.
+        for (posts) |p| {
+            if (p.ns == 0 or now_ns -| p.ns > window_ns) continue;
+            if (is_click and !p.is_click) continue;
+            const d = @abs(@as(i64, x) - p.x) + @abs(@as(i64, y) - p.y);
+            if (d <= tolerance_px) return true;
+        }
+        return false;
     }
 
     pub fn isKeyEcho(e: *const Echo, now_ns: u64) bool {
@@ -83,6 +85,18 @@ test "own pointer posts are ignored briefly; human input elsewhere, later, or cl
     try testing.expect(e.isPointerEcho(-20, -7, true, 2001 * ms));
     try testing.expect(e.isPointerEcho(-20, -7, false, 2001 * ms));
     try testing.expect(!e.isPointerEcho(20, 7, true, 2001 * ms));
+}
+
+test "a drag sampled before its next move is still attributed; a human click after a move is not" {
+    var e: Echo = .{};
+    e.noteClick(100, 100, 1000 * ms); // the press at the drag start
+    e.noteClick(110, 100, 1004 * ms); // recorded just before the next move is applied
+    try testing.expect(e.isPointerEcho(100, 100, true, 1005 * ms)); // sampled at the previous point, button held
+    try testing.expect(e.isPointerEcho(110, 100, true, 1006 * ms));
+    e.notePointer(300, 300, 2000 * ms);
+    e.notePointer(310, 300, 2004 * ms);
+    try testing.expect(!e.isPointerEcho(300, 300, true, 2005 * ms)); // a human click after agent moves
+    try testing.expect(e.isPointerEcho(300, 300, false, 2005 * ms));
 }
 
 test "own key posts are ignored briefly" {

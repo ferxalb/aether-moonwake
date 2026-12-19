@@ -273,8 +273,11 @@ test "closure: a bounded write that dropped part of a record starts the next rec
 
 test "closure: a failed preflight capture rejects queued proposals and dispatches none" {
     const race = @import("lifecycle_race_test.zig");
-    const rt = try race.manual(null, .dialog);
+    const rt = try race.manual("sk-test-00000000000000000000", .dialog);
     defer rt.destroy();
+    _ = try race.beginModel(rt, "summarize the window"); // a live task, so the rejection branch runs
+    rt.agent.n_fn = 1;
+    rt.agent.fn_done[0] = false;
     const id: u64 = 7; // an agent action id (below the local-command range)
     rt.trackFnAction(id, 0, 0, 0);
     rt.queueProposal(.{ .action_id = id, .kind = moonwake.abi.ActionKind.click, .x = 5, .y = 5 });
@@ -286,6 +289,9 @@ test "closure: a failed preflight capture rejects queued proposals and dispatche
     try testing.expectEqual(@as(usize, 0), rt.n_pending_props);
     try testing.expectEqual(@as(usize, 0), rt.n_fn_actions); // routed as a rejection
     try testing.expectEqual(@as(usize, 0), rt.engine.act_len); // nothing reached the engine
+    // The function call that owned the action received a failed outcome (not a silent cancellation).
+    try testing.expect(rt.agent.fn_done[0]);
+    try testing.expect(std.mem.startsWith(u8, rt.agent.fn_out[0][0..rt.agent.fn_out_len[0]], "error: "));
 }
 
 test "closure: a Linux drag is attributed as a held-button echo and cancels before pressing" {

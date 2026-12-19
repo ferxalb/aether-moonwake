@@ -69,13 +69,13 @@ int main(void) {
     odr_runtime *none = NULL;
 #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #if __GLIBC_PREREQ(2, 33)
-    size_t before = mallinfo2().uordblks;
+    size_t before = mallinfo2().uordblks + mallinfo2().hblkhd; /* heap and mmapped chunks */
 #endif
 #endif
     for (int i = 0; i < 4000; i++) CHECK(odr_create(&bad, &none) == -5 && none == NULL);
 #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #if __GLIBC_PREREQ(2, 33)
-    CHECK(mallinfo2().uordblks - before < 64 * 1024); /* 4000 leaked handles would be ~1.8 MB */
+    CHECK(mallinfo2().uordblks + mallinfo2().hblkhd - before < 64 * 1024); /* 4000 leaked handles: ~1.8 MB */
 #endif
 #endif
   }

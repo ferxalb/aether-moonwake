@@ -103,3 +103,34 @@ test "stdio: a torn record is repaired only on its own destination" {
     n = c.read(a[0], &got, got.len);
     try testing.expectEqualStrings("\nA2\n", got[0..@intCast(n)]);
 }
+
+test "stdio: a torn record is repaired through any descriptor of the same destination (2>&1)" {
+    if (builtin.os.tag != .linux) return;
+    var a: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&a));
+    const alias = c.dup(a[1]); // stderr redirected to stdout's pipe
+    try testing.expect(alias >= 0);
+    defer for ([_]c.fd_t{ a[0], a[1], alias }) |fd| {
+        _ = c.close(fd);
+    };
+    const prev_bound = io.write_bound_ms;
+    const prev_stop = io.write_stop;
+    defer {
+        io.write_bound_ms = prev_bound;
+        io.write_stop = prev_stop;
+    }
+    io.write_stop = null;
+    io.write_bound_ms = 50;
+    var payload: [128 * 1024]u8 = @splat('Z');
+    try testing.expect(!io.writeAllStatus(a[1], &payload)); // torn through "stdout"
+    var sink: [4096]u8 = undefined;
+    while (true) {
+        var p = [_]c.pollfd{.{ .fd = a[0], .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&p, 1, 0) <= 0) break;
+        if (c.read(a[0], &sink, sink.len) <= 0) break;
+    }
+    try testing.expect(io.writeAllStatus(alias, "E1\n")); // the next record, through "stderr", starts a fresh line
+    var got: [16]u8 = undefined;
+    const n = c.read(a[0], &got, got.len);
+    try testing.expectEqualStrings("\nE1\n", got[0..@intCast(n)]);
+}

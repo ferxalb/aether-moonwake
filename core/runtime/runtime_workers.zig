@@ -111,7 +111,7 @@ pub fn captureLoop(rt: *Runtime) void {
                 rt.cap_mutex.unlock();
                 if (want_obs) rt.post(.{ .kind = .frame, .flag = true, .op_id = obs_op });
                 // No pixel check was made: report a failed preflight (a = 3), never a completed one.
-                if (want_pre) rt.post(.{ .kind = .frame, .a = 3, .op_id = pre_req });
+                if (want_pre) postPreflight(rt, .{ .kind = .frame, .a = 3, .op_id = pre_req });
             }
             sync.sleepNs(100 * std.time.ns_per_ms);
             continue;
@@ -177,9 +177,17 @@ pub fn captureLoop(rt: *Runtime) void {
         interval = 0;
         if (m.n_rects > 0 or m.flag or m.a == 2) {
             delivered_frames += 1;
-            rt.post(m);
+            if (m.a == 2) postPreflight(rt, m) else rt.post(m);
         }
     }
+}
+
+/// A preflight result that could not be queued is retried: the request is marked pending again (unless superseded).
+fn postPreflight(rt: *Runtime, m: Msg) void {
+    if (rt.tryPost(m)) return;
+    rt.cap_mutex.lock();
+    if (rt.cap_preflight_done == m.op_id and rt.cap_preflight_req == m.op_id) rt.cap_preflight_done -%= 1;
+    rt.cap_mutex.unlock();
 }
 
 /// AX worker: copy a newly requested window target into `rt.ax` (never held across the snapshot itself).
