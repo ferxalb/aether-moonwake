@@ -317,8 +317,12 @@ pub const Input = struct {
     }
 
     pub fn drag(in: *const Input, from: Point, to: Point, _: i64, alive: anytype) bool {
-        noteEcho(from);
+        // Button1 is held for the whole drag: every point is recorded as a click echo, so the takeover monitor
+        // attributes the held button to the agent. A plain pointer echo would read the press as human input.
+        hub_linux.noteClickEcho(from);
         odl_fg_move(in.x11, hub_linux.safeCoord(from.x), hub_linux.safeCoord(from.y));
+        if (!alive.ok()) return false; // Stop or takeover during the move: post no button input at all
+        hub_linux.noteClickEcho(from);
         hub_linux.odl_fg_button(in.x11, 0, 1);
         defer hub_linux.odl_fg_button(in.x11, 0, 0);
         const steps: u32 = 8;
@@ -327,7 +331,7 @@ pub const Input = struct {
             if (!alive.ok()) return false;
             const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
             const p: Point = .{ .x = from.x + (to.x - from.x) * t, .y = from.y + (to.y - from.y) * t };
-            noteEcho(p);
+            hub_linux.noteClickEcho(p);
             odl_fg_move(in.x11, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y));
             sync.sleepNs(4 * std.time.ns_per_ms);
         }

@@ -395,6 +395,16 @@ pub fn cancelPreflight(rt: *Runtime) void {
     rt.n_fn_actions = 0;
 }
 
+/// The pre-action pixel check could not be made: every queued proposal is rejected as failed, none is dispatched.
+pub fn rejectPreflight(rt: *Runtime) void {
+    rt.awaiting_preflight = false;
+    var ids: [@typeInfo(@TypeOf(rt.pending_props)).array.len]u64 = undefined;
+    const n = rt.n_pending_props;
+    for (rt.pending_props[0..n], 0..) |*slot, k| ids[k] = slot.p.action_id;
+    rt.n_pending_props = 0;
+    for (ids[0..n]) |id| rt.routeOutcome(id, abi.RejectReason.failed, 0);
+}
+
 pub fn flushProposals(rt: *Runtime) void {
     rt.awaiting_preflight = false;
     for (rt.pending_props[0..rt.n_pending_props]) |*slot| {

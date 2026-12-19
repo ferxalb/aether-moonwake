@@ -95,9 +95,28 @@ fn writeChunkedBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64, chunk: us
     return true;
 }
 
-/// Set on a thread after a bounded write dropped part of its data: the next bounded write starts with a newline so
-/// a torn line can never merge with the following record (line-delimited consumers see one bad line, not two).
-threadlocal var torn: bool = false;
+/// Descriptors on this thread whose last bounded write dropped part of its data: the next bounded write to the same
+/// descriptor starts with a newline, so a torn line can never merge with that destination's following record
+/// (line-delimited consumers see one bad line, not two). Kept per destination: a write to stderr never repairs stdout.
+/// Bounded at `torn_cap` descriptors; when full, the oldest entry is replaced (that destination loses one repair).
+const torn_cap = 4;
+threadlocal var torn_fds: [torn_cap]c.fd_t = @splat(-1);
+threadlocal var torn_next: usize = 0;
+
+fn tornIndex(fd: c.fd_t) ?usize {
+    for (torn_fds, 0..) |t, i| if (t == fd) return i;
+    return null;
+}
+
+fn markTorn(fd: c.fd_t) void {
+    if (tornIndex(fd) != null) return;
+    const free = tornIndex(-1) orelse blk: {
+        const i = torn_next;
+        torn_next = (torn_next + 1) % torn_cap;
+        break :blk i;
+    };
+    torn_fds[free] = fd;
+}
 
 /// One bounded attempt: true when every byte was accepted before the deadline.
 fn writeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
@@ -130,25 +149,33 @@ fn writeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
 }
 
 pub fn writeAll(fd: c.fd_t, data: []const u8) void {
-    if (data.len == 0) return;
+    _ = writeAllStatus(fd, data);
+}
+
+/// As `writeAll`, but reports whether every byte was written. False means the record may be incomplete on `fd`
+/// (an error, a send timeout or a bounded-write deadline): a line protocol must not write another record after it.
+pub fn writeAllStatus(fd: c.fd_t, data: []const u8) bool {
+    if (data.len == 0) return true;
     if (write_bound_ms > 0) {
         const deadline_ns = sync.now() +| @as(u64, @intCast(write_bound_ms)) *| std.time.ns_per_ms;
-        if (torn) {
-            if (!writeBounded(fd, "\n", deadline_ns)) return; // still stalled: stay torn, drop this record too
-            torn = false;
+        if (tornIndex(fd)) |i| {
+            if (!writeBounded(fd, "\n", deadline_ns)) return false; // still stalled: stay torn, drop this record too
+            torn_fds[i] = -1;
         }
-        if (!writeBounded(fd, data, deadline_ns)) torn = true;
-        return;
+        if (writeBounded(fd, data, deadline_ns)) return true;
+        markTorn(fd);
+        return false;
     }
     var off: usize = 0;
     while (off < data.len) {
         const n = c.write(fd, data.ptr + off, data.len - off);
         if (n <= 0) {
             if (n < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;
-            return;
+            return false;
         }
         off += @intCast(n);
     }
+    return true;
 }
 
 pub fn print(fd: c.fd_t, comptime fmt: []const u8, args: anytype) void {
@@ -188,8 +215,10 @@ pub const LineReader = struct {
                 const line = r.buf[r.start .. r.start + i];
                 r.start += i + 1;
                 if (r.dropping) {
+                    // The oversized line ended: return at once (empty), so the caller can report the drop now
+                    // instead of after the next request or end of input.
                     r.dropping = false;
-                    continue;
+                    return "";
                 }
                 return std.mem.trimEnd(u8, line, "\r");
             }
@@ -208,8 +237,8 @@ pub const LineReader = struct {
                 r.start = 0;
             }
             if (r.end == r.buf.len) {
+                if (!r.dropping) r.dropped += 1; // counts dropped lines, not buffer refills
                 r.dropping = true;
-                r.dropped += 1;
                 r.end = 0;
             }
             if (r.stop != null) {
@@ -228,6 +257,13 @@ pub const LineReader = struct {
             }
             const n = c.read(r.fd, r.buf.ptr + r.end, r.buf.len - r.end);
             if (n < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;
+            if (n < 0 and std.c._errno().* == @backingInt(c.E.AGAIN)) {
+                // A receive timeout ended the session: the unfinished line is discarded, never dispatched as if
+                // end of input had terminated it. (No complete line is buffered here: those are returned first.)
+                r.start = r.end;
+                r.eof = true;
+                continue;
+            }
             if (n <= 0) {
                 r.eof = true;
                 continue;

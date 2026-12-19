@@ -96,6 +96,14 @@ pub fn onFrame(rt: *Runtime, m: *const Msg) void {
         }
         rt.flushProposals();
     }
+    if (m.a == 3 and rt.awaiting_preflight) { // the capture for the pixel check failed: nothing was checked
+        if (m.op_id != 0 and m.op_id != rt.preflight_seq) return;
+        if (!rt.tracker.matchesTask(rt.preflight_task_id, rt.preflight_gen)) {
+            rt.cancelPreflight();
+            return;
+        }
+        rt.rejectPreflight();
+    }
 }
 
 // ---------------------------------------------------------------------------------------- accessibility glue
@@ -106,10 +114,13 @@ pub fn requestAx(rt: *Runtime) void {
     if (!rt.ax_q.push(.snapshot)) rt.ax_pending = false;
 }
 
+/// The snapshot the decision thread last applied (the one the engine mirror reflects). The AX worker never writes
+/// the held slot, so decision-thread readers stay valid however many newer snapshots the worker publishes meanwhile;
+/// the newest published slot (`ax_copy_ready`) is not protected and may be reused after two further publications.
 pub fn lastAxIndex(rt: *Runtime) usize {
     rt.ax_mutex.lock();
     defer rt.ax_mutex.unlock();
-    return rt.ax_copy_ready;
+    return rt.ax_copy_held;
 }
 
 /// Mirror one (or multi-window) accessibility snapshot into the local map (decision thread).
@@ -256,7 +267,11 @@ pub fn deskSetTarget(rt: *Runtime, title: []const u8) void {
     rt.desk_s.desk.dropAll();
     rt.desk_mu.unlock();
     rt.ax_target_mu.lock();
-    rt.ax.setTarget(0, title);
+    const t = &rt.ax_target;
+    const n = @min(title.len, t.title.len);
+    @memcpy(t.title[0..n], title[0..n]);
+    t.len = @intCast(n);
+    t.seq +%= 1;
     rt.ax_target_mu.unlock();
 }
 

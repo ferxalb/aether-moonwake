@@ -161,6 +161,7 @@ pub const Runtime = struct {
     ax_copy_held: u8 = 0, // 0-based index pinned by the decision thread during applyAx
     ax_mutex: sync.Mutex = .{},
     ax_target_mu: sync.Mutex = .{},
+    ax_target: types.AxTargetReq = .{}, // guarded by ax_target_mu
     ax_ready_pending: std.atomic.Value(bool) = .init(false),
     ax_applied: std.atomic.Value(u64) = .init(0),
     ax_req_seq: std.atomic.Value(u64) = .init(0),
@@ -336,6 +337,7 @@ pub const Runtime = struct {
     pub const cancelPreflight = agent_cmds.cancelPreflight;
     pub const emitFinished = agent_cmds.emitFinished;
     pub const flushProposals = agent_cmds.flushProposals;
+    pub const rejectPreflight = agent_cmds.rejectPreflight;
     pub const fnResult = agent_cmds.fnResult;
     pub const httpTransport = agent_cmds.httpTransport;
     pub const LabelTarget = agent_cmds.LabelTarget;
@@ -440,7 +442,7 @@ pub const Runtime = struct {
 
 test {
     // Run every module's tests and analyze every declaration, including ones the current target never calls.
-    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig") }) |m| {
+    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig"), @import("tests_stdio.zig") }) |m| {
         std.testing.refAllDecls(m);
     }
 }

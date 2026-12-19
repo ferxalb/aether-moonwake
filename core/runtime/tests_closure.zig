@@ -9,6 +9,7 @@ const results = @import("runtime_results.zig");
 const rtm = @import("runtime.zig");
 const voice_mod = @import("voice.zig");
 const mac = @import("platform.zig");
+const moonwake = @import("moonwake");
 
 const c = std.c;
 
@@ -268,4 +269,88 @@ test "closure: a bounded write that dropped part of a record starts the next rec
     io.writeAll(fds[1], "NEXT\n");
     const m = c.read(fds[0], &got, got.len);
     try testing.expectEqualStrings("NEXT\n", got[0..@intCast(m)]);
+}
+
+test "closure: a failed preflight capture rejects queued proposals and dispatches none" {
+    const race = @import("lifecycle_race_test.zig");
+    const rt = try race.manual(null, .dialog);
+    defer rt.destroy();
+    const id: u64 = 7; // an agent action id (below the local-command range)
+    rt.trackFnAction(id, 0, 0, 0);
+    rt.queueProposal(.{ .action_id = id, .kind = moonwake.abi.ActionKind.click, .x = 5, .y = 5 });
+    try testing.expect(rt.awaiting_preflight);
+    try testing.expectEqual(@as(usize, 1), rt.n_pending_props);
+    const fail: rtm.Msg = .{ .kind = .frame, .a = 3, .op_id = rt.preflight_seq };
+    rt.onFrame(&fail);
+    try testing.expect(!rt.awaiting_preflight);
+    try testing.expectEqual(@as(usize, 0), rt.n_pending_props);
+    try testing.expectEqual(@as(usize, 0), rt.n_fn_actions); // routed as a rejection
+    try testing.expectEqual(@as(usize, 0), rt.engine.act_len); // nothing reached the engine
+}
+
+test "closure: a Linux drag is attributed as a held-button echo and cancels before pressing" {
+    if (builtin.os.tag == .linux) try linuxDragEcho();
+}
+
+fn linuxDragEcho() !void {
+    const echo = @import("linux_echo.zig");
+    const Alive = struct {
+        left: u32,
+        calls: u32 = 0,
+        pub fn ok(s: *@This()) bool {
+            s.calls += 1;
+            if (s.left == 0) return false;
+            s.left -= 1;
+            return true;
+        }
+    };
+    const in: mac.Input = .{ .x11 = null }; // no display: posts are no-ops, echo bookkeeping still runs
+    var full: Alive = .{ .left = 100 };
+    try testing.expect(in.drag(.{ .x = 10, .y = 10 }, .{ .x = 90, .y = 50 }, 0, &full));
+    // The monitor samples Button1 held at the end point: that is the agent's click echo, not a human press.
+    try testing.expect(echo.global.isPointerEcho(90, 50, true, sync.now()));
+    var cancelled: Alive = .{ .left = 0 };
+    try testing.expect(!in.drag(.{ .x = 200, .y = 120 }, .{ .x = 260, .y = 140 }, 0, &cancelled));
+    try testing.expectEqual(@as(u32, 1), cancelled.calls); // checked once, before any button input
+    try testing.expect(echo.global.isPointerEcho(200, 120, false, sync.now()));
+}
+
+test "closure: the stored confirmation timeout is the normalized one the engine uses" {
+    inline for (.{ .{ 7200.0, 3600.0 }, .{ 0.0, 1.0 }, .{ std.math.inf(f64), 30.0 }, .{ std.math.nan(f64), 30.0 } }) |case| {
+        const rt = try rtm.Runtime.create(std.heap.c_allocator, .{
+            .simulate = true,
+            .manual_decision = true,
+            .takeover = false,
+            .confirm_timeout_s = case[0],
+            .responses_ws_url = "ws://127.0.0.1:9/v1/responses",
+            .responses_http_url = "http://127.0.0.1:9/v1/responses",
+        });
+        defer rt.destroy();
+        try testing.expectEqual(@as(f64, case[1]), rt.opts.confirm_timeout_s);
+        // The engine keeps its 5 s allowance beyond the dialog deadline.
+        try testing.expectEqual(@as(u64, @intFromFloat((case[1] + 5.0) * std.time.ns_per_s)), rt.engine.cfg.confirm_timeout_ns);
+    }
+}
+
+test "closure: decision-thread AX reads use the held slot; the target reaches the worker by copy" {
+    const race = @import("lifecycle_race_test.zig");
+    const workers = @import("runtime_workers.zig");
+    const rt = try race.manual(null, .dialog);
+    defer rt.destroy();
+    rt.ax_mutex.lock();
+    rt.ax_copy_held = 1;
+    rt.ax_copy_ready = 1;
+    rt.ax_mutex.unlock();
+    var k: usize = 0;
+    while (k < 4) : (k += 1) { // more publications than slots: the held slot is never reused
+        workers.doAxSnapshot(rt);
+        try testing.expectEqual(@as(usize, 1), rt.lastAxIndex());
+        rt.ax_mutex.lock();
+        const ready = rt.ax_copy_ready;
+        rt.ax_mutex.unlock();
+        try testing.expect(ready != 1);
+    }
+    rt.deskSetTarget("Calculator");
+    workers.doAxSnapshot(rt); // the worker adopts the requested target before snapshotting
+    try testing.expectEqualStrings("Calculator", std.mem.sliceTo(&rt.ax.target_title, 0));
 }

@@ -136,6 +136,16 @@ pub const Stats = struct {
 
 pub const text_cap = 2048;
 
+/// Window target requested by the decision thread (guarded by `ax_target_mu`). The AX worker copies it into its `Ax`
+/// before a snapshot, so only the worker reads or writes the `Ax` target fields while it runs.
+pub const AxTargetReq = struct {
+    title: [127]u8 = undefined,
+    len: u8 = 0,
+    seq: u32 = 0,
+    /// Last `seq` the AX worker adopted.
+    applied: u32 = 0,
+};
+
 pub const Msg = struct {
     kind: Kind,
     a: u64 = 0,

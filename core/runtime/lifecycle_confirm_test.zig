@@ -162,3 +162,31 @@ test "destroy joins every worker and releases every allocation" {
     race.step(rt);
     rt.destroy();
 }
+
+test "confirm: concurrent answers to one prompt are applied exactly once" {
+    const rt = try race.manual(null, .ui);
+    defer rt.destroy();
+    _ = try beginTask(rt, "click Alpha");
+    rt.askConfirm(.action, 7, "Send the message?");
+    _ = countStatus(rt, ""); // discard the events so far
+    const Answer = struct {
+        fn run(r: *Runtime, approve: bool) void {
+            _ = r.confirmWithResult(0, 0, 7, approve);
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Answer.run, .{ rt, i % 2 == 0 });
+    for (&threads) |*t| t.join();
+    drainCtrl(rt);
+    var answered: usize = 0;
+    var ev: Event = undefined;
+    while (rt.nextEvent(0, &ev)) {
+        const t = ev.textSlice();
+        // Approved (and applied, or no longer applicable since action 7 is not queued) or declined: one each time.
+        if (ev.kind == .status and (std.mem.eql(u8, t, "Confirmed.") or std.mem.eql(u8, t, "Declined."))) answered += 1;
+        if (ev.kind == .warning and std.mem.startsWith(u8, t, "That confirmation no longer applies")) answered += 1;
+    }
+    // Approvals and denials raced; the prompt is resolved once, by exactly one of them.
+    try std.testing.expect(rt.tracker.phase != .awaiting_confirm);
+    try std.testing.expectEqual(@as(usize, 1), answered);
+}

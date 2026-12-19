@@ -123,7 +123,9 @@ pub fn regionChange(a: []const u8, b: []const u8, stride: u32, r: Rect) u32 {
         while (i + 32 <= ra.len) : (i += 32) {
             const va: V = ra[i..][0..32].*;
             const vb: V = rb[i..][0..32].*;
-            const d = @max(va, vb) - @min(va, vb);
+            // max -% min never wraps (max >= min per lane); a checked vector subtraction here is falsely reported as
+            // overflow by ReleaseSafe aarch64 builds (see vision_match.regionDiff).
+            const d = @max(va, vb) -% @min(va, vb);
             sum += @reduce(.Add, @as(@Vector(32, u16), d));
         }
         while (i < ra.len) : (i += 1) sum += @max(ra[i], rb[i]) - @min(ra[i], rb[i]);

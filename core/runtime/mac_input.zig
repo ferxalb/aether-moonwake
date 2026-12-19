@@ -136,7 +136,10 @@ pub const Input = struct {
             in.flushUnicode(utf16[0..n], tag);
             n = 0;
         }
-        if (n > 0 and alive.ok()) in.flushUnicode(utf16[0..n], tag);
+        if (n > 0) {
+            if (!alive.ok()) return false;
+            in.flushUnicode(utf16[0..n], tag);
+        }
         return true;
     }
 
@@ -206,7 +209,10 @@ pub const Input = struct {
                 n += 1;
             }
         }
-        if (n > 0 and alive.ok()) in.unicodeTo(pid, utf16[0..n]);
+        if (n > 0) {
+            if (!alive.ok()) return false; // cancelled: the buffered tail is discarded, so the text was not typed
+            in.unicodeTo(pid, utf16[0..n]);
+        }
         return true;
     }
 

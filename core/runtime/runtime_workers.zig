@@ -110,7 +110,8 @@ pub fn captureLoop(rt: *Runtime) void {
                 }
                 rt.cap_mutex.unlock();
                 if (want_obs) rt.post(.{ .kind = .frame, .flag = true, .op_id = obs_op });
-                if (want_pre) rt.post(.{ .kind = .frame, .a = 2, .op_id = pre_req, .n_rects = 1 });
+                // No pixel check was made: report a failed preflight (a = 3), never a completed one.
+                if (want_pre) rt.post(.{ .kind = .frame, .a = 3, .op_id = pre_req });
             }
             sync.sleepNs(100 * std.time.ns_per_ms);
             continue;
@@ -181,8 +182,24 @@ pub fn captureLoop(rt: *Runtime) void {
     }
 }
 
+/// AX worker: copy a newly requested window target into `rt.ax` (never held across the snapshot itself).
+fn adoptAxTarget(rt: *Runtime) void {
+    var title: [127]u8 = undefined;
+    rt.ax_target_mu.lock();
+    const t = &rt.ax_target;
+    const changed = t.seq != t.applied;
+    const n = t.len;
+    if (changed) {
+        @memcpy(title[0..n], t.title[0..n]);
+        t.applied = t.seq;
+    }
+    rt.ax_target_mu.unlock();
+    if (changed) rt.ax.setTarget(0, title[0..n]);
+}
+
 pub fn doAxSnapshot(rt: *Runtime) void {
     const req_seq = rt.ax_req_seq.load(.acquire);
+    adoptAxTarget(rt);
     if (rt.opts.simulate) rt.ax.n = 0 else rt.ax.snapshot(400 * std.time.ns_per_ms) catch {};
     rt.ax_mutex.lock();
     // Pick the triple-buffer slot that is neither the latest published nor held by applyAx.

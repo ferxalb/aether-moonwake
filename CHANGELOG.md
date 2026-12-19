@@ -39,6 +39,13 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 - C ABI: `odr_create` released nothing when it rejected an oversized key, model or effort string (-5) or when the runtime failed to start (-4); the handle, which holds a copy of the key, leaked. It is now wiped and freed.
 - Runtime: a screenshot or observation request could miss its wakeup when another waiter shared the capture condition variable; wakeups now reach every waiter. The provider-link guard `link_dead` is now set when the link thread exits.
 - Build: `zig build check-macos-arm64` and `check-macos-x86_64` type-check the macOS executable, library and tests from any host. macOS code was compile-checked, not run.
+- Vision: on ARM64 ReleaseSafe builds (the shipped macOS configuration), region differencing aborted with a false integer overflow whenever pixels differed. The overflow check on the vector absolute difference was miscompiled; the subtraction (max minus min, which cannot wrap) is now unchecked. Release machine code for the benchmarked paths is unchanged.
+- Preflight: a capture failure during the pre-action pixel check rejects the queued actions instead of dispatching them unchecked.
+- Pause: a correction accepted while paused no longer makes Resume stop the task; an unrelated cancellation while paused still does.
+- Accessibility: a second press of the same control no longer erases the evidence of the first, so its redraw is not struck. Decision-thread readers use the snapshot slot they hold, and the window target reaches the accessibility worker by copy.
+- Linux input: a drag is attributed to Moonwake for as long as it holds the button, and Stop during its first move posts no button input. App launch fails instead of inheriting stdio when a redirection cannot be set up. Background typing on macOS reports failure when cancellation discards the buffered tail.
+- MCP and service: an oversized request is reported as soon as its line ends; a receive timeout no longer dispatches an unfinished request; a reply cut short ends the session instead of merging with the next reply; a torn CLI record is repaired only on its own output stream.
+- macOS: the confirmation dialog uses the same normalized timeout as the engine; the success flash is no longer cleared by the next re-render of the same state; ScreenCaptureKit frames from a stopped stream are ignored after a restart. The C runtime ABI test builds without `<malloc.h>`.
 
 ## [0.0.1.rc-04] — Preview
 

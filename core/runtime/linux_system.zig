@@ -185,22 +185,41 @@ pub fn openApp(name: []const u8, _: u64) bool {
     launched_mu.lock();
     defer launched_mu.unlock();
     const slot = reapLaunchedLocked() orelse return false;
+    // The app never inherits our stdio (MCP speaks on stdout): without all three redirections, nothing is launched.
     var fa: [256]u8 align(16) = undefined;
-    const have_fa = posix_spawn_file_actions_init(&fa) == 0;
-    defer if (have_fa) {
-        _ = posix_spawn_file_actions_destroy(&fa);
-    };
-    if (have_fa) {
-        _ = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0);
-        _ = posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0);
-        _ = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0);
-    }
-    const fa_ptr: ?*const anyopaque = if (have_fa) &fa else null;
+    if (posix_spawn_file_actions_init(&fa) != 0) return false;
+    defer _ = posix_spawn_file_actions_destroy(&fa);
+    if (!addNullStdio(&fa, posix_spawn_file_actions_addopen)) return false;
+    const fa_ptr: ?*const anyopaque = &fa;
     const argv = [_:null]?[*:0]const u8{ prog, null };
     var pid: std.c.pid_t = 0;
     if (posix_spawnp(&pid, prog, fa_ptr, null, &argv, environ) != 0) return false;
     launched[slot] = pid;
     return true;
+}
+
+/// Redirect stdin, stdout and stderr to /dev/null; false when any redirection could not be recorded.
+fn addNullStdio(fa: *[256]u8, comptime addopen: anytype) bool {
+    const fds = [_]c_int{ 0, 1, 2 };
+    const flags = [_]c_int{ 0, 1, 1 }; // O_RDONLY, O_WRONLY
+    for (fds, flags) |fd, fl| if (addopen(fa, fd, "/dev/null", fl, 0) != 0) return false;
+    return true;
+}
+
+test "launch is refused when any stdio redirection cannot be recorded" {
+    const Fake = struct {
+        var fail_fd: c_int = -1;
+        fn addopen(_: *anyopaque, fd: c_int, _: [*:0]const u8, _: c_int, _: c_uint) callconv(.c) c_int {
+            return if (fd == fail_fd) @backingInt(std.c.E.NOMEM) else 0;
+        }
+    };
+    var fa: [256]u8 align(16) = undefined;
+    Fake.fail_fd = -1;
+    try std.testing.expect(addNullStdio(&fa, Fake.addopen));
+    for ([_]c_int{ 0, 1, 2 }) |fd| {
+        Fake.fail_fd = fd;
+        try std.testing.expect(!addNullStdio(&fa, Fake.addopen));
+    }
 }
 
 test "launch allowlist resolves aliases and refuses arbitrary commands" {

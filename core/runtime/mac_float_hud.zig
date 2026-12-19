@@ -180,7 +180,7 @@ pub fn applyViewModel(vm: model.ViewModel) void {
     if (vm.flash_success) {
         hud.bar_tint_kind = vm.bar_tint;
         flashSuccess();
-    } else if (vm.bar_tint != hud.bar_tint_kind or hud.flashing or !hud.applied_once) {
+    } else if (model.retint(vm, hud.bar_tint_kind, hud.flashing, hud.applied_once)) {
         hud.flashing = false;
         glass.cancelPerform(hud.target, "onRestoreTint:");
         hud.bar_tint_kind = vm.bar_tint;

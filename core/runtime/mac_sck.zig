@@ -130,7 +130,7 @@ fn frameStatus(sbuf: *anyopaque) Status {
 }
 
 /// SCStreamOutput `stream:didOutputSampleBuffer:ofType:` on our serial queue. Copies and returns; retains nothing.
-fn onSample(_: Id, _: Id, _: Id, sbuf: ?*anyopaque, typ: isize) callconv(.c) void {
+fn onSample(_: Id, _: Id, stream: Id, sbuf: ?*anyopaque, typ: isize) callconv(.c) void {
     const pool = objc.objc_autoreleasePoolPush();
     defer objc.objc_autoreleasePoolPop(pool);
     if (typ != SCStreamOutputTypeScreen) return;
@@ -140,7 +140,7 @@ fn onSample(_: Id, _: Id, _: Id, sbuf: ?*anyopaque, typ: isize) callconv(.c) voi
         .complete => {},
         .idle => {
             s.mu.lock();
-            s.idle_frames += 1;
+            if (wait_pool.liveSample(s.running, s.stream, stream)) s.idle_frames += 1;
             s.mu.unlock();
             return;
         },
@@ -156,6 +156,7 @@ fn onSample(_: Id, _: Id, _: Id, sbuf: ?*anyopaque, typ: isize) callconv(.c) voi
     const src_stride = CVPixelBufferGetBytesPerRow(pb);
     s.mu.lock();
     defer s.mu.unlock();
+    if (!wait_pool.liveSample(s.running, s.stream, stream)) return; // a stopped stream's late frame is stale
     if (s.back.len == 0 or s.w == 0 or s.h == 0) return;
     const w = @min(pb_w, s.w);
     const h = @min(pb_h, s.h);

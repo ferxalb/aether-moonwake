@@ -117,7 +117,12 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     const input = mac.Input.init();
     rt.* = .{
         .gpa = gpa,
-        .opts = opts,
+        // The dialog and the engine share one effective confirmation timeout (normalized above).
+        .opts = norm: {
+            var o = opts;
+            o.confirm_timeout_s = cts;
+            break :norm o;
+        },
         .display = display,
         .engine_mem = mem,
         .engine = eng.?,

@@ -103,6 +103,9 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         const corr_mode: u32 = if (rt.tracker.phase == .paused) 1 else 0;
         const ev: abi.Event = .{ .kind = abi.Ev.correction, .u = .{ .correction = .{ .mode = corr_mode, .text = .{ .ptr = kept.ptr, .len = @intCast(kept.len) } } } };
         rt.feedOne(ev);
+        // A correction while paused is an authorized bump: the pause baseline follows it, so Resume keeps the task.
+        // The engine applied its own fetch-and-add result; adopt it only if nothing else bumped since the pause.
+        if (corr_mode == 1 and rt.engine.gen -% 1 == rt.paused_gen) rt.paused_gen = rt.engine.gen;
         rt.ui_confirm_pending = 0;
         rt.cancelPreflight();
         // The abandoned provider request owned any outstanding function operation: its late result must never

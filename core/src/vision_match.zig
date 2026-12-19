@@ -110,7 +110,9 @@ pub fn regionDiff(a: Frame, b: Frame, r: Rect, thresh: u32) ?RegionDiff {
         while (i + 16 <= w) : (i += 16) {
             const va: V = a.px[off + i * 4 ..][0..64].*;
             const vb: V = b.px[off + i * 4 ..][0..64].*;
-            const d = (@max(va, vb) - @min(va, vb)) & mask_a;
+            // Wrapping subtraction: max >= min lane by lane, so it never wraps and equals the scalar @abs below. A
+            // checked vector subtraction here makes ReleaseSafe aarch64 builds report a false overflow whenever d != 0.
+            const d = (@max(va, vb) -% @min(va, vb)) & mask_a;
             out.sad += @reduce(.Add, @as(@Vector(64, u16), d));
             if (@reduce(.Or, d) != 0) {
                 // Per-pixel channel sum for the threshold test (rare path: only rows that differ).
@@ -154,7 +156,8 @@ pub inline fn sadRow(a: []const u8, b: []const u8, n: usize, bound: u32) u32 {
     while (i + 16 <= n) : (i += 16) {
         const va: V = a[i..][0..16].*;
         const vb: V = b[i..][0..16].*;
-        acc += @reduce(.Add, @as(@Vector(16, u16), @max(va, vb) - @min(va, vb)));
+        // max -% min never wraps (max >= min per lane); see regionDiff for why the subtraction is not checked.
+        acc += @reduce(.Add, @as(@Vector(16, u16), @max(va, vb) -% @min(va, vb)));
         if (acc > bound) return acc;
     }
     while (i < n) : (i += 1) acc += @abs(@as(i32, a[i]) - @as(i32, b[i]));

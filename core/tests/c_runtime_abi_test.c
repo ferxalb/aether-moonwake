@@ -2,13 +2,16 @@
 #define _DEFAULT_SOURCE 1
 #include "moonwake.h"
 
-#include <malloc.h>
-
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+/* glibc-only allocator statistics (mallinfo2); the standard headers above define __GLIBC__ when present. */
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 

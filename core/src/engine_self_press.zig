@@ -103,10 +103,8 @@ pub const Ring = struct {
         if (id == 0 or frame.w <= 0 or frame.h <= 0) return;
         r.accepted += 1;
         r.seq +%= 1;
-        for (&r.recs) |*x| if (x.id == id) {
-            x.* = .{ .id = id, .parent = parent, .geom_ver = geom_ver, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows, .seq = r.seq, .dispatch_order = dispatch_order };
-            return;
-        };
+        // Every accepted press keeps its own record (oldest evicted first): a later press of the same element must
+        // not erase the evidence for damage an earlier press caused before the later one was dispatched.
         r.recs[r.next] = .{ .id = id, .parent = parent, .geom_ver = geom_ver, .frame = frame, .gen = gen, .until_ns = until_ns, .windows_left = max_windows, .seq = r.seq, .dispatch_order = dispatch_order };
         r.next = (r.next + 1) % cap;
     }
@@ -136,11 +134,12 @@ pub const Ring = struct {
     pub fn explainsAsOf(r: *Ring, el: *const elements.Element, d: Rect, gen: u32, now: u64, as_of: u64, damage_order: u64) bool {
         if (el.flags & abi.AxFlag.secure != 0) return false;
         for (&r.recs) |*x| {
+            // Each record is judged on its own; damage is spared only if one record satisfies every condition.
             if (x.id == 0 or x.id != el.id) continue;
-            if (x.seq > as_of or damage_order < x.dispatch_order) return false;
-            if (x.geom_ver != 0 and (x.geom_ver != el.geom_ver or x.parent != el.parent)) return false;
-            if (x.gen != gen or now > x.until_ns or x.windows_left == 0) return false;
-            if (!std.meta.eql(x.frame, el.frame) or !inside(x.frame, d)) return false;
+            if (x.seq > as_of or damage_order < x.dispatch_order) continue;
+            if (x.geom_ver != 0 and (x.geom_ver != el.geom_ver or x.parent != el.parent)) continue;
+            if (x.gen != gen or now > x.until_ns or x.windows_left == 0) continue;
+            if (!std.meta.eql(x.frame, el.frame) or !inside(x.frame, d)) continue;
             if (x.stage == .accepted) {
                 x.stage = .observed;
                 r.observed += 1;
@@ -220,4 +219,20 @@ test "self press: a press recorded after the damage was evaluated cannot explain
     r.record(7, frame, 1, 1000);
     try testing.expect(!r.explainsAsOf(&el, .{ .x = 12, .y = 12, .w = 5, .h = 5 }, 1, 10, evaluated_at, 1));
     try testing.expect(r.explainsAsOf(&el, .{ .x = 12, .y = 12, .w = 5, .h = 5 }, 1, 10, r.seq, 1));
+}
+
+test "self press: a second press of the same element keeps the first press's evidence" {
+    var r: Ring = .{};
+    const frame: Rect = .{ .x = 10, .y = 10, .w = 50, .h = 20 };
+    const el = elAt(7, frame);
+    const d: Rect = .{ .x = 12, .y = 12, .w = 5, .h = 5 };
+    r.recordBound(7, 0, 0, frame, 1, 1000, 10); // press 1 dispatched at order 10
+    const evaluated_at = r.seq; // damage from press 1 arrived (order 15) and was evaluated here
+    r.recordBound(7, 0, 0, frame, 1, 1000, 20); // press 2 accepted before the observation window completed
+    try testing.expect(r.explainsAsOf(&el, d, 1, 10, evaluated_at, 15));
+    // Damage that predates every retained press is still never explained.
+    try testing.expect(!r.explainsAsOf(&el, d, 1, 10, r.seq, 5));
+    // Three such windows (press 1, press 2, a later window) never strike the element.
+    r.endWindow();
+    try testing.expect(r.explainsAsOf(&el, d, 1, 10, r.seq, 25));
 }

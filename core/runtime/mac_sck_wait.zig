@@ -1,4 +1,5 @@
-//! Bounded pool of process-lifetime completion slots for asynchronous ScreenCaptureKit callbacks.
+//! Bookkeeping for asynchronous ScreenCaptureKit callbacks: a bounded pool of process-lifetime completion slots,
+//! and the stream identity check for sample callbacks (`liveSample`).
 //! If a caller times out it marks its slot `abandoned = true`; the slot stays occupied until the late
 //! callback observes `abandoned` and resets it, so a late callback never mutates another call's result.
 const std = @import("std");
@@ -73,4 +74,21 @@ test "Pool isolates abandoned callbacks from subsequent callers and bounds capac
     try std.testing.expect(!b_res.failed and b_res.content == @as(Id, &marker));
     for (0..max_slots) |_| try std.testing.expect(pool.acquire() != null);
     try std.testing.expect(pool.acquire() == null);
+}
+
+/// A stream sample counts only if it comes from the stream that is running now. Stopping does not wait for the
+/// stream to stop and every stream shares one sample queue, so a stopped stream can still deliver frames after a
+/// restart; counting them would hand out a stale picture as a new frame.
+pub fn liveSample(running: bool, current: Id, from: Id) bool {
+    return running and from != null and from == current;
+}
+
+test "only samples from the running stream are accepted" {
+    var a: u8 = 0;
+    var b: u8 = 0;
+    try std.testing.expect(liveSample(true, &a, &a));
+    try std.testing.expect(!liveSample(true, &a, &b)); // an earlier stream still delivering after a restart
+    try std.testing.expect(!liveSample(true, &a, null));
+    try std.testing.expect(!liveSample(false, &a, &a)); // stopped: late frames are not counted
+    try std.testing.expect(!liveSample(true, null, null));
 }
