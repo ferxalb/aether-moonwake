@@ -56,7 +56,8 @@ pub fn init(panel_class: [*:0]const u8) bool {
 /// along the same short vertical path.
 pub fn show(text: []const u8, screen_x: ?f64, screen_y: ?f64, bar: cf.CGRect) void {
     if (state.win == null or text.len == 0) return;
-    objc.set(state.lbl, "setStringValue:", objc.strSlice(text));
+    const s = objc.strSlice(text) orelse return;
+    objc.set(state.lbl, "setStringValue:", s);
     const vis = objc.mainScreenVisibleFrame();
     var frame: cf.CGRect = undefined;
     var arrow: ?place.Callout = null;

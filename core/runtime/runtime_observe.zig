@@ -41,7 +41,7 @@ const StepOutcome = Runtime.StepOutcome;
 pub fn setCapture(rt: *Runtime, interval: u64) void {
     rt.cap_mutex.lock();
     rt.cap_interval = interval;
-    rt.cap_cond.signal();
+    rt.cap_cond.broadcast();
     rt.cap_mutex.unlock();
 }
 
@@ -55,7 +55,7 @@ pub fn requestObservation(rt: *Runtime) void {
     rt.cap_mutex.lock();
     rt.cap_obs_req +%= 1;
     rt.cap_obs_op_id = op_id;
-    rt.cap_cond.signal();
+    rt.cap_cond.broadcast();
     rt.cap_mutex.unlock();
 }
 
@@ -77,8 +77,11 @@ pub fn onFrame(rt: *Runtime, m: *const Msg) void {
         rt.obs_waiting = false;
         rt.bumpStats("observations", 1);
         rt.setStat("last_obs_ns", m.b);
-        rt.setStat("last_obs_bytes", rt.obs_jpeg_len);
-        if (rt.obs_jpeg_len == 0) {
+        rt.cap_mutex.lock();
+        const jlen = rt.obs_jpeg_len;
+        rt.cap_mutex.unlock();
+        rt.setStat("last_obs_bytes", jlen);
+        if (jlen == 0) {
             rt.emit(.error_, 0, "Screenshot failed (Screen Recording permission?)");
             rt.agent.stop(now);
             return;
@@ -93,6 +96,14 @@ pub fn onFrame(rt: *Runtime, m: *const Msg) void {
         }
         rt.flushProposals();
     }
+    if (m.a == 3 and rt.awaiting_preflight) { // the capture for the pixel check failed: nothing was checked
+        if (m.op_id != 0 and m.op_id != rt.preflight_seq) return;
+        if (!rt.tracker.matchesTask(rt.preflight_task_id, rt.preflight_gen)) {
+            rt.cancelPreflight();
+            return;
+        }
+        rt.rejectPreflight();
+    }
 }
 
 // ---------------------------------------------------------------------------------------- accessibility glue
@@ -103,10 +114,13 @@ pub fn requestAx(rt: *Runtime) void {
     if (!rt.ax_q.push(.snapshot)) rt.ax_pending = false;
 }
 
+/// The snapshot the decision thread last applied (the one the engine mirror reflects). The AX worker never writes
+/// the held slot, so decision-thread readers stay valid however many newer snapshots the worker publishes meanwhile;
+/// the newest published slot (`ax_copy_ready`) is not protected and may be reused after two further publications.
 pub fn lastAxIndex(rt: *Runtime) usize {
     rt.ax_mutex.lock();
     defer rt.ax_mutex.unlock();
-    return if (rt.ax_copy_ready == 2) 1 else 0;
+    return rt.ax_copy_held;
 }
 
 /// Mirror one (or multi-window) accessibility snapshot into the local map (decision thread).
@@ -130,10 +144,12 @@ pub fn deskFeedAx(rt: *Runtime, c: *const AxCopy) void {
             const slot = d.updateWindow(now, ws, aw.title[0..aw.title_len], aw.app[0..aw.app_len]) orelse continue;
             if (aw.active != 0) d.setFocus(aw.window_id);
             d.beginSnapshot(slot);
-            const end = @min(aw.node_start + aw.node_count, @as(u32, @intCast(c.n)));
-            for (c.nodes[aw.node_start..end]) |*nd| {
-                if (nd.win_idx != wi) continue;
-                _ = d.upsert(now, slot, .{ .id = nd.id, .parent = nd.parent, .role = nd.role, .flags = nd.flags, .frame = nd.rect, .label = .{ .ptr = &nd.label, .len = nd.label_len }, .value = .{ .ptr = &nd.value, .len = nd.value_len } });
+            if (aw.node_start < c.n) {
+                const end = @min(aw.node_start +| aw.node_count, @as(u32, @intCast(c.n)));
+                for (c.nodes[aw.node_start..end]) |*nd| {
+                    if (nd.win_idx != wi) continue;
+                    _ = d.upsert(now, slot, .{ .id = nd.id, .parent = nd.parent, .role = nd.role, .flags = nd.flags, .frame = nd.rect, .label = .{ .ptr = &nd.label, .len = nd.label_len }, .value = .{ .ptr = &nd.value, .len = nd.value_len } });
+                }
             }
             d.endSnapshot(now, slot);
         }
@@ -234,11 +250,12 @@ pub fn kickMonitor(rt: *Runtime) void {
 /// Ask the AX worker for a fresh snapshot and wait (bounded) until the map has absorbed it.
 pub fn deskRefresh(rt: *Runtime, timeout_ms: u32) bool {
     rt.kickMonitor();
-    const before = rt.ax_applied.load(.acquire);
+    const want = rt.ax_req_seq.fetchAdd(1, .acq_rel) + 1;
     if (!rt.ax_q.push(.snapshot)) return false;
     const t0 = sync.now();
-    while (rt.ax_applied.load(.acquire) == before) {
-        if (sync.now() - t0 > @as(u64, timeout_ms) * std.time.ns_per_ms) return false;
+    while (rt.ax_applied.load(.acquire) < want) {
+        if (!rt.running.load(.acquire)) return false;
+        if (sync.now() -| t0 > @as(u64, timeout_ms) *| std.time.ns_per_ms) return false;
         sync.sleepNs(2 * std.time.ns_per_ms);
     }
     return true;
@@ -249,7 +266,13 @@ pub fn deskSetTarget(rt: *Runtime, title: []const u8) void {
     rt.desk_mu.lock();
     rt.desk_s.desk.dropAll();
     rt.desk_mu.unlock();
-    rt.ax.setTarget(0, title);
+    rt.ax_target_mu.lock();
+    const t = &rt.ax_target;
+    const n = @min(title.len, t.title.len);
+    @memcpy(t.title[0..n], title[0..n]);
+    t.len = @intCast(n);
+    t.seq +%= 1;
+    rt.ax_target_mu.unlock();
 }
 
 /// Run one deterministic desk command (thread-safe). Returns bytes written to `out`.
@@ -280,7 +303,10 @@ pub fn deskDamageOnly(rt: *Runtime, rects: []const abi.Rect) void {
 
 pub fn applyAx(rt: *Runtime) void {
     rt.ax_pending = false;
-    const idx = rt.lastAxIndex();
+    rt.ax_mutex.lock();
+    const idx = rt.ax_copy_ready;
+    rt.ax_copy_held = idx;
+    rt.ax_mutex.unlock();
     const c = &rt.ax_copy[idx];
     var evs: [64]abi.Event = undefined;
     var n: usize = 0;
@@ -356,7 +382,10 @@ pub fn applyAx(rt: *Runtime) void {
         _ = rt.engine.feed(sync.now(), evs[0..n], &acc);
     }
     rt.deskFeedAx(c);
-    _ = rt.ax_applied.fetchAdd(1, .release);
+    var cur = rt.ax_applied.load(.acquire);
+    while (c.req_seq > cur) {
+        cur = rt.ax_applied.cmpxchgWeak(cur, c.req_seq, .acq_rel, .acquire) orelse break;
+    }
     std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &rt.ax_ids, &rt.ax_seen);
     rt.ax_fresh_seq = rt.engine.seq;
     if (rt.local.active and rt.local.waiting_ax) {

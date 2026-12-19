@@ -74,7 +74,10 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
     // Semantic subsumption: pixels inside authoritative elements are described by AX (the delta if their content
     // changed, state the model already has otherwise).
     var subsumed: u32 = 0;
-    if (!e.req_keyframe and e.tiles.dirty_count > 0) {
+    if (e.req_keyframe) {
+        // A forced keyframe bypasses verification; never commit candidates from an earlier budget-waited pass.
+        e.ax_fx.valid = false;
+    } else if (e.tiles.dirty_count > 0) {
         if (e.cfg.flags & abi.ConfigFlag.no_ax_cover == 0) {
             subsumed = if (e.cfg.flags & abi.ConfigFlag.trust_ax != 0) e.axCover() else e.axCoverVerify();
         } else if (!e.subsume_overflow) {
@@ -85,23 +88,23 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
     const kf_tokens = e.keyframeTokens();
     if (e.req_keyframe) {
         o.what |= abi.ObsKind.keyframe;
-        tokens += kf_tokens;
+        tokens +|= kf_tokens;
     } else if (e.tiles.dirty_count > 0) {
         const pct = @as(u64, e.tiles.dirty_count) * 100 / e.tiles.tileCount();
         var crop_tokens: u32 = 0;
         var n: u32 = 0;
         if (pct <= e.cfg.keyframe_damage_pct) {
             n = e.tiles.extract(o.rects[0..e.cfg.max_crops], e.scratch);
-            for (o.rects[0..n]) |r| crop_tokens += e.tokensFor(r);
+            for (o.rects[0..n]) |r| crop_tokens +|= e.tokensFor(r);
         }
         if (n == 0 or crop_tokens >= kf_tokens) {
             o.what |= abi.ObsKind.keyframe;
             o.n_rects = 0;
-            tokens += kf_tokens;
+            tokens +|= kf_tokens;
         } else {
             o.what |= abi.ObsKind.crops;
             o.n_rects = n;
-            tokens += crop_tokens;
+            tokens +|= crop_tokens;
         }
     }
     if (e.req_zoom) |z| {
@@ -115,7 +118,7 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
             o.rects[0] = z;
             o.n_rects = 1;
         }
-        tokens += e.tokensFor(z);
+        tokens +|= e.tokensFor(z);
     }
     if (o.what == 0) {
         // all damage was subsumed and AX had nothing new: nothing to tell the model
@@ -130,7 +133,7 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
     const need = @as(i64, @min(tokens, e.cfg.token_burst)) * 1000;
     if (!requested and e.cfg.token_budget_per_min != 0 and e.tokens_milli < need) {
         const missing: u64 = @intCast(need - e.tokens_milli);
-        const wait = missing * 60_000_000 / e.cfg.token_budget_per_min + 1;
+        const wait = (std.math.mul(u64, missing, 60_000_000) catch std.math.maxInt(u64)) / e.cfg.token_budget_per_min +| 1;
         e.budget_retry_at = e.now +| wait;
         deadline.* = @min(deadline.*, e.budget_retry_at);
         e.stats.obs_budget_waits += 1;
@@ -139,7 +142,8 @@ pub fn observe(e: *Engine, out: *Command, deadline: *u64) bool {
     }
     o.token_estimate = tokens;
     o.requested = @intFromBool(requested);
-    e.tokens_milli -= @as(i64, tokens) * 1000;
+    const cost_milli = @as(i64, tokens) *| 1000;
+    e.tokens_milli = @max(e.tokens_milli -| cost_milli, -@as(i64, @max(e.cfg.keyframe_token_cap, e.cfg.token_burst)) * 1000);
     const id = e.obs_next;
     e.obs_next += 1;
     e.inflight[e.n_inflight] = .{ .id = id, .deadline = e.now +| e.cfg.obs_timeout_ns };

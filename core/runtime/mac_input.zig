@@ -13,6 +13,11 @@ pub const Input = struct {
         return .{ .src = cf.CGEventSourceCreate(cf.kCGEventSourceStateHIDSystemState) };
     }
 
+    pub fn deinit(in: *Input) void {
+        if (in.src) |s| cf.CFRelease(s);
+        in.src = null;
+    }
+
     fn post(e: cf.CGEventRef, tag: i64) void {
         cf.CGEventSetIntegerValueField(e, cf.kCGEventSourceUserData, tag);
         cf.CGEventPost(cf.kCGHIDEventTap, e);
@@ -102,11 +107,12 @@ pub const Input = struct {
     }
 
     /// Types UTF-8 text as unicode keyboard events (layout independent). Newline and tab become Return and Tab.
-    pub fn typeText(in: *const Input, text: []const u8, tag: i64) void {
+    pub fn typeText(in: *const Input, text: []const u8, tag: i64, alive: anytype) bool {
         var utf16: [16]u16 = undefined;
         var n: usize = 0;
-        var it = (std.unicode.Utf8View.init(text) catch return).iterator();
+        var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
         while (it.nextCodepoint()) |cp| {
+            if (!alive.ok()) return false;
             if (cp == '\n' or cp == '\r' or cp == '\t') {
                 if (n > 0) in.flushUnicode(utf16[0..n], tag);
                 n = 0;
@@ -130,7 +136,11 @@ pub const Input = struct {
             in.flushUnicode(utf16[0..n], tag);
             n = 0;
         }
-        if (n > 0) in.flushUnicode(utf16[0..n], tag);
+        if (n > 0) {
+            if (!alive.ok()) return false;
+            in.flushUnicode(utf16[0..n], tag);
+        }
+        return true;
     }
 
     fn flushUnicode(in: *const Input, s: []const u16, tag: i64) void {
@@ -168,13 +178,14 @@ pub const Input = struct {
 
     /// Background typing of UTF-8 text (unicode keyboard events, layout independent) to the target's process.
     /// Invalid UTF-8 is refused before anything is posted.
-    pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8) bool {
+    pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8, alive: anytype) bool {
         if (!std.unicode.utf8ValidateSlice(text)) return false;
         const pid = backgroundPid(window_id) orelse return false;
         var utf16: [16]u16 = undefined;
         var n: usize = 0;
         var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
         while (it.nextCodepoint()) |cp| {
+            if (!alive.ok()) return false;
             if (cp == '\n' or cp == '\r' or cp == '\t') {
                 if (n > 0) in.unicodeTo(pid, utf16[0..n]);
                 n = 0;
@@ -198,7 +209,10 @@ pub const Input = struct {
                 n += 1;
             }
         }
-        if (n > 0) in.unicodeTo(pid, utf16[0..n]);
+        if (n > 0) {
+            if (!alive.ok()) return false; // cancelled: the buffered tail is discarded, so the text was not typed
+            in.unicodeTo(pid, utf16[0..n]);
+        }
         return true;
     }
 

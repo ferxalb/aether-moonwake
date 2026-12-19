@@ -32,6 +32,7 @@ pub const Voice = struct {
     rt: *Runtime,
     cfg: Config,
     mic: mac.Mic,
+    stop_mu: sync.Mutex = .{},
     thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = .init(false),
     ws: net.WebSocket,
@@ -52,22 +53,34 @@ pub const Voice = struct {
     pub fn create(rt: *Runtime, cfg: Config) !*Voice {
         const gpa = rt.gpa;
         const v = try gpa.create(Voice);
+        errdefer gpa.destroy(v);
         const ws_acc = try gpa.alloc(u8, 256 * 1024);
+        errdefer gpa.free(ws_acc);
         const ws_msg = try gpa.alloc(u8, 256 * 1024);
+        errdefer gpa.free(ws_msg);
+        var mic = try mac.Mic.init(gpa, 10);
+        errdefer if (@hasDecl(mac.Mic, "deinit")) mic.deinit(gpa) else if (@hasField(@TypeOf(mic), "ring")) gpa.free(mic.ring);
+        const wbuf = try gpa.alloc(u8, 64 * 1024);
+        errdefer gpa.free(wbuf);
+        const preroll_ms: usize = @min(cfg.preroll_ms, 5000);
+        const preroll = try gpa.alloc(u8, 48 * preroll_ms);
+        errdefer gpa.free(preroll);
         v.* = .{
             .rt = rt,
             .cfg = cfg,
-            .mic = try mac.Mic.init(gpa, 10),
+            .mic = mic,
             .ws = net.WebSocket.init(&rt.net, ws_acc, ws_msg),
             .ws_acc = ws_acc,
             .ws_msg = ws_msg,
-            .wbuf = try gpa.alloc(u8, 64 * 1024),
-            .preroll = try gpa.alloc(u8, 24000 * 2 * cfg.preroll_ms / 1000),
+            .wbuf = wbuf,
+            .preroll = preroll,
         };
         return v;
     }
 
     pub fn start(v: *Voice) !void {
+        v.stop_mu.lock();
+        defer v.stop_mu.unlock();
         if (v.running.load(.acquire)) return;
         if (!v.cfg.external_audio) try v.mic.start();
         errdefer if (!v.cfg.external_audio) v.mic.stop();
@@ -81,8 +94,11 @@ pub const Voice = struct {
     }
 
     pub fn stop(v: *Voice) void {
-        if (v.running.swap(false, .acq_rel)) {
-            if (v.thread) |t| t.join();
+        v.stop_mu.lock();
+        defer v.stop_mu.unlock();
+        v.running.store(false, .release);
+        if (v.thread) |t| {
+            t.join();
             v.thread = null;
         }
         v.mic.stop();
@@ -94,7 +110,7 @@ pub const Voice = struct {
     pub fn destroy(v: *Voice) void {
         const gpa = v.rt.gpa;
         v.stop();
-        if (@hasField(@TypeOf(v.mic), "ring")) gpa.free(v.mic.ring);
+        if (@hasDecl(mac.Mic, "deinit")) v.mic.deinit(gpa) else if (@hasField(@TypeOf(v.mic), "ring")) gpa.free(v.mic.ring);
         gpa.free(v.ws_acc);
         gpa.free(v.ws_msg);
         gpa.free(v.wbuf);
@@ -105,10 +121,8 @@ pub const Voice = struct {
     /// PCM16 mono 24 kHz from the host (the app's voice-processing I/O). Real-time safe: copies into a ring.
     pub fn push(v: *Voice, pcm: []const u8) void {
         v.mic.write(pcm);
-        var sum: u64 = 0;
-        const samples = std.mem.bytesAsSlice(i16, pcm[0 .. pcm.len & ~@as(usize, 1)]);
-        for (samples) |s| sum += @as(u64, @intCast(@as(i32, s) * @as(i32, s)));
-        if (samples.len > 0) v.mic.level.store(@intFromFloat(@sqrt(@as(f64, @floatFromInt(sum / samples.len)))), .release);
+        const level = rms(pcm);
+        if (pcm.len >= 2) v.mic.level.store(level, .release);
     }
 
     fn setError(v: *Voice, s: []const u8) void {
@@ -119,16 +133,24 @@ pub const Voice = struct {
 
     fn connect(v: *Voice) bool {
         if (v.ws.open) return true;
-        if (v.rt.key_len == 0) return false;
-        v.ws.connect(v.rt.opts.realtime_url, v.rt.key_buf[0..v.rt.key_len]) catch |e| {
+        var key_buf: [256]u8 = undefined;
+        const key = v.rt.copyApiKey(&key_buf);
+        if (key.len == 0) return false;
+        v.ws.connect(v.rt.opts.realtime_url, key) catch |e| {
             v.setError(@errorName(e));
             v.rt.emitWarning("voice: transcription connect failed");
             return false;
         };
         var w = json.Writer.init(v.wbuf);
         openai.writeTranscriptionSession(&w, v.rt.opts.transcribe_model, v.cfg.language);
-        if (!w.ok()) return false;
-        v.ws.sendText(v.wbuf[0..w.len]) catch return false;
+        if (!w.ok()) {
+            v.ws.close();
+            return false;
+        }
+        v.ws.sendText(v.wbuf[0..w.len]) catch {
+            v.ws.close();
+            return false;
+        };
         return true;
     }
 
@@ -150,13 +172,14 @@ pub const Voice = struct {
     }
 
     fn sendLiteral(v: *Voice, s: []const u8) void {
-        if (!v.ws.open) return;
+        if (!v.ws.open or s.len > v.wbuf.len) return;
         @memcpy(v.wbuf[0..s.len], s);
         v.ws.sendText(v.wbuf[0..s.len]) catch v.ws.close();
     }
 
     fn keepPreroll(v: *Voice, pcm: []const u8) void {
         const cap = v.preroll.len;
+        if (cap == 0) return;
         for (pcm) |b| {
             v.preroll[(v.pre_head + v.pre_len) % cap] = b;
             if (v.pre_len < cap) v.pre_len += 1 else v.pre_head = (v.pre_head + 1) % cap;
@@ -165,6 +188,7 @@ pub const Voice = struct {
 
     fn flushPreroll(v: *Voice) void {
         const cap = v.preroll.len;
+        if (cap == 0) return;
         var tmp: [4096]u8 = undefined;
         var done: usize = 0;
         while (done < v.pre_len) {
@@ -242,9 +266,13 @@ pub const Voice = struct {
 };
 
 fn rms(pcm: []const u8) u32 {
-    const samples = std.mem.bytesAsSlice(i16, pcm[0 .. pcm.len & ~@as(usize, 1)]);
-    if (samples.len == 0) return 0;
+    const count = pcm.len / 2;
+    if (count == 0) return 0;
     var sum: u64 = 0;
-    for (samples) |s| sum += @as(u64, @intCast(@as(i32, s) * @as(i32, s)));
-    return @intFromFloat(@sqrt(@as(f64, @floatFromInt(sum / samples.len))));
+    var i: usize = 0;
+    while (i + 1 < pcm.len) : (i += 2) {
+        const s: i32 = std.mem.readInt(i16, pcm[i..][0..2], .little);
+        sum += @as(u64, @intCast(s * s));
+    }
+    return @intFromFloat(@sqrt(@as(f64, @floatFromInt(sum / count))));
 }

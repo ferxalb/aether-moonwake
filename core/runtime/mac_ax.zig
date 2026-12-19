@@ -90,6 +90,11 @@ pub const Ax = struct {
         return cf.AXIsProcessTrustedWithOptions(opts) != 0;
     }
 
+    pub fn deinit(a: *Ax) void {
+        a.observer.stop();
+        a.release();
+    }
+
     fn release(a: *Ax) void {
         for (a.nodes[0..a.n]) |*nd| {
             if (nd.kids) |k| cf.CFRelease(k);
@@ -130,6 +135,7 @@ pub const Ax = struct {
             _ = cf.AXUIElementGetPid(fa, &a.focus_pid);
             if (copyAttr(fa, "AXFocusedWindow")) |fw| {
                 focus_win = fw;
+                _ = cf.AXUIElementSetMessagingTimeout(fw, 0.25);
                 const fr = frameOf(fw);
                 var tb: [128]u8 = undefined;
                 a.focus_window_id = a.windowId(fw, a.focus_pid, fr.p, fr.s, strAttr(fw, "AXTitle", &tb));

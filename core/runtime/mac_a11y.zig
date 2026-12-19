@@ -17,7 +17,9 @@ pub fn announce(text: []const u8) void {
     const post: PostFn = @ptrCast(@alignCast(dlsym(rtld_default, "NSAccessibilityPostNotificationWithUserInfo") orelse return));
     const app = objc.get(objc.cls("NSApplication"), "sharedApplication") orelse return;
     const num: *const fn (Id, Id, isize) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    var values = [_]Id{ objc.strSlice(text), num(objc.cls("NSNumber"), objc.sel("numberWithInteger:"), priority_high) };
+    const msg = objc.strSlice(text) orelse return;
+    const prio = num(objc.cls("NSNumber"), objc.sel("numberWithInteger:"), priority_high) orelse return;
+    var values = [_]Id{ msg, prio };
     var keys = [_]Id{ objc.str("AXAnnouncementKey"), objc.str("AXPriorityKey") };
     const make: *const fn (Id, Id, [*]Id, [*]Id, usize) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     const info = make(objc.cls("NSDictionary"), objc.sel("dictionaryWithObjects:forKeys:count:"), &values, &keys, values.len) orelse return;

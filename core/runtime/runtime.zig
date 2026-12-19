@@ -66,6 +66,7 @@ pub const TerminalOutcome = moonwake.task_lifecycle.TerminalOutcome;
 pub const Runtime = struct {
     gpa: std.mem.Allocator,
     opts: Options,
+    key_mu: sync.Mutex = .{},
     key_buf: [256]u8 = undefined,
     key_len: usize = 0,
     instructions: [6144]u8 = undefined,
@@ -131,8 +132,11 @@ pub const Runtime = struct {
     cap_shot_req: u32 = 0, // MCP screenshot (no settle)
     cap_shot_done: u32 = 0,
     obs_frame: []align(64) u8, // copy of the frame the model saw (pre-action pixel check baseline)
+    have_obs_frame: bool = false,
     obs_jpeg: []u8,
     obs_jpeg_len: usize = 0,
+    shot_jpeg: []u8 = &.{},
+    shot_jpeg_len: usize = 0,
     dirty: []u8,
 
     // ---- X11 event-driven monitor (XDamage + window lifecycle; no-op on macOS)
@@ -149,13 +153,18 @@ pub const Runtime = struct {
     redaction: runtime_redact.State = .{},
     guard: runtime_guard.State = .{},
 
-    // ---- ax worker
+    // ---- ax worker (triple-buffered so writers never clobber the slot held by a reader)
     ax: mac.Ax,
     ax_q: sync.Queue(AxJob, 16) = .{},
-    ax_copy: [2]AxCopy,
-    ax_copy_ready: u8 = 0, // index+1 of the copy the decision thread should read
+    ax_copy: [3]AxCopy,
+    ax_copy_ready: u8 = 0, // 0-based index of the newest completed snapshot
+    ax_copy_held: u8 = 0, // 0-based index pinned by the decision thread during applyAx
     ax_mutex: sync.Mutex = .{},
-    ax_applied: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ax_target_mu: sync.Mutex = .{},
+    ax_target: types.AxTargetReq = .{}, // guarded by ax_target_mu
+    ax_ready_pending: std.atomic.Value(bool) = .init(false),
+    ax_applied: std.atomic.Value(u64) = .init(0),
+    ax_req_seq: std.atomic.Value(u64) = .init(0),
     // Desk-step completion: each step gets a request id; the decision thread publishes `req << 2 | outcome` so a
     // stale or superseded step can never settle a newer caller (callers are serialized by desk_op_mu).
     desk_req_next: std.atomic.Value(u64) = .init(1),
@@ -176,9 +185,12 @@ pub const Runtime = struct {
 
     // ---- provider link
     net: net.Net = undefined,
+    net_initialized: bool = false,
+    link_dead: std.atomic.Value(bool) = .init(false),
     link_q: sync.Queue(LinkJob, 8) = .{},
     link_wake: sync.WakePipe = .{},
     req_bufs: [2][]u8,
+    link_bufs: [4][]u8,
     req_buf_busy: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
     scratch_pool: [6]provider.Scratch = undefined,
     scratch_free: [6]std.atomic.Value(bool) = @splat(.init(true)),
@@ -190,6 +202,7 @@ pub const Runtime = struct {
     // ---- takeover & generation-scoped pause markers (never orphaned across generations)
     tap: mac.Tap = undefined,
     takeover_active: bool = false,
+    paused_gen: u32 = 0,
     // Generation bumped by a legacy-mode takeover, stored as gen + 1 (0 = none) so generation 0 stays representable.
     takeover_target_gen: std.atomic.Value(u64) = .init(0),
 
@@ -260,6 +273,9 @@ pub const Runtime = struct {
     pub const admit = owner.admit;
     pub const settlePending = owner.settlePending;
     pub const admissionPending = owner.admissionPending;
+    pub const anyAdmissionPending = owner.anyAdmissionPending;
+    pub const publishOwnerIfGen = owner.publishOwnerIfGen;
+    pub const releaseDeskOwner = owner.releaseDeskOwner;
     pub const reserveTaskId = owner.reserveTaskId;
     pub const requestStopUpto = owner.requestStopUpto;
     pub const stopIfOwner = owner.stopIfOwner;
@@ -280,6 +296,8 @@ pub const Runtime = struct {
     pub const busy = control.busy;
     pub const postControl = control.postControl;
     pub const submitWithResult = control.submitWithResult;
+    pub const submitWithResultPinned = control.submitWithResultPinned;
+    pub const tryPost = control.tryPost;
     pub const deskConfirmSnapshot = control.deskConfirmSnapshot;
     pub const setDeskConfirm = control.setDeskConfirm;
     pub const stopWithResult = control.stopWithResult;
@@ -319,6 +337,7 @@ pub const Runtime = struct {
     pub const cancelPreflight = agent_cmds.cancelPreflight;
     pub const emitFinished = agent_cmds.emitFinished;
     pub const flushProposals = agent_cmds.flushProposals;
+    pub const rejectPreflight = agent_cmds.rejectPreflight;
     pub const fnResult = agent_cmds.fnResult;
     pub const httpTransport = agent_cmds.httpTransport;
     pub const LabelTarget = agent_cmds.LabelTarget;
@@ -403,12 +422,8 @@ pub const Runtime = struct {
         _ = rt.postControl(.{ .kind = .speech_onset });
     }
 
-    pub fn transcript(rt: *Runtime, text: []const u8) void {
-        var m: Msg = .{ .kind = .transcript, .task_id = rt.reserveTaskId() };
-        m.setText(text);
-        _ = rt.postControl(m);
-    }
-
+    pub const transcript = control.transcript;
+    pub const copyApiKey = lifecycle.copyApiKey;
     pub const nextEvent = control.nextEvent;
     pub const statsSnapshot = control.statsSnapshot;
     pub const engineStats = control.engineStats;
@@ -427,7 +442,7 @@ pub const Runtime = struct {
 
 test {
     // Run every module's tests and analyze every declaration, including ones the current target never calls.
-    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link }) |m| {
+    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig"), @import("tests_stdio.zig") }) |m| {
         std.testing.refAllDecls(m);
     }
 }

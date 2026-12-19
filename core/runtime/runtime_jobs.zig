@@ -28,6 +28,7 @@ pub const AxCopy = struct {
     /// where keyboard focus really is (the PAL reports it apart from the snapshotted target when it can)
     focus_pid: i32 = 0,
     focus_window_id: u64 = 0,
+    req_seq: u64 = 0,
 
     pub const Node = struct { id: u64, parent: u64, role: u32, flags: u32, rect: abi.Rect, label: [64]u8, label_len: u8, value: [96]u8, value_len: u8, win_idx: u8 = 0 };
 };

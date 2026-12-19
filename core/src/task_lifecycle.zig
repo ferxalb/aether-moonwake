@@ -209,11 +209,11 @@ pub const Tracker = struct {
             sup = .{ .task_id = old_id, .gen = old_gen, .revision = t.revision };
         }
         const tid = if (reserved_task_id != 0) blk: {
-            if (reserved_task_id >= t.next_task_id) t.next_task_id = reserved_task_id + 1;
+            if (reserved_task_id >= t.next_task_id) t.next_task_id = reserved_task_id +| 1;
             break :blk reserved_task_id;
         } else blk: {
             const id = t.next_task_id;
-            t.next_task_id += 1;
+            t.next_task_id +|= 1;
             break :blk id;
         };
         t.task_id = tid;
@@ -233,10 +233,11 @@ pub const Tracker = struct {
 
     /// Escalates an active local task into a composite/model task without completing the parent task.
     pub fn escalate(t: *Tracker, task_id: u64, gen: u32, summary: []const u8) bool {
-        if (!t.isActive() or t.task_id != task_id) return false;
+        if (!t.isActive() or t.task_id != task_id or t.kind != .local or t.phase != .working) return false;
         t.kind = .composite;
         t.phase = .working;
         t.gen = gen;
+        t.pause_reason = .none;
         t.clearPending();
         t.setSummary(summary);
         t.revision += 1;
@@ -277,8 +278,8 @@ pub const Tracker = struct {
     }
 
     pub fn beginConfirm(t: *Tracker, kind: ConfirmKind, action_id: u64, gen: u32, text: []const u8) ?u64 {
-        if (!t.isActive() or t.phase == .paused or t.phase == .stopping) return null;
-        if (gen != t.gen) return null;
+        if (!t.isActive() or t.phase == .paused or t.phase == .stopping or t.phase == .awaiting_confirm) return null;
+        if (kind == .none or (kind == .action and action_id == 0) or gen != t.gen) return null;
         const cid = t.reserveConfirmId();
         t.phase = .awaiting_confirm;
         t.confirm_id = cid;
@@ -346,7 +347,7 @@ pub const Tracker = struct {
     }
 
     pub fn noteCorrection(t: *Tracker, new_gen: u32, summary: []const u8) bool {
-        if (!t.isActive()) return false;
+        if (!t.isActive() or t.phase == .stopping) return false;
         t.gen = new_gen;
         if (t.phase != .paused) t.phase = .working;
         t.clearPending();
@@ -419,14 +420,21 @@ pub const Tracker = struct {
         t.confirm_text_len = 0;
     }
 
+    fn utf8Len(s: []const u8, cap: usize) usize {
+        if (s.len <= cap) return s.len;
+        var n = cap;
+        while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+        return n;
+    }
+
     fn setSummary(t: *Tracker, s: []const u8) void {
-        const n = @min(s.len, summary_cap);
+        const n = utf8Len(s, summary_cap);
         if (n > 0) @memcpy(t.summary[0..n], s[0..n]);
         t.summary_len = @intCast(n);
     }
 
     fn setConfirmText(t: *Tracker, s: []const u8) void {
-        const n = @min(s.len, confirm_text_cap);
+        const n = utf8Len(s, confirm_text_cap);
         if (n > 0) @memcpy(t.confirm_text[0..n], s[0..n]);
         t.confirm_text_len = @intCast(n);
     }

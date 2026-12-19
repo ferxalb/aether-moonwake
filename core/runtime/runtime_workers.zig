@@ -3,40 +3,13 @@ const std = @import("std");
 const moonwake = @import("moonwake");
 const sync = @import("sync.zig");
 const mac = @import("platform.zig");
-const net = @import("net.zig");
-const press_seq = @import("press_seq.zig");
 const app_launch = @import("app_launch.zig");
 const runtime = @import("runtime.zig");
 const runtime_redact = @import("runtime_redact.zig");
 
 const abi = moonwake.abi;
-const Engine = moonwake.engine.Engine;
-const Agent = moonwake.agent.Agent;
-const provider = moonwake.provider;
-const openai = moonwake.openai;
-const json = moonwake.json;
-const intent = moonwake.intent;
-
 const Runtime = runtime.Runtime;
-const Options = runtime.Options;
-const ConfirmMode = runtime.ConfirmMode;
-const Event = runtime.Event;
-const EventKind = runtime.EventKind;
-const SubmitMode = runtime.SubmitMode;
-const Stats = runtime.Stats;
 const Msg = runtime.Msg;
-const text_cap = runtime.text_cap;
-const PendingProp = Runtime.PendingProp;
-const AxJob = Runtime.AxJob;
-const AxCopy = Runtime.AxCopy;
-const PostJob = Runtime.PostJob;
-const AuxJob = Runtime.AuxJob;
-const ConfirmJob = Runtime.ConfirmJob;
-const LinkJob = Runtime.LinkJob;
-const LocalCmd = Runtime.LocalCmd;
-const LabelTarget = Runtime.LabelTarget;
-const DeskKind = Runtime.DeskKind;
-const StepOutcome = Runtime.StepOutcome;
 
 // ============================================================================================ workers
 
@@ -122,13 +95,23 @@ pub fn captureLoop(rt: *Runtime) void {
 
         const t0 = sync.now();
         if (rt.opts.simulate) rt.cap.synthetic(rt.sim_version.load(.acquire)) else rt.cap.capture() catch {
-            // Report an empty observation so the agent does not wait forever.
-            if (want_obs) {
-                rt.obs_jpeg_len = 0;
+            // Complete pending waiters so neither observation, preflight nor screenshot hangs on capture failure.
+            if (want_obs or want_pre or want_shot) {
                 rt.cap_mutex.lock();
-                rt.cap_obs_done = obs_req;
+                if (want_obs) {
+                    rt.obs_jpeg_len = 0;
+                    rt.cap_obs_done = obs_req;
+                }
+                if (want_pre) rt.cap_preflight_done = pre_req;
+                if (want_shot) {
+                    rt.shot_jpeg_len = 0;
+                    rt.cap_shot_done = shot_req;
+                    rt.cap_cond.broadcast();
+                }
                 rt.cap_mutex.unlock();
-                rt.post(.{ .kind = .frame, .flag = true, .op_id = obs_op });
+                if (want_obs) rt.post(.{ .kind = .frame, .flag = true, .op_id = obs_op });
+                // No pixel check was made: report a failed preflight (a = 3), never a completed one.
+                if (want_pre) postPreflight(rt, .{ .kind = .frame, .a = 3, .op_id = pre_req });
             }
             sync.sleepNs(100 * std.time.ns_per_ms);
             continue;
@@ -137,9 +120,11 @@ pub fn captureLoop(rt: *Runtime) void {
         const w = rt.display.model_w;
         const h = rt.display.model_h;
         if (want_pre) {
-            // Pre-action pixel check: compare with the frame the model planned on.
-            const nd = moonwake.framediff.diffTiles(rt.obs_frame, rt.cap.current(), w, h, rt.cap.stride, 16, rt.dirty);
-            if (nd > 0) m.n_rects = @intCast(moonwake.framediff.tilesToRects(rt.dirty, w, h, 16, &m.rects));
+            // Pre-action pixel check: compare with the frame the model planned on (only if populated).
+            if (rt.have_obs_frame) {
+                const nd = moonwake.framediff.diffTiles(rt.obs_frame, rt.cap.current(), w, h, rt.cap.stride, 16, rt.dirty);
+                if (nd > 0) m.n_rects = @intCast(moonwake.framediff.tilesToRects(rt.dirty, w, h, 16, &m.rects));
+            }
             m.a = 2;
             m.op_id = pre_req;
             rt.cap_mutex.lock();
@@ -166,24 +151,23 @@ pub fn captureLoop(rt: *Runtime) void {
             const quiet = t0 - last_change >= rt.opts.settle_ns and stable_frames >= 2;
             const overdue = t0 - settle_start >= rt.opts.settle_max_ns;
             if (quiet or overdue) {
-                const te = sync.now();
+                rt.cap_mutex.lock();
                 const jpg = runtime_redact.encodeForEgress(rt, rt.obs_jpeg);
                 rt.obs_jpeg_len = if (jpg) |j| j.len else 0;
                 @memcpy(rt.obs_frame, rt.cap.current());
+                rt.have_obs_frame = true;
+                rt.cap_obs_done = obs_req;
+                rt.cap_mutex.unlock();
                 m.flag = true;
                 m.op_id = obs_op;
                 m.b = sync.now() - settle_start;
-                _ = te;
-                rt.cap_mutex.lock();
-                rt.cap_obs_done = obs_req;
-                rt.cap_mutex.unlock();
                 want_obs = false;
             }
         }
         if (want_shot) {
-            const jpg = runtime_redact.encodeForEgress(rt, rt.obs_jpeg);
             rt.cap_mutex.lock();
-            rt.obs_jpeg_len = if (jpg) |j| j.len else 0;
+            const jpg = runtime_redact.encodeForEgress(rt, rt.shot_jpeg);
+            rt.shot_jpeg_len = if (jpg) |j| j.len else 0;
             rt.cap_shot_done = shot_req;
             rt.cap_cond.broadcast();
             rt.cap_mutex.unlock();
@@ -193,17 +177,48 @@ pub fn captureLoop(rt: *Runtime) void {
         interval = 0;
         if (m.n_rects > 0 or m.flag or m.a == 2) {
             delivered_frames += 1;
-            rt.post(m);
+            if (m.a == 2) postPreflight(rt, m) else rt.post(m);
         }
     }
 }
 
+/// A preflight result that could not be queued is retried: the request is marked pending again (unless superseded).
+fn postPreflight(rt: *Runtime, m: Msg) void {
+    if (rt.tryPost(m)) return;
+    rt.cap_mutex.lock();
+    if (rt.cap_preflight_done == m.op_id and rt.cap_preflight_req == m.op_id) rt.cap_preflight_done -%= 1;
+    rt.cap_mutex.unlock();
+}
+
+/// AX worker: copy a newly requested window target into `rt.ax` (never held across the snapshot itself).
+fn adoptAxTarget(rt: *Runtime) void {
+    var title: [127]u8 = undefined;
+    rt.ax_target_mu.lock();
+    const t = &rt.ax_target;
+    const changed = t.seq != t.applied;
+    const n = t.len;
+    if (changed) {
+        @memcpy(title[0..n], t.title[0..n]);
+        t.applied = t.seq;
+    }
+    rt.ax_target_mu.unlock();
+    if (changed) rt.ax.setTarget(0, title[0..n]);
+}
+
 pub fn doAxSnapshot(rt: *Runtime) void {
+    const req_seq = rt.ax_req_seq.load(.acquire);
+    adoptAxTarget(rt);
     if (rt.opts.simulate) rt.ax.n = 0 else rt.ax.snapshot(400 * std.time.ns_per_ms) catch {};
     rt.ax_mutex.lock();
-    const write_idx: usize = if (rt.ax_copy_ready == 1) 1 else 0;
+    // Pick the triple-buffer slot that is neither the latest published nor held by applyAx.
+    var write_idx: usize = 0;
+    while (write_idx < rt.ax_copy.len) : (write_idx += 1) {
+        if (write_idx != rt.ax_copy_ready and write_idx != rt.ax_copy_held) break;
+    }
+    if (write_idx >= rt.ax_copy.len) write_idx = 0;
     rt.ax_mutex.unlock();
     const c = &rt.ax_copy[write_idx];
+    c.req_seq = req_seq;
     c.n = 0;
     c.n_wins = 0;
     c.pid = rt.ax.pid;
@@ -232,7 +247,8 @@ pub fn doAxSnapshot(rt: *Runtime) void {
     }
     rt.ax_mutex.lock();
     runtime_redact.publish(rt, c);
-    rt.ax_copy_ready = @intCast(write_idx + 1);
+    rt.ax_copy_ready = @intCast(write_idx);
+    rt.ax_ready_pending.store(true, .release);
     rt.ax_mutex.unlock();
     rt.post(.{ .kind = .ax_ready });
 }
@@ -242,6 +258,7 @@ const ax_ev_window_or_bounds: u32 = (1 << 3) | (1 << 4);
 
 pub fn axLoop(rt: *Runtime) void {
     const has_events = @hasDecl(mac.Ax, "pumpEvents") and !rt.opts.simulate;
+    defer if (has_events and @hasField(mac.Ax, "observer")) rt.ax.observer.stop();
     var last_ev_snap_ns: u64 = 0;
     var pending_ax_ev = false;
     while (rt.running.load(.acquire)) {
@@ -335,7 +352,7 @@ pub fn inputLoop(rt: *Runtime) void {
                 ok = rt.input.drag(pt, to, tag, GenCheck{ .rt = rt, .gen = job.gen });
             },
             abi.ActionKind.key => rt.input.key(@intCast(p.arg & 0xFFFF), p.arg >> 16, tag),
-            abi.ActionKind.type_text => rt.input.typeText(job.text[0..p.text.len], tag),
+            abi.ActionKind.type_text => ok = rt.input.typeText(job.text[0..p.text.len], tag, GenCheck{ .rt = rt, .gen = job.gen }),
             abi.ActionKind.bg_click => ok = rt.input.bgClick(p.window_id, pt, p.arg & 0xFF, 1),
             abi.ActionKind.bg_double_click => ok = rt.input.bgClick(p.window_id, pt, p.arg & 0xFF, 2),
             abi.ActionKind.bg_scroll => {
@@ -344,7 +361,7 @@ pub fn inputLoop(rt: *Runtime) void {
                 ok = rt.input.bgScroll(p.window_id, pt, sx, sy);
             },
             abi.ActionKind.bg_key => ok = rt.input.bgKey(p.window_id, @intCast(p.arg & 0xFFFF), p.arg >> 16),
-            abi.ActionKind.bg_type => ok = rt.input.bgTypeText(p.window_id, job.text[0..p.text.len]),
+            abi.ActionKind.bg_type => ok = rt.input.bgTypeText(p.window_id, job.text[0..p.text.len], GenCheck{ .rt = rt, .gen = job.gen }),
             else => ok = false,
         }
         if (ok) rt.kickMonitor();
@@ -417,10 +434,13 @@ pub fn confirmLoop(rt: *Runtime) void {
                 const still: LiveCheck = .{ .rt = rt, .gen = job.gen };
                 const ok = mac.confirmAlert("AETHER Moonwake needs your confirmation", job.text[0..job.len], rt.opts.confirm_timeout_s, still);
                 if (job.gen != moonwake.moonwake_current_gen(rt.engine)) continue;
-                if (job.kind == .safety) {
-                    _ = rt.postControl(.{ .kind = .safety_answer, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok });
-                } else {
-                    _ = rt.postControl(.{ .kind = .confirm, .a = job.id, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok });
+                const msg: Msg = if (job.kind == .safety)
+                    .{ .kind = .safety_answer, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok }
+                else
+                    .{ .kind = .confirm, .a = job.id, .task_id = job.task_id, .confirm_id = job.confirm_id, .gen = job.gen, .flag = ok };
+                while (!rt.postControl(msg)) {
+                    if (!rt.running.load(.acquire) or job.gen != moonwake.moonwake_current_gen(rt.engine)) break;
+                    sync.sleepNs(2 * std.time.ns_per_ms);
                 }
             },
         }

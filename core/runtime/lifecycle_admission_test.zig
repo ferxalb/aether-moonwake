@@ -142,3 +142,50 @@ test "takeover: Escape stops a paused task through the Escape-only tap" {
     try std.testing.expect(!rt.tap.isEscapeOnly());
     try std.testing.expectEqual(stopped, rt.resultOf(a).?.outcome);
 }
+
+test "pause: a correction while paused stays resumable, repeatedly; an unrelated bump still stops" {
+    const rt = try race.manual("sk-test-00000000000000000000", .ui);
+    defer rt.destroy();
+    const a = try race.beginModel(rt, "summarize the window");
+    var round: usize = 0;
+    while (round < 3) : (round += 1) {
+        rt.handle(&.{ .kind = .pause, .task_id = a });
+        try std.testing.expectEqual(tl.TaskPhase.paused, rt.tracker.phase);
+        _ = rt.submitWithResult("actually the other window", .auto);
+        race.drainCtrl(rt);
+        try std.testing.expectEqual(tl.TaskPhase.paused, rt.tracker.phase);
+        rt.handle(&.{ .kind = .resume_task, .task_id = a });
+        try std.testing.expect(rt.tracker.isActive() and rt.tracker.phase != .paused);
+        try std.testing.expect(rt.agent.active() and rt.agent.phase != .paused);
+        try std.testing.expectEqual(a, rt.tracker.task_id);
+    }
+    // An external cancellation while paused is not adopted: Resume stops the task.
+    rt.handle(&.{ .kind = .pause, .task_id = a });
+    _ = moonwake.moonwake_cancel(rt.engine);
+    rt.handle(&.{ .kind = .resume_task, .task_id = a });
+    try std.testing.expect(!rt.tracker.isActive());
+    try std.testing.expectEqual(stopped, rt.resultOf(a).?.outcome);
+}
+
+test "takeover: repeated takeover and resume keep the same task; a bump during takeover still stops it" {
+    const rt = try race.manual("sk-test-00000000000000000000", .ui);
+    defer rt.destroy();
+    const a = try race.beginModel(rt, "summarize the window");
+    const ab = moonwake.abi;
+    var round: usize = 0;
+    while (round < 3) : (round += 1) {
+        const g = moonwake.moonwake_cancel(rt.engine); // the tap's takeover bump
+        rt.engineCmd(&.{ .kind = ab.Cmd.gen_changed, .gen = g, .id = 0, .seq = 0, .u = .{ .gen = .{ .reason = ab.GenReason.takeover } } });
+        try std.testing.expectEqual(tl.TaskPhase.paused, rt.tracker.phase);
+        try std.testing.expect(rt.takeover_active);
+        rt.handle(&.{ .kind = .resume_task, .task_id = a });
+        try std.testing.expect(rt.tracker.isActive() and rt.tracker.phase != .paused);
+        try std.testing.expect(!rt.takeover_active);
+        try std.testing.expectEqual(a, rt.tracker.task_id);
+    }
+    const g = moonwake.moonwake_cancel(rt.engine);
+    rt.engineCmd(&.{ .kind = ab.Cmd.gen_changed, .gen = g, .id = 0, .seq = 0, .u = .{ .gen = .{ .reason = ab.GenReason.takeover } } });
+    _ = moonwake.moonwake_cancel(rt.engine); // an unrelated cancellation lands while taken over
+    rt.handle(&.{ .kind = .resume_task, .task_id = a });
+    try std.testing.expect(!rt.tracker.isActive());
+}

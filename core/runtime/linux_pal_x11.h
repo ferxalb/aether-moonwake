@@ -5,6 +5,7 @@
 #define MOONWAKE_LINUX_PAL_X11_H
 
 #include <X11/Xlib.h>
+#include <pthread.h>
 #include <stdint.h>
 
 /* Upper bound on agent cursor overlay frames held as server-side pixmaps. */
@@ -29,6 +30,7 @@ typedef struct {
     int has_xtest;
     int has_shape;
     /* Optional agent cursor overlay: shaped, input-transparent, excluded from capture. */
+    pthread_mutex_t overlay_mu;
     int overlay_enabled;
     int overlay_mapped;
     Window overlay_win;

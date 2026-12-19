@@ -59,7 +59,7 @@ pub fn handle(s: *Sim, c: abi.Command) !void {
     switch (c.kind) {
         abi.Cmd.gen_changed => {
             s.gen_seen = c.gen;
-            if (c.u.gen.reason == abi.GenReason.takeover) s.taken_over = true;
+            if (c.u.gen.reason == abi.GenReason.takeover or c.u.gen.reason == abi.GenReason.conflict) s.taken_over = true;
             s.acts.clearRetainingCapacity();
             s.confirm_queue.clearRetainingCapacity();
             s.model_belief = null; // provider_cancel: the in-progress inference is discarded

@@ -19,14 +19,25 @@ pub const Display = struct {
     pub fn main(max_w: u32) Display {
         const id = cf.CGMainDisplayID();
         const b = cf.CGDisplayBounds(id);
-        const pw: u32 = @intCast(cf.CGDisplayPixelsWide(id));
-        const ph: u32 = @intCast(cf.CGDisplayPixelsHigh(id));
+        const pw_raw = cf.CGDisplayPixelsWide(id);
+        const ph_raw = cf.CGDisplayPixelsHigh(id);
+        const pw: u32 = if (pw_raw > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(pw_raw);
+        const ph: u32 = if (ph_raw > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(ph_raw);
         // Model space: the display aspect at most max_w wide, never upscaled beyond points.
-        const pts_w: u32 = @intFromFloat(b.size.width);
-        const pts_h: u32 = @intFromFloat(b.size.height);
-        const mw = @min(max_w, pts_w);
-        const mh: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(mw)) * @as(f64, @floatFromInt(pts_h)) / @as(f64, @floatFromInt(pts_w))));
-        return .{ .id = id, .bounds = b, .px_w = pw, .px_h = ph, .model_w = mw & ~@as(u32, 1), .model_h = mh & ~@as(u32, 1) };
+        const max_u32_f: f64 = @floatFromInt(std.math.maxInt(u32));
+        const pts_w: u32 = if (std.math.isFinite(b.size.width) and b.size.width >= 2)
+            @intFromFloat(@min(b.size.width, max_u32_f))
+        else
+            2;
+        const pts_h: u32 = if (std.math.isFinite(b.size.height) and b.size.height >= 2)
+            @intFromFloat(@min(b.size.height, max_u32_f))
+        else
+            2;
+        const mw: u32 = @max(@as(u32, 2), @min(max_w, pts_w) & ~@as(u32, 1));
+        const mh_f = @round(@as(f64, @floatFromInt(mw)) * @as(f64, @floatFromInt(pts_h)) / @as(f64, @floatFromInt(pts_w)));
+        const mh_raw: u32 = if (std.math.isFinite(mh_f) and mh_f >= 2) @intFromFloat(@min(mh_f, max_u32_f)) else 2;
+        const mh: u32 = @max(@as(u32, 2), mh_raw & ~@as(u32, 1));
+        return .{ .id = id, .bounds = b, .px_w = pw, .px_h = ph, .model_w = mw, .model_h = mh };
     }
 
     pub fn toPoint(d: *const Display, x: i32, y: i32) cf.CGPoint {
@@ -72,17 +83,29 @@ pub const Capturer = struct {
     use_sck: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, display: Display) !Capturer {
+        if (display.model_w == 0 or display.model_h == 0) return error.InvalidDisplay;
+        const stride = try std.math.mul(u32, display.model_w, 4);
+        const frame_bytes = try std.math.mul(usize, stride, display.model_h);
         const cs = cf.CGColorSpaceCreateDeviceRGB() orelse return error.ColorSpace;
-        const stride = display.model_w * 4;
+        errdefer cf.CGColorSpaceRelease(cs);
         var c: Capturer = .{ .display = display, .cs = cs, .bufs = undefined, .ctxs = undefined, .stride = stride, .scratch = undefined, .scratch_ctx = undefined };
         if (std.c.getenv("MOONWAKE_CAPTURE")) |v| c.use_sck = !std.mem.eql(u8, std.mem.span(v), "cg");
+        var bufs_inited: usize = 0;
+        var ctxs_inited: usize = 0;
+        errdefer {
+            for (0..ctxs_inited) |i| cf.CGContextRelease(c.ctxs[i]);
+            for (0..bufs_inited) |i| gpa.free(c.bufs[i]);
+        }
         for (0..2) |i| {
-            c.bufs[i] = try gpa.alignedAlloc(u8, .@"64", @as(usize, stride) * display.model_h);
+            c.bufs[i] = try gpa.alignedAlloc(u8, .@"64", frame_bytes);
+            bufs_inited = i + 1;
             @memset(c.bufs[i], 0);
             c.ctxs[i] = try bitmap(c.bufs[i], display, cs);
+            ctxs_inited = i + 1;
             cf.CGContextSetInterpolationQuality(c.ctxs[i], cf.kCGInterpolationMedium);
         }
-        c.scratch = try gpa.alignedAlloc(u8, .@"64", @as(usize, stride) * display.model_h);
+        c.scratch = try gpa.alignedAlloc(u8, .@"64", frame_bytes);
+        errdefer gpa.free(c.scratch);
         c.scratch_ctx = try bitmap(c.scratch, display, cs);
         return c;
     }
@@ -158,12 +181,14 @@ pub const Capturer = struct {
         const w = c.display.model_w;
         const h = c.display.model_h;
         @memset(buf, 0xE0);
-        const bx = (version * 97) % (w - 120);
-        const by = (version * 53) % (h - 60);
+        const box_w = @min(w, 120);
+        const box_h = @min(h, 60);
+        const bx = if (w > box_w) (version * 97) % (w - box_w) else 0;
+        const by = if (h > box_h) (version * 53) % (h - box_h) else 0;
         var y: u32 = by;
-        while (y < by + 60) : (y += 1) {
+        while (y < by + box_h) : (y += 1) {
             const row = buf[y * c.stride ..][0..c.stride];
-            @memset(row[bx * 4 .. (bx + 120) * 4], 0x30);
+            @memset(row[bx * 4 .. (bx + box_w) * 4], 0x30);
         }
         c.have_prev = c.frames > 0;
         c.cur = next;

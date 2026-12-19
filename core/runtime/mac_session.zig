@@ -73,6 +73,9 @@ pub fn toggleFloating() void {
 pub fn startFloating(forced_mode: ?hud.Mode) void {
     if (!sess.initialized) return;
     if (!settings.hasKeyConfigured()) {
+        stopVoice();
+        hud.hide();
+        if (!tracking()) stopTimer();
         sess.pending_launch = true;
         settings.show(onSettingsChanged);
         return;
@@ -224,10 +227,10 @@ fn stopTimer() void {
     }
 }
 
-/// A task is active or an accepted submission is still queued for the decision thread.
+/// A task is active or any accepted submission (including voice transcripts) is still queued for the decision thread.
 fn tracking() bool {
     const rt = sess.rt orelse return false;
-    return rt.busy() or rt.admissionPending(sess.pending_id);
+    return rt.busy() or rt.admissionPending(sess.pending_id) or rt.anyAdmissionPending();
 }
 
 fn notifyUiSync() void {
@@ -243,7 +246,7 @@ fn syncFromRuntime() void {
         .partial_text = sess.partial_buf[0..sess.partial_len],
     };
     const vm = model.project(&snap, mic, hud.isVisible(), sess.last_rev);
-    sess.last_rev = snap.revision;
+    if (snap.revision > sess.last_rev) sess.last_rev = snap.revision;
     hud.applyViewModel(vm);
     if (vm.announcement.len > 0) a11y.announce(vm.announcement);
 }
@@ -319,7 +322,7 @@ fn onStop() void {
             return;
         }
     }
-    stopAndHide();
+    hideOnly();
 }
 
 fn onPauseResume() void {

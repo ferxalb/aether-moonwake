@@ -43,33 +43,50 @@ pub fn postControl(rt: *Runtime, m: Msg) bool {
     return true;
 }
 
+pub const PinnedAdmit = struct { admit: tl.AdmitResult, pinned: bool = false };
+
 pub fn submitWithResult(rt: *Runtime, text: []const u8, mode: SubmitMode) tl.AdmitResult {
-    if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
+    return submitWithResultOpt(rt, text, mode, false).admit;
+}
+
+/// Reserves, pins in the result journal BEFORE enqueueing (closing the submit->pin race), and enqueues.
+/// Callers must call `unpinResult(res.admit.task_id)` iff `res.pinned` is true.
+pub fn submitWithResultPinned(rt: *Runtime, text: []const u8, mode: SubmitMode) PinnedAdmit {
+    return submitWithResultOpt(rt, text, mode, true);
+}
+
+fn submitWithResultOpt(rt: *Runtime, text: []const u8, mode: SubmitMode, want_pin: bool) PinnedAdmit {
+    if (!rt.running.load(.acquire)) return .{ .admit = .{ .status = .rejected_not_running } };
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return .{ .status = .rejected_empty };
+    if (trimmed.len == 0) return .{ .admit = .{ .status = .rejected_empty } };
     // Admission linearization point: the id is reserved and registered as pending in one step. A full pending set
     // is explicit backpressure; a failed enqueue withdraws the registration so nothing is left dangling.
     const tid = rt.admit();
-    if (tid == 0) return .{ .status = .rejected_queue_full };
+    if (tid == 0) return .{ .admit = .{ .status = .rejected_queue_full } };
+    const pinned = if (want_pin) rt.pinResult(tid) else false;
     var m: Msg = .{ .kind = .submit, .a = @backingInt(mode), .task_id = tid };
     m.setText(trimmed);
     if (!rt.postControl(m)) {
+        if (pinned) rt.unpinResult(tid);
         rt.settlePending(tid);
-        return .{ .status = .rejected_queue_full };
+        return .{ .admit = .{ .status = .rejected_queue_full } };
     }
     const s = rt.snapshot();
     return .{
-        .status = .accepted,
-        .task_id = tid,
-        .gen = moonwake.moonwake_current_gen(rt.engine),
-        .revision = s.revision,
+        .admit = .{
+            .status = .accepted,
+            .task_id = tid,
+            .gen = moonwake.moonwake_current_gen(rt.engine),
+            .revision = s.revision,
+        },
+        .pinned = pinned,
     };
 }
 
 pub fn stopWithResult(rt: *Runtime) tl.AdmitResult {
     if (!rt.running.load(.acquire)) return .{ .status = .rejected_not_running };
-    const s = rt.snapshot();
     const req = rt.requestStopUpto(null);
+    const s = rt.snapshot();
     _ = rt.inbox.pushControl(.{ .kind = .stop, .a = req.epoch, .gen = req.gen });
     return .{ .status = .accepted, .task_id = s.task_id, .gen = req.gen, .revision = s.revision };
 }
@@ -190,6 +207,7 @@ pub fn emitSuperseded(rt: *Runtime, sup: tl.Superseded) void {
 }
 
 pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_id: u64, revision: u64, gen: u32, outcome: u32, text: []const u8) void {
+    const now = sync.now();
     rt.ev_mutex.lock();
     defer rt.ev_mutex.unlock();
     if (rt.ev_len == rt.events.len) {
@@ -200,7 +218,7 @@ pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_i
     const e = &rt.events[(rt.ev_head + rt.ev_len) % rt.events.len];
     e.kind = kind;
     e.id = id;
-    e.t_ns = sync.now();
+    e.t_ns = now;
     e.task_id = task_id;
     e.op_id = op_id;
     e.revision = revision;
@@ -212,9 +230,9 @@ pub fn emitCorrelated(rt: *Runtime, kind: EventKind, id: u64, task_id: u64, op_i
     rt.ev_len += 1;
     // Results a waiter needs are also retained apart from the ring (bounded; see runtime_results.zig).
     switch (kind) {
-        .finished => rt.results.put(sync.now(), task_id, .finished, 0, id, outcome, text),
-        .local_result => rt.results.put(sync.now(), task_id, .local_result, 0, id, outcome, text),
-        .admitted => rt.results.put(sync.now(), id, .admitted, task_id, 0, 0, text),
+        .finished => rt.results.put(now, task_id, .finished, 0, id, outcome, text),
+        .local_result => rt.results.put(now, task_id, .local_result, 0, id, outcome, text),
+        .admitted => rt.results.put(now, id, .admitted, task_id, 0, 0, text),
         else => {},
     }
     rt.ev_cond.broadcast();
@@ -259,29 +277,37 @@ pub fn nextEvent(rt: *Runtime, deadline_ns: u64, out: *runtime.Event) bool {
 
 pub fn screenshot(rt: *Runtime, out: []u8) ?[]const u8 {
     rt.cap_mutex.lock();
+    defer rt.cap_mutex.unlock();
+    if (!rt.running.load(.acquire)) return null;
     const want = rt.cap_shot_req +% 1;
     rt.cap_shot_req = want;
-    rt.cap_cond.signal();
-    const deadline = sync.now() + 2 * std.time.ns_per_s;
-    while (rt.cap_shot_done != want and sync.now() < deadline) rt.cap_cond.waitUntil(&rt.cap_mutex, deadline);
-    defer rt.cap_mutex.unlock();
-    if (rt.cap_shot_done != want) return null;
-    const n = @min(rt.obs_jpeg_len, out.len);
-    @memcpy(out[0..n], rt.obs_jpeg[0..n]);
+    rt.cap_cond.broadcast();
+    const deadline = sync.now() +| 2 * std.time.ns_per_s;
+    while (@as(i32, @bitCast(rt.cap_shot_done -% want)) < 0 and rt.running.load(.acquire) and sync.now() < deadline) {
+        rt.cap_cond.waitUntil(&rt.cap_mutex, deadline);
+    }
+    if (@as(i32, @bitCast(rt.cap_shot_done -% want)) < 0 or rt.shot_jpeg_len == 0) return null;
+    const n = @min(rt.shot_jpeg_len, out.len);
+    @memcpy(out[0..n], rt.shot_jpeg[0..n]);
     return out[0..n];
 }
 
-/// Data-lane post with bounded backpressure. On failure the message is dropped and any provider scratch buffer it
-/// carried is returned to the pool here, so a failed enqueue can never leak pool capacity.
-pub fn post(rt: *Runtime, m: Msg) void {
+/// Data-lane post with bounded backpressure. Returns whether the message was queued; on failure any provider
+/// scratch buffer it carried is returned to the pool here, so a failed enqueue can never leak pool capacity.
+pub fn tryPost(rt: *Runtime, m: Msg) bool {
     var tries: u32 = 0;
     while (!rt.inbox.push(m)) : (tries += 1) {
         if (tries > 200 or !rt.running.load(.acquire)) {
             if (m.scratch) |s| rt.releaseScratch(s);
-            return;
+            return false;
         }
         sync.sleepNs(std.time.ns_per_ms);
     }
+    return true;
+}
+
+pub fn post(rt: *Runtime, m: Msg) void {
+    _ = tryPost(rt, m);
 }
 
 /// Decision thread only: stamps the event with the live (possibly not yet published) tracker identity.
@@ -305,8 +331,9 @@ pub fn emitPartial(rt: *Runtime, text: []const u8) void {
 
 pub fn emitf(rt: *Runtime, kind: EventKind, id: u64, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
-    rt.emit(kind, id, s);
+    var w: std.Io.Writer = .fixed(&buf);
+    w.print(fmt, args) catch {};
+    rt.emit(kind, id, w.buffered());
 }
 
 pub fn feedOne(rt: *Runtime, ev: moonwake.abi.Event) void {
@@ -340,4 +367,12 @@ pub fn setStat(rt: *Runtime, comptime field: []const u8, v: anytype) void {
     rt.stats_mutex.lock();
     @field(rt.stats, field) = v;
     rt.stats_mutex.unlock();
+}
+
+pub fn transcript(rt: *Runtime, text: []const u8) void {
+    const tid = rt.admit();
+    if (tid == 0) return;
+    var m: Msg = .{ .kind = .transcript, .task_id = tid };
+    m.setText(text);
+    if (!rt.postControl(m)) rt.settlePending(tid);
 }

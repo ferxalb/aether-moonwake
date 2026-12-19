@@ -73,9 +73,17 @@ pub const ViewModel = struct {
     placeholder: []const u8 = "Control computer",
     a11y_status: []const u8 = "Ready",
     flash_success: bool = false,
+    /// The snapshot carries a newer revision than the last rendered one (a new task, phase or summary).
+    state_changed: bool = false,
     /// Non-empty when a transition should be announced to VoiceOver.
     announcement: []const u8 = "",
 };
+
+/// Whether the bar must be re-tinted to the base tint now. A running success flash survives re-renders of the same
+/// snapshot (the session ticks far faster than the flash lasts); a new revision or a new base tint ends it.
+pub fn retint(vm: ViewModel, cur_tint: BarTint, flashing: bool, applied_once: bool) bool {
+    return vm.bar_tint != cur_tint or (flashing and vm.state_changed) or !applied_once;
+}
 
 /// Computes exact, non-overlapping control frames inside the bar for the given `show_stop` state.
 pub fn layoutControls(show_stop: bool) ControlFrames {
@@ -129,6 +137,7 @@ pub fn project(snap: *const tl.Snapshot, mic: MicState, visible: bool, prev_rev:
         .corner = corner,
         .mic_visual = mic_vis,
         .esc_stops_task = caps.can_stop,
+        .state_changed = rev_changed,
     };
 
     switch (snap.phase) {
@@ -324,4 +333,24 @@ test "hud model: an older revision never re-announces a transition" {
     try std.testing.expect(project(&s, .{}, true, 0).announcement.len > 0);
     try std.testing.expectEqual(@as(usize, 0), project(&s, .{}, true, s.revision).announcement.len);
     try std.testing.expectEqual(@as(usize, 0), project(&s, .{}, true, s.revision + 5).announcement.len);
+}
+
+test "hud model: a success flash survives re-renders of the same completed snapshot" {
+    var tr: tl.Tracker = .{};
+    const b = tr.beginTask(0, .model, 1, 10, "Open Notes");
+    const working = tr.snapshot(true);
+    _ = tr.finish(b.task_id, .done, 20, "Done");
+    const done = tr.snapshot(true);
+    const first = project(&done, .{}, true, working.revision);
+    try std.testing.expect(first.flash_success);
+    // The next 50 ms tick projects the same revision: no flash request, same base tint, flash keeps running.
+    const again = project(&done, .{}, true, done.revision);
+    try std.testing.expect(!again.flash_success);
+    try std.testing.expect(!retint(again, first.bar_tint, true, true));
+    // A new task (newer revision) ends the flash, as does a new base tint or the first render.
+    _ = tr.beginTask(0, .model, 2, 30, "Next");
+    const next = tr.snapshot(true);
+    try std.testing.expect(retint(project(&next, .{}, true, done.revision), first.bar_tint, true, true));
+    try std.testing.expect(retint(again, .paused, false, true));
+    try std.testing.expect(retint(again, again.bar_tint, false, false));
 }

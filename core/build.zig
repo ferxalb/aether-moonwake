@@ -101,6 +101,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.step("check-linux", "Type-check the Linux runtime's Zig code from any host").dependOn(&check_linux.step);
+    addMacosCheck(b, "check-macos-arm64", .aarch64, optimize, "Type-check macOS ARM64 executable, library, and tests from any host");
+    addMacosCheck(b, "check-macos-x86_64", .x86_64, optimize, "Type-check macOS x86_64 executable, library, and tests from any host");
 
     // runtime (I/O allowed; never part of libmoonwake_core.a): the `moonwake` executable and libmoonwake.a for embedders.
     // Built on macOS (CoreGraphics/Accessibility/ImageIO/Security/AudioToolbox) and Linux (X11/XTest/XDamage/XShape/AT-SPI2).
@@ -125,6 +127,7 @@ pub fn build(b: *std.Build) void {
         if (target.result.os.tag == .macos) {
             const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
             rt_mod.linkSystemLibrary("objc", .{});
+            capi_mod.linkSystemLibrary("objc", .{});
             for ([_][]const u8{ "CoreFoundation", "CoreGraphics", "ApplicationServices", "ImageIO", "Security", "AudioToolbox", "CoreAudio", "ScreenCaptureKit", "CoreMedia", "CoreVideo" }) |fw| {
                 rt_mod.linkFramework(fw, .{});
                 capi_mod.linkFramework(fw, .{});
@@ -215,4 +218,52 @@ fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.R
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step(name, desc).dependOn(&run.step);
+}
+
+fn addMacosCheck(b: *std.Build, step_name: []const u8, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, desc: []const u8) void {
+    const mac_target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .macos });
+    const step = b.step(step_name, desc);
+    const mac_core = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = mac_target,
+        .optimize = optimize,
+    });
+    const targets = [_]struct { suffix: []const u8, src: []const u8, libc: bool }{
+        .{ .suffix = "core", .src = "src/root.zig", .libc = false },
+        .{ .suffix = "exe", .src = "runtime/main.zig", .libc = true },
+        .{ .suffix = "lib", .src = "runtime/capi.zig", .libc = true },
+    };
+    for (targets) |t| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(t.src),
+            .target = mac_target,
+            .optimize = optimize,
+            .link_libc = if (t.libc) true else null,
+            .imports = if (t.libc) &.{.{ .name = "moonwake", .module = mac_core }} else &.{},
+        });
+        const obj = b.addObject(.{ .name = b.fmt("{s}_{s}", .{ step_name, t.suffix }), .root_module = mod });
+        step.dependOn(&obj.step);
+    }
+    const core_test_obj = b.addTest(.{
+        .name = b.fmt("{s}_core_tests", .{step_name}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = mac_target,
+            .optimize = optimize,
+        }),
+        .emit_object = true,
+    });
+    const rt_test_obj = b.addTest(.{
+        .name = b.fmt("{s}_rt_tests", .{step_name}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("runtime/main.zig"),
+            .target = mac_target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "moonwake", .module = mac_core }},
+        }),
+        .emit_object = true,
+    });
+    step.dependOn(&core_test_obj.step);
+    step.dependOn(&rt_test_obj.step);
 }

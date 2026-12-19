@@ -146,6 +146,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             const old_frame: ?Rect = if (e.store.get(ev.u.ax_id.id)) |el| el.frame else null;
             if (e.store.remove(ev.u.ax_id.id, e.seq + 1)) {
                 e.seq += 1;
+                e.self_press.remove(ev.u.ax_id.id);
                 e.ax_change_ver = e.seq;
                 if (e.axCoverOn()) e.impliedDamage(old_frame.?); // area revealed by the removal
                 if (e.classifying()) e.noteClass(e.classifyAx(ev.u.ax_id.id, old_frame.?, false)) else e.noteChange();
@@ -167,6 +168,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             const inp = ev.u.input;
             // Any human input breaks the causal chain from our own presses to what the screen shows next.
             e.self_press.clear();
+            e.ax_fx.valid = false;
             if (!e.session or e.takeover) return .ok;
             // Emergency cancellation always wins immediately, regardless of lane or activity.
             if (inp.flags & abi.UserInputFlag.emergency != 0) {
@@ -257,7 +259,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             } else {
                 e.pushDone(a.p.action_id);
                 e.popAction();
-                e.active_until = e.now + 2 * e.cfg.settle_ns;
+                e.active_until = e.now +| (e.cfg.settle_ns *| 2);
                 if (e.act_len == 0) e.cursor.setIdle(e.gen);
             }
             return .ok;

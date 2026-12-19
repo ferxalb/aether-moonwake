@@ -12,10 +12,27 @@ const c = std.c;
 extern "c" fn getpeereid(fd: c.fd_t, uid: *c.uid_t, gid: *c.gid_t) c_int;
 
 pub fn socketPath(buf: []u8) ?[:0]const u8 {
-    const dir = if (c.getenv("TMPDIR")) |t| std.mem.span(t) else "/tmp";
+    const dir = if (envNonEmpty("TMPDIR")) |t| t else if (envNonEmpty("XDG_RUNTIME_DIR")) |x| x else "/tmp";
     const trimmed = std.mem.trimEnd(u8, dir, "/");
     const p = std.fmt.bufPrint(buf, "{s}/moonwake-{d}.sock\x00", .{ trimmed, c.getuid() }) catch return null;
     return p[0 .. p.len - 1 :0];
+}
+
+fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
+    const v = c.getenv(name) orelse return null;
+    const s = std.mem.span(v);
+    return if (s.len > 0) s else null;
+}
+
+fn setCloexec(fd: c.fd_t) void {
+    const fl = c.fcntl(fd, c.F.GETFD);
+    if (fl >= 0) _ = c.fcntl(fd, c.F.SETFD, fl | c.FD_CLOEXEC);
+}
+
+fn setSockTimeouts(fd: c.fd_t, seconds: i64) void {
+    const tv: c.timeval = .{ .sec = @intCast(seconds), .usec = 0 };
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(c.timeval));
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(c.timeval));
 }
 
 fn sockaddr(path: []const u8) ?c.sockaddr.un {
@@ -32,6 +49,7 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
     var sa = sockaddr(path) orelse return 3;
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return 3;
+    setCloexec(fd);
     defer _ = c.close(fd);
     // A stale socket from a crashed service is replaced; a live one makes bind fail below.
     if (connectTo(path)) |live| {
@@ -49,17 +67,25 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
     }
     defer _ = c.unlink(path);
     io.print(2, "moonwake serve: listening (idle exit after {d}s)\n", .{idle_s});
-    while (true) {
+    const idle_ms: u64 = std.math.mul(u64, idle_s, 1000) catch std.math.maxInt(c_int);
+    const timeout_ms: c_int = @intCast(@min(idle_ms, std.math.maxInt(c_int)));
+    while (rt.running.load(.acquire)) {
         var pfd = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-        const timeout_ms: c_int = @intCast(@min(idle_s * 1000, std.math.maxInt(c_int)));
         const r = c.poll(&pfd, 1, timeout_ms);
         if (r == 0) {
-            if (rt.busy()) continue; // never exit under a running task
-            return 0;
+            if (!rt.busy()) return 0; // never exit under a running task
+            sync.sleepNs(50 * std.time.ns_per_ms); // avoid busy-spinning when idle_s == 0
+            continue;
         }
-        if (r < 0) continue;
+        if (r < 0) {
+            if (c._errno().* == @backingInt(c.E.INTR)) continue;
+            return 1;
+        }
+        if ((pfd[0].revents & (c.POLL.ERR | c.POLL.NVAL)) != 0) return 1;
         const conn = c.accept(fd, null, null);
         if (conn < 0) continue;
+        setCloexec(conn);
+        setSockTimeouts(conn, 10);
         // Only the owning user may connect (the socket mode already restricts this; checked again here).
         if (!peerMatchesUser(conn)) {
             _ = c.close(conn);
@@ -68,6 +94,7 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
         mcp.serveFds(gpa, rt, conn, conn) catch {};
         _ = c.close(conn);
     }
+    return 0;
 }
 
 /// Stops a running service so the next call starts a fresh one (macOS: after permissions were granted, which a
@@ -94,7 +121,7 @@ fn peerMatchesUser(conn: c.fd_t) bool {
         var cred: Ucred = .{ .pid = 0, .uid = 0, .gid = 0 };
         var len: c.socklen_t = @sizeOf(Ucred);
         if (c.getsockopt(conn, c.SOL.SOCKET, c.SO.PEERCRED, std.mem.asBytes(&cred).ptr, &len) != 0) return false;
-        return cred.uid == c.getuid();
+        return len == @sizeOf(Ucred) and cred.uid == c.getuid();
     } else {
         var uid: c.uid_t = 0;
         var gid: c.gid_t = 0;
@@ -106,6 +133,7 @@ fn connectTo(path: []const u8) ?c.fd_t {
     var sa = sockaddr(path) orelse return null;
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return null;
+    setCloexec(fd);
     if (c.connect(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
         _ = c.close(fd);
         return null;

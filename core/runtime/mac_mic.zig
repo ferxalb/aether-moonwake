@@ -51,7 +51,13 @@ pub const Mic = struct {
     level: std.atomic.Value(u32) = .init(0), // last buffer RMS (0..32767)
 
     pub fn init(gpa: std.mem.Allocator, seconds: u32) !Mic {
-        return .{ .ring = try gpa.alloc(u8, 24000 * 2 * seconds) };
+        return .{ .ring = try gpa.alloc(u8, @as(usize, 24000 * 2) * @min(seconds, 60)) };
+    }
+
+    pub fn deinit(m: *Mic, gpa: std.mem.Allocator) void {
+        m.stop();
+        gpa.free(m.ring);
+        m.ring = &.{};
     }
 
     pub fn start(m: *Mic) !void {
@@ -68,6 +74,7 @@ pub const Mic = struct {
         var q: ?cf.AudioQueueRef = null;
         if (cf.AudioQueueNewInput(&fmt, callback, m, null, null, 0, &q) != 0) return error.AudioQueue;
         m.queue = q;
+        errdefer m.stop();
         for (0..4) |_| {
             var b: ?cf.AudioQueueBufferRef = null;
             if (cf.AudioQueueAllocateBuffer(q.?, 2400, &b) != 0) return error.AudioQueue; // 50 ms
@@ -88,11 +95,17 @@ pub const Mic = struct {
         const m: *Mic = @ptrCast(@alignCast(user.?));
         const data = b.data[0..b.size];
         m.write(data);
-        // RMS for local VAD
-        var sum: u64 = 0;
-        const samples = std.mem.bytesAsSlice(i16, data[0 .. data.len & ~@as(usize, 1)]);
-        for (samples) |s| sum += @as(u64, @intCast(@as(i32, s) * @as(i32, s)));
-        if (samples.len > 0) m.level.store(@intFromFloat(@sqrt(@as(f64, @floatFromInt(sum / samples.len)))), .release);
+        // RMS for local VAD (alignment-safe decoding)
+        const count = data.len / 2;
+        if (count > 0) {
+            var sum: u64 = 0;
+            var i: usize = 0;
+            while (i + 1 < data.len) : (i += 2) {
+                const s: i32 = std.mem.readInt(i16, data[i..][0..2], .little);
+                sum += @as(u64, @intCast(s * s));
+            }
+            m.level.store(@intFromFloat(@sqrt(@as(f64, @floatFromInt(sum / count)))), .release);
+        }
         _ = cf.AudioQueueEnqueueBuffer(q, b, 0, null);
     }
 

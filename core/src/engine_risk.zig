@@ -91,7 +91,9 @@ fn visible(el: *const Element) bool {
 }
 
 fn inside(outer: Rect, r: Rect) bool {
-    return r.x >= outer.x and r.y >= outer.y and r.x + r.w <= outer.x + outer.w and r.y + r.h <= outer.y + outer.h;
+    return r.x >= outer.x and r.y >= outer.y and
+        @as(i64, r.x) + r.w <= @as(i64, outer.x) + outer.w and
+        @as(i64, r.y) + r.h <= @as(i64, outer.y) + outer.h;
 }
 
 fn inheritedCats(e: *const Engine, enter: bool, window: ?Rect) u32 {

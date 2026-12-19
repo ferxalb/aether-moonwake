@@ -35,8 +35,8 @@ pub fn describes(e: *const Engine, el: *const elements.Element) bool {
 /// it only records them here, `commitEffects` applies them once when the observation completes (emitted or
 /// suppressed), so re-evaluating the same pending damage (budget waits) never double counts.
 pub const Effects = struct {
-    const Strike = struct { id: u64, frame: Rect, damage: Rect };
-    const Audit = struct { id: u64, frame: Rect };
+    const Strike = struct { id: u64, ver: u64, frame: Rect, damage: Rect, damage_order: u64 };
+    const Audit = struct { id: u64, ver: u64, frame: Rect };
     valid: bool = false,
     gen: u32 = 0,
     /// `self_press.seq` when the damage was evaluated: later presses cannot explain it at commit.
@@ -56,7 +56,8 @@ pub fn commitEffects(e: *Engine) void {
     for (fx.audits[0..fx.n_audits]) |a| {
         const slot = e.store.find(a.id) orelse continue;
         const el = &e.store.elems[slot];
-        if (!std.meta.eql(el.frame, a.frame)) continue;
+        if (el.ver != a.ver or !std.meta.eql(el.frame, a.frame)) continue;
+        if (el.flags & abi.AxFlag.authoritative == 0 or el.flags & abi.AxFlag.secure != 0) continue;
         el.audit_ctr +|= 1;
         if (el.audit_ctr < e.cfg.ax_audit_every) continue;
         el.audit_ctr = 0;
@@ -65,9 +66,10 @@ pub fn commitEffects(e: *Engine) void {
     for (fx.strikes[0..fx.n_strikes]) |s| {
         const slot = e.store.find(s.id) orelse continue;
         const el = &e.store.elems[slot];
-        if (!std.meta.eql(el.frame, s.frame) or struckEl(el)) continue;
+        if (el.ver != s.ver or !std.meta.eql(el.frame, s.frame) or struckEl(el)) continue;
+        if (el.flags & abi.AxFlag.authoritative == 0 or el.flags & abi.AxFlag.secure != 0) continue;
         // The visible effect of our own verified press of this element is not evidence against its AX.
-        if (e.self_press.explainsAsOf(el, s.damage, fx.gen, fx.now, fx.ring_seq)) continue;
+        if (e.self_press.explainsAsOf(el, s.damage, fx.gen, fx.now, fx.ring_seq, s.damage_order)) continue;
         el.strikes += 1;
         if (struckEl(el)) e.stats.ax_strikes += 1;
     }
@@ -168,7 +170,7 @@ pub fn axCoverVerify(e: *Engine) u32 {
                 if (verdict[k] == .by_change and judge[k] == el) break true;
             } else false;
             if (seen) continue; // once per element per window
-            e.ax_fx.audits[e.ax_fx.n_audits] = .{ .id = el.id, .frame = el.frame };
+            e.ax_fx.audits[e.ax_fx.n_audits] = .{ .id = el.id, .ver = el.ver, .frame = el.frame };
             e.ax_fx.n_audits += 1;
             if (el.audit_ctr +| 1 < e.cfg.ax_audit_every) continue;
             for (0..e.n_win) |i| if (verdict[i] == .by_change and judge[i] == el) {
@@ -199,12 +201,16 @@ pub fn axCoverVerify(e: *Engine) u32 {
             if (e.isCosmetic(r)) covered |= b else unexplained |= b;
         }
     }
-    // strike the element that failed to explain the damage (the innermost one), once per window
+    // Strike each element that failed to explain damage at most once per window (prevents instant 3-strike lockout).
     for (0..e.n_win) |i| {
         if (unexplained & (@as(u64, 1) << @intCast(i)) == 0) continue;
         const el = judge[i] orelse continue;
         if (struckEl(el)) continue;
-        e.ax_fx.strikes[e.ax_fx.n_strikes] = .{ .id = el.id, .frame = el.frame, .damage = e.win[i] };
+        const seen = for (e.ax_fx.strikes[0..e.ax_fx.n_strikes]) |prev| {
+            if (prev.id == el.id) break true;
+        } else false;
+        if (seen) continue;
+        e.ax_fx.strikes[e.ax_fx.n_strikes] = .{ .id = el.id, .ver = el.ver, .frame = el.frame, .damage = e.win[i], .damage_order = e.win_order[i] };
         e.ax_fx.n_strikes += 1;
     }
     e.ax_fx.valid = true;
@@ -238,7 +244,10 @@ pub fn noteRect(e: *Engine, r: Rect) void {
         e.win_overflow = true;
         return;
     }
+    e.ax_order +%= 1;
+    if (e.ax_order == 0) e.ax_order = 1;
     e.win[e.n_win] = r;
+    e.win_order[e.n_win] = e.ax_order;
     e.n_win += 1;
 }
 

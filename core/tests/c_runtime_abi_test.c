@@ -1,4 +1,5 @@
 /* C consumer of libmoonwake.a (include/moonwake.h): verifies additive ABI v1 lifecycle layout and behavior. */
+#define _DEFAULT_SOURCE 1
 #include "moonwake.h"
 
 #include <pthread.h>
@@ -6,6 +7,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+/* glibc-only allocator statistics (mallinfo2); the standard headers above define __GLIBC__ when present. */
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
@@ -25,6 +31,12 @@ _Static_assert(offsetof(odr_event_v2, task_id) == 32, "event_v2.task_id");
 _Static_assert(offsetof(odr_event_v2, gen) == 56, "event_v2.gen");
 _Static_assert(offsetof(odr_event_v2, outcome) == 60, "event_v2.outcome");
 _Static_assert(offsetof(odr_event_v2, text) == 64, "event_v2.text");
+_Static_assert(sizeof(odr_options) == 48, "odr_options size");
+_Static_assert(offsetof(odr_options, model) == 24, "odr_options.model");
+_Static_assert(offsetof(odr_options, api_key) == 40, "odr_options.api_key");
+_Static_assert(sizeof(odr_event) == 1048, "odr_event size");
+_Static_assert(offsetof(odr_event, id) == 8, "odr_event.id");
+_Static_assert(offsetof(odr_event, text) == 24, "odr_event.text");
 
 /* Real-time producer for the voice teardown race: pushes until told to stop, whatever the voice state. */
 static volatile int g_push_run = 1;
@@ -46,6 +58,27 @@ int main(void) {
   opts.flags = ODR_OPT_SIMULATE | ODR_OPT_NO_TAKEOVER;
   /* Empty key: no OPENAI_API_KEY or Keychain fallback, so no test ever opens a live provider connection. */
   opts.api_key = "";
+
+  /* Failed creation must release its handle (it holds a copy of the key): oversized strings are rejected with -5. */
+  {
+    char big[400];
+    memset(big, 'k', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    odr_options bad = opts;
+    bad.api_key = big;
+    odr_runtime *none = NULL;
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+    size_t before = mallinfo2().uordblks + mallinfo2().hblkhd; /* heap and mmapped chunks */
+#endif
+#endif
+    for (int i = 0; i < 4000; i++) CHECK(odr_create(&bad, &none) == -5 && none == NULL);
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+    CHECK(mallinfo2().uordblks + mallinfo2().hblkhd - before < 64 * 1024); /* 4000 leaked handles: ~1.8 MB */
+#endif
+#endif
+  }
 
   odr_runtime *rt = NULL;
   CHECK(odr_create(&opts, &rt) == 0 && rt != NULL);

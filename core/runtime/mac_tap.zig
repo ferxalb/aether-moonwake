@@ -34,6 +34,8 @@ pub const Tap = struct {
     life_mu: sync.Mutex = .{},
     last_x: f64 = -1,
     last_y: f64 = -1,
+    arm_seq: std.atomic.Value(u32) = .init(0),
+    seen_arm_seq: u32 = 0,
     /// Diagnostics of the event that last fired `on_input` (which input counted as a takeover): CGEventType,
     /// posting process id (0 = hardware), key code, and the mouse distance from the reference point in points.
     last_type: std.atomic.Value(u32) = .init(0),
@@ -69,6 +71,7 @@ pub const Tap = struct {
             return;
         };
         const src = cf.CFMachPortCreateRunLoopSource(null, port, 0) orelse {
+            cf.CFMachPortInvalidate(port);
             cf.CFRelease(port);
             t.ok.store(2, .release);
             return;
@@ -79,6 +82,7 @@ pub const Tap = struct {
             t.life_mu.lock();
             defer t.life_mu.unlock();
             if (t.shutdown.load(.acquire)) {
+                cf.CFMachPortInvalidate(port);
                 t.ok.store(2, .release);
                 return;
             }
@@ -100,6 +104,8 @@ pub const Tap = struct {
         }
         t.life_mu.lock();
         cf.CGEventTapEnable(port, false);
+        if (t.run_loop) |rl| cf.CFRunLoopRemoveSource(rl, src, cf.kCFRunLoopCommonModes);
+        cf.CFMachPortInvalidate(port);
         t.port = null;
         t.run_loop = null;
         t.life_mu.unlock();
@@ -113,8 +119,15 @@ pub const Tap = struct {
         }
         const mode: Mode = @fromBackingInt(@intCast(t.mode.load(.acquire)));
         if (mode == .off) return e;
+        const aseq = t.arm_seq.load(.acquire);
+        if (aseq != t.seen_arm_seq) {
+            t.seen_arm_seq = aseq;
+            t.last_x = -1;
+            t.last_y = -1;
+        }
         const armed = mode == .running;
         const p = cf.CGEventGetLocation(e);
+        if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y)) return e;
         const tag = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUserData);
         const pid = cf.CGEventGetIntegerValueField(e, cf.kCGEventSourceUnixProcessID);
         if (tag & ~@as(i64, 0xFFFF_FFFF) == moonwake_tag or (t.own_pid != 0 and pid == t.own_pid)) {
@@ -176,8 +189,8 @@ pub const Tap = struct {
         t.last_dist.store(@intFromFloat(@min(dist, 100000)), .release);
         t.last_type.store(ty, .release);
         t.on_input(t.ctx, .{
-            .x = @intFromFloat(@round(p.x)),
-            .y = @intFromFloat(@round(p.y)),
+            .x = @intFromFloat(@round(std.math.clamp(p.x, -1e6, 1e6))),
+            .y = @intFromFloat(@round(std.math.clamp(p.y, -1e6, 1e6))),
             .pid = hit_pid,
             .window_id = hit_win,
             .flags = flags,
@@ -186,7 +199,7 @@ pub const Tap = struct {
     }
 
     pub fn arm(t: *Tap, on: bool) void {
-        t.last_x = -1;
+        _ = t.arm_seq.fetchAdd(1, .acq_rel);
         t.mode.store(@backingInt(if (on) Mode.running else Mode.off), .release);
     }
 

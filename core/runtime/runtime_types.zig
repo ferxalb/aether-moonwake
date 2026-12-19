@@ -136,6 +136,16 @@ pub const Stats = struct {
 
 pub const text_cap = 2048;
 
+/// Window target requested by the decision thread (guarded by `ax_target_mu`). The AX worker copies it into its `Ax`
+/// before a snapshot, so only the worker reads or writes the `Ax` target fields while it runs.
+pub const AxTargetReq = struct {
+    title: [127]u8 = undefined,
+    len: u8 = 0,
+    seq: u32 = 0,
+    /// Last `seq` the AX worker adopted.
+    applied: u32 = 0,
+};
+
 pub const Msg = struct {
     kind: Kind,
     a: u64 = 0,
@@ -179,9 +189,9 @@ pub const Msg = struct {
     };
 
     pub fn setText(m: *Msg, s: []const u8) void {
-        const n = @min(s.len, text_cap);
-        @memcpy(m.text[0..n], s[0..n]);
-        m.len = @intCast(n);
+        const kept = @import("runtime_results.zig").utf8Prefix(s, text_cap);
+        @memcpy(m.text[0..kept.len], kept);
+        m.len = @intCast(kept.len);
     }
     pub fn textSlice(m: *const Msg) []const u8 {
         return m.text[0..m.len];

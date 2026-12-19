@@ -149,12 +149,14 @@ pub const Capturer = struct {
         const w = c.display.model_w;
         const h = c.display.model_h;
         @memset(buf, 0xE0);
-        const bx = (version * 97) % (w - 120);
-        const by = (version * 53) % (h - 60);
-        var y: u32 = by;
-        while (y < by + 60) : (y += 1) {
-            const row = buf[y * c.stride ..][0..c.stride];
-            @memset(row[bx * 4 .. (bx + 120) * 4], 0x30);
+        if (w > 120 and h > 60) {
+            const bx = (version * 97) % (w - 120);
+            const by = (version * 53) % (h - 60);
+            var y: u32 = by;
+            while (y < by + 60) : (y += 1) {
+                const row = buf[y * c.stride ..][0..c.stride];
+                @memset(row[bx * 4 .. (bx + 120) * 4], 0x30);
+            }
         }
         c.have_prev = c.frames > 0;
         c.cur = next;
@@ -261,14 +263,19 @@ pub const Input = struct {
         return .{ .x11 = odl_x11_open(0) };
     }
 
+    pub fn deinit(in: *Input) void {
+        odl_x11_close(in.x11);
+        in.x11 = null;
+    }
+
     pub fn move(in: *const Input, p: Point, _: i64) void {
         noteEcho(p);
-        odl_fg_move(in.x11, @intFromFloat(p.x), @intFromFloat(p.y));
+        odl_fg_move(in.x11, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y));
     }
 
     pub fn click(in: *const Input, p: Point, button: u32, count: u32, _: u32, _: i64) void {
-        noteEcho(p);
-        odl_fg_click(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), button, count);
+        hub_linux.noteClickEcho(p);
+        odl_fg_click(in.x11, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y), button, count);
     }
 
     /// What background input `window_id` can take (core action_ladder.Caps): X11 window-targeted events for every
@@ -279,11 +286,11 @@ pub const Input = struct {
     }
 
     pub fn bgClick(in: *const Input, window_id: u64, p: Point, button: u32, count: u32) bool {
-        return odl_bg_click(in.x11, window_id, @intFromFloat(p.x), @intFromFloat(p.y), button, count) != 0;
+        return odl_bg_click(in.x11, window_id, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y), button, count) != 0;
     }
 
     pub fn bgScroll(in: *const Input, window_id: u64, p: Point, dx: i32, dy: i32) bool {
-        return odl_bg_scroll(in.x11, window_id, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy) != 0;
+        return odl_bg_scroll(in.x11, window_id, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y), dx, dy) != 0;
     }
 
     pub fn bgKey(in: *const Input, window_id: u64, code: u16, mods: u32) bool {
@@ -292,28 +299,48 @@ pub const Input = struct {
         return odl_bg_key(in.x11, window_id, ks, mods) != 0;
     }
 
-    pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8) bool {
+    pub fn bgTypeText(in: *const Input, window_id: u64, text: []const u8, alive: anytype) bool {
         // Refuse the whole text before posting anything: a partially typed string is worse than none.
         if (!textTypeable(text)) return false;
         var ok = true;
+        var prev_cr = false;
         for (text) |ch| {
+            if (!alive.ok()) return false;
+            if (prev_cr and ch == '\n') {
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = (ch == '\r');
             if (odl_bg_key(in.x11, window_id, asciiToKeysym(ch), 0) == 0) ok = false;
         }
         return ok;
     }
 
     pub fn drag(in: *const Input, from: Point, to: Point, _: i64, alive: anytype) bool {
-        noteEcho(from);
-        odl_fg_move(in.x11, @intFromFloat(from.x), @intFromFloat(from.y));
-        if (!alive.ok()) return false;
-        noteEcho(to);
-        odl_fg_move(in.x11, @intFromFloat(to.x), @intFromFloat(to.y));
+        // Button1 is held for the whole drag: every point is recorded as a click echo, so the takeover monitor
+        // attributes the held button to the agent. A plain pointer echo would read the press as human input.
+        hub_linux.noteClickEcho(from);
+        odl_fg_move(in.x11, hub_linux.safeCoord(from.x), hub_linux.safeCoord(from.y));
+        if (!alive.ok()) return false; // Stop or takeover during the move: post no button input at all
+        hub_linux.noteClickEcho(from);
+        hub_linux.odl_fg_button(in.x11, 0, 1);
+        defer hub_linux.odl_fg_button(in.x11, 0, 0);
+        const steps: u32 = 8;
+        var i: u32 = 1;
+        while (i <= steps) : (i += 1) {
+            if (!alive.ok()) return false;
+            const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+            const p: Point = .{ .x = from.x + (to.x - from.x) * t, .y = from.y + (to.y - from.y) * t };
+            hub_linux.noteClickEcho(p);
+            odl_fg_move(in.x11, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y));
+            sync.sleepNs(4 * std.time.ns_per_ms);
+        }
         return true;
     }
 
     pub fn scroll(in: *const Input, p: Point, dx: i32, dy: i32, _: i64) void {
         noteEcho(p);
-        odl_fg_scroll(in.x11, @intFromFloat(p.x), @intFromFloat(p.y), dx, dy);
+        odl_fg_scroll(in.x11, hub_linux.safeCoord(p.x), hub_linux.safeCoord(p.y), dx, dy);
     }
 
     pub fn key(in: *const Input, code: u16, mods: u32, _: i64) void {
@@ -323,12 +350,20 @@ pub const Input = struct {
         odl_fg_key(in.x11, ks, mods);
     }
 
-    pub fn typeText(in: *const Input, text: []const u8, _: i64) void {
+    pub fn typeText(in: *const Input, text: []const u8, _: i64, alive: anytype) bool {
         // Nothing is typed when any character has no keysym; verification then reports the step as unverified.
-        if (!textTypeable(text)) return;
+        if (!textTypeable(text)) return false;
+        var prev_cr = false;
         for (text) |ch| {
+            if (!alive.ok()) return false;
+            if (prev_cr and ch == '\n') {
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = (ch == '\r');
             echo.global.noteKey(sync.now());
             odl_fg_key(in.x11, asciiToKeysym(ch), 0);
         }
+        return true;
     }
 };

@@ -61,6 +61,21 @@ static int upload_frame(odl_x11 *c, Visual *vis, int depth, int alpha, const uin
     return 1;
 }
 
+static void overlay_destroy_locked(odl_x11 *c) {
+    for (uint32_t f = 0; f < ODL_OVERLAY_MAX_FRAMES; f++) {
+        if (c->overlay_pix[f]) XFreePixmap(c->dpy, c->overlay_pix[f]);
+        if (c->overlay_mask[f]) XFreePixmap(c->dpy, c->overlay_mask[f]);
+        c->overlay_pix[f] = 0;
+        c->overlay_mask[f] = 0;
+    }
+    if (c->overlay_win) XDestroyWindow(c->dpy, c->overlay_win);
+    if (c->overlay_cmap) XFreeColormap(c->dpy, c->overlay_cmap);
+    c->overlay_win = 0;
+    c->overlay_cmap = 0;
+    c->overlay_frames = 0;
+    c->overlay_mapped = 0;
+}
+
 /* Create the overlay window and upload `frames` frames of side x side pixels (premultiplied 0xAARRGGBB when
  * `alpha`, else 0xFFRRGGBB) plus one LSB-first bitmap per frame for the window shape. Returns 1 on success;
  * on failure everything is released and no overlay is shown. */
@@ -69,7 +84,8 @@ int odl_overlay_load(odl_x11 *c, const uint32_t *pixels, const uint8_t *masks, u
     if (!c || !c->dpy || !c->overlay_enabled || !c->has_shape || !pixels || !masks) return 0;
     if (side == 0 || side > ODL_OVERLAY_MAX_SIDE || frames == 0 || frames > ODL_OVERLAY_MAX_FRAMES) return 0;
     if (hot < 0 || (uint32_t)hot >= side) return 0;
-    odl_overlay_destroy(c);
+    pthread_mutex_lock(&c->overlay_mu);
+    overlay_destroy_locked(c);
     Visual *vis = DefaultVisual(c->dpy, c->screen);
     int depth = DefaultDepth(c->dpy, c->screen);
     XSetWindowAttributes swa;
@@ -78,46 +94,51 @@ int odl_overlay_load(odl_x11 *c, const uint32_t *pixels, const uint8_t *masks, u
     unsigned long mask = CWOverrideRedirect | CWBackPixel | CWBorderPixel;
     if (alpha) {
         XVisualInfo vi;
-        if (!XMatchVisualInfo(c->dpy, c->screen, 32, TrueColor, &vi)) return 0;
+        if (!XMatchVisualInfo(c->dpy, c->screen, 32, TrueColor, &vi)) { pthread_mutex_unlock(&c->overlay_mu); return 0; }
         vis = vi.visual;
         depth = 32;
         c->overlay_cmap = XCreateColormap(c->dpy, c->root, vis, AllocNone);
         swa.colormap = c->overlay_cmap;
         mask |= CWColormap;
     }
-    if (depth < 15) return 0; /* palette displays cannot show the sprite faithfully */
+    if (depth < 15) { pthread_mutex_unlock(&c->overlay_mu); return 0; } /* palette displays cannot show the sprite faithfully */
     c->overlay_win = XCreateWindow(c->dpy, c->root, -(int)side, -(int)side, side, side, 0, depth, InputOutput,
                                    vis, mask, &swa);
-    if (!c->overlay_win) { odl_overlay_destroy(c); return 0; }
+    if (!c->overlay_win) { overlay_destroy_locked(c); pthread_mutex_unlock(&c->overlay_mu); return 0; }
     XStoreName(c->dpy, c->overlay_win, "moonwake-cursor");
     XShapeCombineRectangles(c->dpy, c->overlay_win, ShapeInput, 0, 0, NULL, 0, ShapeSet, 0);
     size_t mstride = ((size_t)side + 7u) / 8u;
     for (uint32_t f = 0; f < frames; f++) {
         if (!upload_frame(c, vis, depth, alpha, pixels + (size_t)f * side * side, side, &c->overlay_pix[f])) {
-            odl_overlay_destroy(c);
+            overlay_destroy_locked(c);
+            pthread_mutex_unlock(&c->overlay_mu);
             return 0;
         }
         c->overlay_mask[f] = XCreateBitmapFromData(c->dpy, c->overlay_win,
                                                    (const char *)(masks + (size_t)f * mstride * side), side, side);
-        if (!c->overlay_mask[f]) { odl_overlay_destroy(c); return 0; }
+        if (!c->overlay_mask[f]) { overlay_destroy_locked(c); pthread_mutex_unlock(&c->overlay_mu); return 0; }
         c->overlay_frames = f + 1;
     }
     c->overlay_frame = UINT32_MAX;
     c->overlay_hot = hot;
     XFlush(c->dpy);
+    pthread_mutex_unlock(&c->overlay_mu);
     return 1;
 }
 
 /* Show frame `frame` with its hotspot at display point (x, y), or hide the overlay. Moves and restacks in one
  * request, and re-uploads nothing: the server repaints from the frame pixmap on every expose. */
 void odl_overlay_show(odl_x11 *c, int visible, int32_t x, int32_t y, uint32_t frame) {
-    if (!c || !c->dpy || !c->overlay_win || c->overlay_frames == 0) return;
+    if (!c || !c->dpy) return;
+    pthread_mutex_lock(&c->overlay_mu);
+    if (!c->overlay_win || c->overlay_frames == 0) { pthread_mutex_unlock(&c->overlay_mu); return; }
     if (!visible) {
         if (c->overlay_mapped) {
             XUnmapWindow(c->dpy, c->overlay_win);
             c->overlay_mapped = 0;
             XFlush(c->dpy);
         }
+        pthread_mutex_unlock(&c->overlay_mu);
         return;
     }
     if (frame >= c->overlay_frames) frame = 0;
@@ -146,20 +167,12 @@ void odl_overlay_show(odl_x11 *c, int visible, int32_t x, int32_t y, uint32_t fr
         c->overlay_mapped = 1;
     }
     if (dirty) XFlush(c->dpy);
+    pthread_mutex_unlock(&c->overlay_mu);
 }
 
 void odl_overlay_destroy(odl_x11 *c) {
     if (!c || !c->dpy) return;
-    for (uint32_t f = 0; f < ODL_OVERLAY_MAX_FRAMES; f++) {
-        if (c->overlay_pix[f]) XFreePixmap(c->dpy, c->overlay_pix[f]);
-        if (c->overlay_mask[f]) XFreePixmap(c->dpy, c->overlay_mask[f]);
-        c->overlay_pix[f] = 0;
-        c->overlay_mask[f] = 0;
-    }
-    if (c->overlay_win) XDestroyWindow(c->dpy, c->overlay_win);
-    if (c->overlay_cmap) XFreeColormap(c->dpy, c->overlay_cmap);
-    c->overlay_win = 0;
-    c->overlay_cmap = 0;
-    c->overlay_frames = 0;
-    c->overlay_mapped = 0;
+    pthread_mutex_lock(&c->overlay_mu);
+    overlay_destroy_locked(c);
+    pthread_mutex_unlock(&c->overlay_mu);
 }

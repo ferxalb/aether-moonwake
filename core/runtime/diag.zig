@@ -63,6 +63,7 @@ pub fn doctor(gpa: std.mem.Allocator, width: u32, key: bool) u8 {
         io.print(1, "  capture:           FAILED to initialise\nresult: NOT READY\n", .{});
         return 1;
     };
+    defer cap.deinit(gpa);
     const t0 = sync.now();
     cap.capture() catch {
         io.print(1, "  capture:           FAILED\nresult: NOT READY\n", .{});
@@ -70,12 +71,18 @@ pub fn doctor(gpa: std.mem.Allocator, width: u32, key: bool) u8 {
     };
     const t1 = sync.now();
     const jbuf = gpa.alloc(u8, 4 * 1024 * 1024) catch return 1;
+    defer gpa.free(jbuf);
     const j = cap.encode(.jpeg, 0.8, jbuf);
     const t2 = sync.now();
     io.print(1, "  capture+scale:     {d:.1} ms (first frame, includes setup)\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e6});
     io.print(1, "  encode ({s}): {d:.1} ms, {d} KB\n", .{ mac.Capturer.default_mime, @as(f64, @floatFromInt(t2 - t1)) / 1e6, if (j) |x| x.len / 1024 else 0 });
     if (r.ax) {
         var a = mac.Ax.init(gpa, 1024) catch return 1;
+        defer {
+            if (@hasDecl(mac.Ax, "deinit")) a.deinit();
+            if (@hasField(mac.Ax, "tmp")) gpa.free(a.tmp);
+            gpa.free(a.nodes);
+        }
         const t3 = sync.now();
         a.snapshot(400 * std.time.ns_per_ms) catch {};
         const t4 = sync.now();
@@ -85,6 +92,7 @@ pub fn doctor(gpa: std.mem.Allocator, width: u32, key: bool) u8 {
         fn cb(_: ?*anyopaque, _: mac.TapEvent) void {}
     }.cb, .ctx = null };
     tap.start();
+    defer tap.stop();
     io.print(1, "  takeover tap:      {s}\n", .{if (tap.usingTap()) "active" else "unavailable (human takeover detection degraded)"});
     const ready = r.ax and r.screen;
     io.print(1, "result: {s}\n", .{if (ready) "ready for local desktop control" else "NOT READY (see above)"});
@@ -94,17 +102,29 @@ pub fn doctor(gpa: std.mem.Allocator, width: u32, key: bool) u8 {
 pub fn bench(gpa: std.mem.Allocator, width: u32, runs: u32) u8 {
     const d = mac.Display.main(width);
     var cap = mac.Capturer.init(gpa, d) catch return 1;
+    defer cap.deinit(gpa);
     const jbuf = gpa.alloc(u8, 4 * 1024 * 1024) catch return 1;
+    defer gpa.free(jbuf);
     const tiles = ((d.model_w + 15) / 16) * ((d.model_h + 15) / 16);
     const dirty = gpa.alloc(u8, tiles) catch return 1;
+    defer gpa.free(dirty);
     const n = @max(runs, 3);
-    var cap_ns = gpa.alloc(u64, n) catch return 1;
-    var diff_ns = gpa.alloc(u64, n) catch return 1;
-    var enc_ns = gpa.alloc(u64, n) catch return 1;
-    var ax_ns = gpa.alloc(u64, n) catch return 1;
+    const cap_ns = gpa.alloc(u64, n) catch return 1;
+    defer gpa.free(cap_ns);
+    const diff_ns = gpa.alloc(u64, n) catch return 1;
+    defer gpa.free(diff_ns);
+    const enc_ns = gpa.alloc(u64, n) catch return 1;
+    defer gpa.free(enc_ns);
+    const ax_ns = gpa.alloc(u64, n) catch return 1;
+    defer gpa.free(ax_ns);
     var bytes: u64 = 0;
     cap.capture() catch return 1; // warm-up
     var a = mac.Ax.init(gpa, 1024) catch return 1;
+    defer {
+        if (@hasDecl(mac.Ax, "deinit")) a.deinit();
+        if (@hasField(mac.Ax, "tmp")) gpa.free(a.tmp);
+        gpa.free(a.nodes);
+    }
     const ax_ok = mac.Ax.trusted();
     var ax_elems: usize = 0;
     for (0..n) |k| {

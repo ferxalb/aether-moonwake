@@ -69,6 +69,8 @@ const Hud = struct {
 
     audio_step: u32 = audio_steps + 1,
     applied_once: bool = false,
+    flashing: bool = false,
+    anim_until_ns: u64 = 0,
     placed: cf.CGPoint = .{ .x = 0, .y = 0 },
     pin: ?place.Pin = null,
 };
@@ -116,6 +118,7 @@ pub fn show(mode: Mode, has_mic: bool) void {
         const frame = homeFrame();
         hud.placed = frame.origin;
         placeControls(false);
+        if (!glass.reduceMotion()) hud.anim_until_ns = @import("sync.zig").now() + 300 * std.time.ns_per_ms;
         glass.present(hud.win, frame, rise);
         // Reopen with the current base tint, spinner and corner control (all may have changed while hidden).
         glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
@@ -128,11 +131,14 @@ pub fn show(mode: Mode, has_mic: bool) void {
 pub fn hide() void {
     if (!hud.ready or !hud.visible) return;
     hud.visible = false;
+    hud.flashing = false;
     glass.cancelPerform(hud.target, "onRestoreTint:");
     // The cancelled timer would have ended a success flash: restore the base tint now so the bar never reopens green.
     glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
-    const cur = objc.getRect(hud.win, "frame");
-    if (place.dragged(cur.origin, hud.placed)) hud.pin = place.pinOf(cur);
+    if (@import("sync.zig").now() >= hud.anim_until_ns) {
+        const cur = objc.getRect(hud.win, "frame");
+        if (place.dragged(cur.origin, hud.placed)) hud.pin = place.pinOf(cur);
+    }
     glass.dismiss(hud.win, rise);
     syncDroplet(); // the desired state is kept for reopen; nothing animates while hidden
     corner.update(.hidden);
@@ -174,7 +180,8 @@ pub fn applyViewModel(vm: model.ViewModel) void {
     if (vm.flash_success) {
         hud.bar_tint_kind = vm.bar_tint;
         flashSuccess();
-    } else if (vm.bar_tint != hud.bar_tint_kind or !hud.applied_once) {
+    } else if (model.retint(vm, hud.bar_tint_kind, hud.flashing, hud.applied_once)) {
+        hud.flashing = false;
         glass.cancelPerform(hud.target, "onRestoreTint:");
         hud.bar_tint_kind = vm.bar_tint;
         glass.applyTint(hud.bar, hud.bar_tint, tintFor(vm.bar_tint));
@@ -231,10 +238,12 @@ fn flashSuccess() void {
     if (!hud.ready) return;
     if (!hud.visible) {
         // No flash while hidden, but the base tint still changes, so the bar does not reopen with a stale tint.
+        hud.flashing = false;
         glass.cancelPerform(hud.target, "onRestoreTint:");
         glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
         return;
     }
+    hud.flashing = true;
     glass.applyTint(hud.bar, hud.bar_tint, glass.withAlpha(glass.systemColor("systemGreenColor"), 0.30));
     glass.performLater(hud.target, "onRestoreTint:", success_s);
 }
@@ -299,6 +308,7 @@ fn layout(reposition: bool) void {
         frame = .{ .origin = .{ .x = cur.origin.x + (cur.size.width - f.bar_width) * 0.5, .y = cur.origin.y }, .size = .{ .width = f.bar_width, .height = win_h } };
     }
     const animate = !reposition and !glass.reduceMotion();
+    if (animate) hud.anim_until_ns = @import("sync.zig").now() + 300 * std.time.ns_per_ms;
     objc.setWindowFrame(animated(hud.win, animate), frame, true);
     hud.placed = frame.origin;
     placeControls(animate);
@@ -390,6 +400,7 @@ fn onHide(_: Id, _: Id, _: Id) callconv(.c) void {
 }
 
 fn onRestoreTint(_: Id, _: Id, _: Id) callconv(.c) void {
+    hud.flashing = false;
     glass.applyTint(hud.bar, hud.bar_tint, tintFor(hud.bar_tint_kind));
 }
 

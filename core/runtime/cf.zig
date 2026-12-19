@@ -61,6 +61,7 @@ pub extern "c" fn CFRunLoopRunInMode(mode: CFStringRef, seconds: CFTimeInterval,
 pub const kCFRunLoopRunFinished: i32 = 1;
 pub extern "c" fn CFRunLoopStop(rl: CFRunLoopRef) void;
 pub extern "c" fn CFRunLoopAddSource(rl: CFRunLoopRef, src: CFRunLoopSourceRef, mode: CFStringRef) void;
+pub extern "c" fn CFRunLoopRemoveSource(rl: CFRunLoopRef, src: CFRunLoopSourceRef, mode: CFStringRef) void;
 pub extern "c" fn CFMachPortCreateRunLoopSource(alloc: CFAllocatorRef, port: CFMachPortRef, order: CFIndex) ?CFRunLoopSourceRef;
 pub extern "c" fn CFMachPortInvalidate(port: CFMachPortRef) void;
 pub extern "c" fn CFUserNotificationDisplayAlert(timeout: CFTimeInterval, flags: CFOptionFlags, icon: ?*const anyopaque, sound: ?*const anyopaque, loc: ?*const anyopaque, header: CFStringRef, message: CFStringRef, default_btn: ?CFStringRef, alt_btn: ?CFStringRef, other_btn: ?CFStringRef, response: *CFOptionFlags) i32;

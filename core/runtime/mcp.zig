@@ -9,6 +9,7 @@ const io = @import("stdio.zig");
 const json = moonwake.json;
 
 pub const protocol_version = "2025-06-18";
+const too_large = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request too large\"}}\n";
 
 pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime) !void {
     return serveFds(gpa, rt, 0, 1);
@@ -23,19 +24,29 @@ pub fn serveFds(gpa: std.mem.Allocator, rt: *rtm.Runtime, in_fd: std.c.fd_t, out
     const img = try gpa.alloc(u8, 4 * 1024 * 1024);
     defer gpa.free(img);
     var reader = io.LineReader.init(in_fd, line);
+    var last_dropped: u64 = 0;
     while (reader.next()) |msg| {
+        if (reader.dropped > last_dropped) {
+            last_dropped = reader.dropped;
+            if (!io.writeAllStatus(out_fd, too_large)) return; // incomplete reply: end the session
+        }
         if (msg.len == 0) continue;
         var w = json.Writer.init(out);
         handle(rt, msg, &w, img);
         if (w.len > 0) {
             if (!w.ok()) {
+                const req_id = json.get(msg, "id") orelse "null";
                 w.reset();
-                w.raw("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"response too large\"}}");
+                w.raw("{\"jsonrpc\":\"2.0\",\"id\":");
+                w.raw(if (req_id.len <= 128) req_id else "null");
+                w.raw(",\"error\":{\"code\":-32603,\"message\":\"response too large\"}}");
             }
             w.raw("\n");
-            io.writeAll(out_fd, w.slice());
+            // A partly written reply cannot be repaired; writing another would join it on the same line.
+            if (!io.writeAllStatus(out_fd, w.slice())) return;
         }
     }
+    if (reader.dropped > last_dropped) _ = io.writeAllStatus(out_fd, too_large);
 }
 
 pub fn handle(rt: *rtm.Runtime, msg: []const u8, w: *json.Writer, img: []u8) void {

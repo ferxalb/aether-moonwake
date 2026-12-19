@@ -99,10 +99,17 @@ fn loadBundle(client: *Client) Error!void {
 
 /// Send CONNECT and require a 2xx head with nothing after it (the target speaks only after our ClientHello).
 fn tunnel(io: Io, stream: Io.net.Stream, host: []const u8, port: u16, authorization: ?[]const u8) Error!void {
+    const start_ns = Io.Clock.awake.now(io).nanoseconds;
+    const deadline_ns = start_ns + @as(i96, handshake_timeout_s) * std.time.ns_per_s;
     var wbuf: [1024]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
     const w = &sw.interface;
-    w.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{ host, port, host, port }) catch return error.ProxyConnectFailed;
+    const is_v6 = std.mem.indexOfScalar(u8, host, ':') != null;
+    if (is_v6) {
+        w.print("CONNECT [{s}]:{d} HTTP/1.1\r\nHost: [{s}]:{d}\r\n", .{ host, port, host, port }) catch return error.ProxyConnectFailed;
+    } else {
+        w.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{ host, port, host, port }) catch return error.ProxyConnectFailed;
+    }
     if (authorization) |a| w.print("Proxy-Authorization: {s}\r\n", .{a}) catch return error.ProxyConnectFailed;
     w.writeAll("\r\n") catch return error.ProxyConnectFailed;
     w.flush() catch return error.ProxyConnectFailed;
@@ -111,6 +118,7 @@ fn tunnel(io: Io, stream: Io.net.Stream, host: []const u8, port: u16, authorizat
     var sr = stream.reader(io, &rbuf);
     const r = &sr.interface;
     while (true) {
+        if (Io.Clock.awake.now(io).nanoseconds >= deadline_ns) return error.ProxyConnectFailed;
         const got = r.buffered();
         if (std.mem.find(u8, got, "\r\n\r\n")) |end| {
             if (got.len != end + 4) return error.ProxyProtocol;
@@ -124,6 +132,7 @@ fn tunnel(io: Io, stream: Io.net.Stream, host: []const u8, port: u16, authorizat
 fn parseConnectStatus(head: []const u8) Error!void {
     if (head.len < 12 or !std.mem.startsWith(u8, head, "HTTP/1.")) return error.ProxyProtocol;
     if (head[8] != ' ') return error.ProxyProtocol;
+    if (head.len > 12 and head[12] != ' ' and head[12] != '\r') return error.ProxyProtocol;
     const code = std.fmt.parseInt(u16, head[9..12], 10) catch return error.ProxyProtocol;
     if (code < 200 or code > 299) return error.ProxyRefused;
 }
