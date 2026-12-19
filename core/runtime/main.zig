@@ -411,5 +411,5 @@ fn keyCmd(f: *const Flags) u8 {
 test {
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = .{ @import("mac.zig"), @import("mac_float_place.zig"), @import("mac_float_history.zig"), @import("mac_hotkey.zig"), @import("mac_hud_test.zig") };
-    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig"), @import("lifecycle_linearize_test.zig") };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("mac_hud_strings.zig"), @import("mac_hud_activity.zig"), @import("mac_hud_layout.zig"), @import("mac_hud_wave.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig"), @import("lifecycle_linearize_test.zig") };
 }

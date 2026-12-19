@@ -233,6 +233,25 @@ pub fn mainScreenVisibleFrame() cf.CGRect {
     return getRect(screen, "visibleFrame");
 }
 
+/// The visible frame (below the menu bar and notch, above the Dock) of the display that holds the pointer: the display
+/// the user is invoking Moonwake on. Falls back to the main display.
+pub fn pointerScreenVisibleFrame() cf.CGRect {
+    const pt = getPoint(cls("NSEvent"), "mouseLocation");
+    const screens = get(cls("NSScreen"), "screens") orelse return mainScreenVisibleFrame();
+    const count: *const fn (Id, Id) callconv(.c) usize = @ptrCast(&objc_msgSend);
+    const at: *const fn (Id, Id, usize) callconv(.c) Id = @ptrCast(&objc_msgSend);
+    const n = count(screens, sel("count"));
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const s = at(screens, sel("objectAtIndex:"), i) orelse continue;
+        const f = getRect(s, "frame");
+        if (pt.x >= f.origin.x and pt.x < f.origin.x + f.size.width and pt.y >= f.origin.y and pt.y < f.origin.y + f.size.height) {
+            return getRect(s, "visibleFrame");
+        }
+    }
+    return mainScreenVisibleFrame();
+}
+
 pub fn clipboardText(out: []u8) ?[]const u8 {
     const pb = get(cls("NSPasteboard"), "generalPasteboard") orelse return null;
     const read: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc_msgSend);

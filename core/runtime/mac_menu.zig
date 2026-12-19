@@ -44,6 +44,13 @@ pub fn run() u8 {
     }
     objc.set(btn, "setToolTip:", objc.str("AETHER Moonwake"));
 
+    if (comptime @import("builtin").mode == .debug) {
+        // Development-only preview of the floating bar with synthetic state; absent from release builds.
+        if (@import("mac_hud_preview.zig").start()) {
+            objc.invoke(app, "run");
+            return 0;
+        }
+    }
     if (!session.init(syncMenuState)) return 3;
     // Option-Space summons the bar from any app; without it the menu bar item still works.
     const has_hotkey = hotkey.register(session.toggleFloating);

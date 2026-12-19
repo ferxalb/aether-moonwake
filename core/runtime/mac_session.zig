@@ -10,7 +10,9 @@ const objc = @import("mac_objc.zig");
 const prefs = @import("model_preferences.zig");
 const hud = @import("mac_float_hud.zig");
 const model = @import("mac_hud_model.zig");
+const strings = @import("mac_hud_strings.zig");
 const a11y = @import("mac_a11y.zig");
+const events = @import("mac_session_events.zig");
 const settings = @import("mac_settings_panel.zig");
 const Voice = @import("voice.zig").Voice;
 
@@ -26,17 +28,21 @@ const Session = struct {
     has_mic: bool = false,
     timer_target: Id = null,
     timer: Id = null,
-    bubble_hide_ns: u64 = 0,
     on_ui_sync: ?OnUiSync = null,
     pending_launch: bool = false,
     /// Settings changed while a task or an accepted submission was running: recreate the runtime (with the saved
     /// model and reasoning options) as soon as it is idle, never by interrupting that work.
     settings_dirty: bool = false,
     last_rev: u64 = 0,
+    /// A terminal result at or below this revision was dismissed and renders as idle.
+    ack_rev: u64 = 0,
+    /// The confirmation already brought on screen, so hiding the bar does not reopen it in a loop.
+    revealed_confirm: u64 = 0,
+    /// The confirmation being timed and when it first appeared: an unanswered prompt is denied, never left open.
+    timed_confirm: u64 = 0,
+    confirm_since_ns: u64 = 0,
     /// Last accepted submission: the ticker keeps running while it is still queued (not yet a task).
     pending_id: u64 = 0,
-    partial_buf: [256]u8 = @splat(0),
-    partial_len: u16 = 0,
 };
 
 var sess: Session = .{};
@@ -51,6 +57,8 @@ pub fn init(on_ui_sync: ?OnUiSync) bool {
         .on_stop = onStop,
         .on_hide = hideOnly,
         .on_pause_resume = onPauseResume,
+        .on_confirm = onConfirm,
+        .on_dismiss = onDismiss,
     });
     if (!ok) return false;
 
@@ -82,7 +90,7 @@ pub fn startFloating(forced_mode: ?hud.Mode) void {
     }
     if (!ensureRuntime()) {
         hud.show(.prompt, false);
-        hud.applyViewModel(.{ .bar_tint = .failed, .placeholder = "Cannot start runtime", .a11y_status = "Failed", .mic_visual = .unavailable });
+        hud.setNotice(strings.tr(hud.language(), .notice_runtime));
         return;
     }
     sess.has_mic = mac_mic.hasInputDevice();
@@ -114,6 +122,11 @@ pub fn applyChoice(choice: prefs.Choice) void {
 /// kill-switch) and the hotkey, which reopens the bar with its Stop control. The ticker keeps the snapshot and the
 /// Stop menu state current until the task ends.
 pub fn hideOnly() void {
+    // The result was seen: it reopens as idle. A pending confirmation is left to its own timeout, never answered by hiding.
+    if (sess.rt) |rt| {
+        const s = rt.snapshot();
+        if (s.caps.is_terminal and s.revision > sess.ack_rev) sess.ack_rev = s.revision;
+    }
     stopVoice();
     hud.hide();
     if (!tracking()) stopTimer();
@@ -156,7 +169,7 @@ fn ensureRuntime() bool {
         .reasoning_effort = choice.effortOption(),
         .api_key = key,
         .transcribe_model = prefs.voice_model,
-        .confirm = .dialog,
+        .confirm = .ui, // confirmations are answered inside the bar
         .takeover = true,
         .background_first = true,
     }) catch return false;
@@ -172,7 +185,7 @@ fn destroyRuntime() void {
         sess.voice = null;
     }
     sess.voice_on = false;
-    sess.partial_len = 0;
+    events.clearPartial();
     if (sess.rt) |rt| {
         rt.destroy();
         sess.rt = null;
@@ -212,7 +225,7 @@ fn stopVoice() void {
         if (sess.voice_on) v.stop();
         sess.voice_on = false;
     }
-    sess.partial_len = 0;
+    events.clearPartial();
 }
 
 fn startTimer() void {
@@ -243,12 +256,19 @@ fn syncFromRuntime() void {
     const mic: model.MicState = .{
         .has_mic = sess.has_mic,
         .voice_on = sess.voice_on,
-        .partial_text = sess.partial_buf[0..sess.partial_len],
+        .partial_text = events.partial(),
     };
-    const vm = model.project(&snap, mic, hud.isVisible(), sess.last_rev);
+    const ctx: model.Ctx = .{ .lang = hud.language(), .action = hud.currentAction(snap.task_id), .ack_rev = sess.ack_rev };
+    const vm = model.project(&snap, mic, hud.isVisible(), sess.last_rev, ctx);
     if (snap.revision > sess.last_rev) sess.last_rev = snap.revision;
     hud.applyViewModel(vm);
     if (vm.announcement.len > 0) a11y.announce(vm.announcement);
+    denyStaleConfirm(rt, &vm);
+    // A confirmation is needed whether or not the bar is open: show it without taking focus.
+    if (vm.mode == .confirm and !hud.isVisible() and vm.confirm.confirm_id != sess.revealed_confirm) {
+        sess.revealed_confirm = vm.confirm.confirm_id;
+        hud.reveal();
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ callbacks
@@ -276,16 +296,13 @@ fn onSettingsChanged() void {
 fn onSubmit(text: []const u8) void {
     if (!ensureRuntime()) return;
     const rt = sess.rt orelse return;
-    sess.partial_len = 0;
+    events.clearPartial();
     const r = rt.submitWithResult(text, .auto);
     if (r.status == .accepted) {
         sess.pending_id = r.task_id;
         startTimer(); // observe the admission even if the bar is hidden before it is handled
-        hud.showBubble(text, null, null);
-        sess.bubble_hide_ns = 0;
     } else {
-        hud.showBubble("Unable to submit command right now.", null, null);
-        sess.bubble_hide_ns = sync.now() + 3 * std.time.ns_per_s;
+        events.notify(strings.tr(hud.language(), .notice_submit), 3);
     }
     syncFromRuntime();
 }
@@ -300,8 +317,7 @@ fn onToggleMic() void {
             hud.setMode(.voice, true);
         } else {
             hud.setMode(.prompt, false);
-            hud.showBubble("No microphone detected — type your request in the floating bar.", null, null);
-            sess.bubble_hide_ns = sync.now() + 3 * std.time.ns_per_s;
+            events.notify(strings.tr(hud.language(), .notice_no_mic), 4);
         }
     }
     syncFromRuntime();
@@ -316,13 +332,46 @@ fn onStop() void {
     if (sess.rt) |rt| {
         if (rt.snapshot().caps.can_stop) {
             _ = rt.stopWithResult();
-            hud.showBubble("Stopping…", null, null);
-            sess.bubble_hide_ns = sync.now() + 2 * std.time.ns_per_s;
             syncFromRuntime();
             return;
         }
     }
     hideOnly();
+}
+
+/// Denies a confirmation nobody answered within the runtime's confirmation timeout (every prompt has a bound).
+fn denyStaleConfirm(rt: *rtm.Runtime, vm: *const model.ViewModel) void {
+    if (vm.mode != .confirm) {
+        sess.timed_confirm = 0;
+        return;
+    }
+    if (vm.confirm.confirm_id != sess.timed_confirm) {
+        sess.timed_confirm = vm.confirm.confirm_id;
+        sess.confirm_since_ns = sync.now();
+        return;
+    }
+    const limit: u64 = @intFromFloat(std.math.clamp(rt.opts.confirm_timeout_s, 1.0, 3600.0) * @as(f64, std.time.ns_per_s));
+    if (sync.now() -| sess.confirm_since_ns < limit) return;
+    sess.confirm_since_ns = sync.now(); // retry after another interval if the answer was not accepted
+    onConfirm(false, vm.confirm);
+}
+
+/// The user answered the confirmation the bar showed. The runtime validates task, confirmation and action ids and
+/// drops a stale or duplicate answer without effect.
+fn onConfirm(approved: bool, ref: model.ConfirmRef) void {
+    const rt = sess.rt orelse return;
+    const r = switch (ref.kind) {
+        .action => rt.confirmWithResult(ref.task_id, ref.confirm_id, ref.action_id, approved),
+        .safety => rt.safetyAnswerWithResult(ref.task_id, ref.confirm_id, approved),
+        .none => return,
+    };
+    if (r.status == .rejected_queue_full) hud.allowAnswerAgain();
+    syncFromRuntime();
+}
+
+fn onDismiss(rev: u64) void {
+    sess.ack_rev = @max(sess.ack_rev, rev);
+    syncFromRuntime();
 }
 
 fn onPauseResume() void {
@@ -347,7 +396,7 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
     var ev: rtm.Event = undefined;
     var drained: usize = 0;
     while (drained < 16 and rt.nextEvent(0, &ev)) : (drained += 1) {
-        handleEvent(rt, &ev);
+        events.handle(rt, &ev, sess.last_rev);
     }
     // Always sync controls, spinner, tint and capabilities from the authoritative runtime snapshot.
     syncFromRuntime();
@@ -362,60 +411,5 @@ fn onTick(_: Id, _: Id, _: Id) callconv(.c) void {
         return;
     }
 
-    if (sess.bubble_hide_ns != 0 and sync.now() >= sess.bubble_hide_ns) {
-        sess.bubble_hide_ns = 0;
-        hud.hideBubble();
-    }
-}
-
-/// Handles transient narration bubbles and partial transcripts only; never mutates task visual state directly.
-fn handleEvent(rt: *rtm.Runtime, ev: *const rtm.Event) void {
-    const text = ev.textSlice();
-    // Transient diagnostics with no lifecycle transition (e.g. "voice: transcription failed" while idle) are
-    // announced here; transitions are announced by syncFromRuntime from the snapshot, never twice.
-    if ((ev.kind == .warning or ev.kind == .error_) and model.announceDiagnostic(&rt.snapshot(), sess.last_rev, text)) {
-        a11y.announce(text);
-    }
-    if (!hud.isVisible()) return; // no bubbles while hidden
-    const cs = rt.cursorState();
-    const pt: ?struct { x: f64, y: f64 } = if (cs.visible != 0) blk: {
-        const p = rt.display.toPoint(cs.x, cs.y);
-        break :blk .{ .x = p.x, .y = p.y };
-    } else null;
-
-    switch (ev.kind) {
-        .transcript_partial => {
-            const n = model.utf8Prefix(text, sess.partial_buf.len).len;
-            if (n > 0) @memcpy(sess.partial_buf[0..n], text[0..n]);
-            sess.partial_len = @intCast(n);
-        },
-        .transcript => {
-            sess.partial_len = 0;
-            if (text.len > 0) {
-                hud.showBubble(text, null, null);
-                sess.bubble_hide_ns = 0;
-            }
-        },
-        .action, .status, .assistant, .assistant_delta => {
-            if (text.len > 0) {
-                hud.showBubble(text, if (pt) |p| p.x else null, if (pt) |p| p.y else null);
-                sess.bubble_hide_ns = 0;
-            }
-        },
-        .local_result, .takeover, .warning, .error_, .confirm_request => {
-            if (text.len > 0) {
-                hud.showBubble(text, null, null);
-                sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
-            }
-        },
-        .finished => {
-            if (text.len > 0) {
-                hud.showBubble(text, null, null);
-                sess.bubble_hide_ns = sync.now() + 4 * std.time.ns_per_s;
-            } else {
-                hud.hideBubble();
-            }
-        },
-        else => {},
-    }
+    events.expire();
 }

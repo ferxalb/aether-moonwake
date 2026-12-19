@@ -178,24 +178,24 @@ test "regression: UI projection recovers cleanly from local, warning, pause, and
     const b1 = tr.beginTask(0, .local, 1, 10, "help");
     _ = tr.finish(b1.task_id, .done, 20, "help text");
     const s_done = tr.snapshot(true);
-    const vm_done = hud_model.project(&s_done, mic, true, 0);
+    const vm_done = hud_model.project(&s_done, mic, true, 0, .{});
     try std.testing.expect(!vm_done.show_spinner);
     try std.testing.expect(!vm_done.show_stop);
-    try std.testing.expect(vm_done.flash_success);
+    try std.testing.expect(vm_done.success_transition);
     try std.testing.expectEqual(hud_model.MicVisual.listening, vm_done.mic_visual);
 
     const b2 = tr.beginTask(0, .model, 2, 30, "task");
     try std.testing.expect(tr.pause(.user, "Paused."));
     const s_paused = tr.snapshot(true);
-    const vm_paused = hud_model.project(&s_paused, mic, true, s_done.revision);
+    const vm_paused = hud_model.project(&s_paused, mic, true, s_done.revision, .{});
     try std.testing.expect(!vm_paused.show_spinner);
     try std.testing.expect(vm_paused.show_stop);
-    try std.testing.expectEqual(hud_model.CornerKind.resumable, vm_paused.corner);
+    try std.testing.expectEqual(true, vm_paused.show_resume);
 
     _ = tr.finish(b2.task_id, .failed, 40, "error");
     const s_fail = tr.snapshot(true);
-    const vm_fail = hud_model.project(&s_fail, mic, true, s_paused.revision);
+    const vm_fail = hud_model.project(&s_fail, mic, true, s_paused.revision, .{});
     try std.testing.expect(!vm_fail.show_spinner);
     try std.testing.expect(!vm_fail.show_stop);
-    try std.testing.expectEqual(hud_model.BarTint.failed, vm_fail.bar_tint);
+    try std.testing.expectEqual(hud_model.Mode.failed, vm_fail.mode);
 }
