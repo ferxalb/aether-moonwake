@@ -41,7 +41,7 @@ const StepOutcome = Runtime.StepOutcome;
 pub fn setCapture(rt: *Runtime, interval: u64) void {
     rt.cap_mutex.lock();
     rt.cap_interval = interval;
-    rt.cap_cond.signal();
+    rt.cap_cond.broadcast();
     rt.cap_mutex.unlock();
 }
 
@@ -55,7 +55,7 @@ pub fn requestObservation(rt: *Runtime) void {
     rt.cap_mutex.lock();
     rt.cap_obs_req +%= 1;
     rt.cap_obs_op_id = op_id;
-    rt.cap_cond.signal();
+    rt.cap_cond.broadcast();
     rt.cap_mutex.unlock();
 }
 

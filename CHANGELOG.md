@@ -34,6 +34,11 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 - macOS: Escape stops a paused task even while the bar is hidden. The ticker keeps running while an accepted submission is still queued. Diagnostics are announced whatever the snapshot revision. The spinner, base tint and corner control are reconciled on every visibility change, and a success while hidden updates the base tint. The event tap reports itself unavailable instead of spinning when its run-loop source disappears.
 - Tests: the C runtime ABI test no longer reads an ambient key or the Keychain.
 - macOS: Hide only hides the bar; the event tap can be shut down before its run loop is published and releases its port; warnings and errors are announced to VoiceOver again; hiding clears a transient tint; partial transcripts are truncated on a UTF-8 boundary; and the bar's hit test converts the point into its own coordinates.
+- Delivery: result pins are reference-counted and a pinned correction protects its parent task's record, so overlapping waiters and the correction-to-parent handoff cannot lose an outcome. Eviction builds the protected set once and scans the journal once, so it stays linear in the journal size under the event mutex.
+- CLI output: writes from helper threads have a total deadline and are cancelled within one poll slice, so a stalled or trickling output pipe cannot hold up shutdown. A record cut short by that deadline is followed by a line break instead of merging with the next record.
+- C ABI: `odr_create` released nothing when it rejected an oversized key, model or effort string (-5) or when the runtime failed to start (-4); the handle, which holds a copy of the key, leaked. It is now wiped and freed.
+- Runtime: a screenshot or observation request could miss its wakeup when another waiter shared the capture condition variable; wakeups now reach every waiter. The provider-link guard `link_dead` is now set when the link thread exits.
+- Build: `zig build check-macos-arm64` and `check-macos-x86_64` type-check the macOS executable, library and tests from any host. macOS code was compile-checked, not run.
 
 ## [0.0.1.rc-04] — Preview
 

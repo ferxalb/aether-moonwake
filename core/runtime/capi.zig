@@ -66,6 +66,14 @@ export fn odr_abi_version_get() u32 {
     return odr_abi_version;
 }
 
+/// Releases a handle that never reached the caller. `odr_create` returns a status code, so an `errdefer` would
+/// never run; every failure path goes through here. The key buffer is wiped before it is freed.
+fn failCreate(h: *Handle, code: i32) i32 {
+    std.crypto.secureZero(u8, &h.key);
+    gpa.destroy(h);
+    return code;
+}
+
 /// Returns 0 on success.
 export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
     const o = out orelse return -1;
@@ -78,14 +86,13 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
         else => return -3,
     };
     const h = gpa.create(Handle) catch return -3;
-    errdefer gpa.destroy(h);
     h.* = .{ .rt = undefined };
-    var key: ?[]const u8 = copyZ(&h.key, opts.api_key) catch return -5;
+    var key: ?[]const u8 = copyZ(&h.key, opts.api_key) catch return failCreate(h, -5);
     if (key == null) {
         if (std.c.getenv("OPENAI_API_KEY")) |k| key = std.mem.span(k) else key = mac.keychainLoad("openai_api_key", &h.key);
     }
-    const model = (copyZ(&h.model, opts.model) catch return -5) orelse "gpt-6.2-sol";
-    const effort = (copyZ(&h.effort, opts.reasoning_effort) catch return -5) orelse "low";
+    const model = (copyZ(&h.model, opts.model) catch return failCreate(h, -5)) orelse "gpt-6.2-sol";
+    const effort = (copyZ(&h.effort, opts.reasoning_effort) catch return failCreate(h, -5)) orelse "low";
     h.rt = rtm.Runtime.create(gpa, .{
         .model = model,
         .reasoning_effort = effort,
@@ -96,7 +103,7 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
         .simulate = opts.flags & OptFlag.simulate != 0,
         .force_http = opts.flags & OptFlag.force_http != 0,
         .takeover = opts.flags & OptFlag.no_takeover == 0,
-    }) catch return -4;
+    }) catch return failCreate(h, -4);
     o.* = h;
     return 0;
 }

@@ -39,7 +39,7 @@ fn waitWritable(fd: c.fd_t, deadline_ns: u64) bool {
     }
 }
 
-fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) void {
+fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
     if (builtin.os.tag != .linux) return writeChunkedBounded(fd, data, deadline_ns, 512);
     var p: [2]c.fd_t = undefined;
     if (pipe2(&p, o_nonblock_linux | o_cloexec_linux) != 0) return writeChunkedBounded(fd, data, deadline_ns, 512);
@@ -50,7 +50,7 @@ fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) void {
     var off: usize = 0;
     var staged: usize = 0;
     while (off < data.len or staged > 0) {
-        if (!waitWritable(fd, deadline_ns)) return;
+        if (!waitWritable(fd, deadline_ns)) return false;
         if (staged == 0) {
             const take = @min(data.len - off, 4096);
             const wn = c.write(p[1], data.ptr + off, take);
@@ -71,58 +71,74 @@ fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) void {
                 var tmp: [4096]u8 = undefined;
                 if (staged > 0) {
                     const rn = c.read(p[0], &tmp, staged);
-                    if (rn > 0) writeChunkedBounded(fd, tmp[0..@intCast(rn)], deadline_ns, 512);
+                    if (rn > 0 and !writeChunkedBounded(fd, tmp[0..@intCast(rn)], deadline_ns, 512)) return false;
                 }
                 return writeChunkedBounded(fd, data[off..], deadline_ns, 512);
             }
         }
-        return;
+        return false;
     }
+    return true;
 }
 
-fn writeChunkedBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64, chunk: usize) void {
+fn writeChunkedBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64, chunk: usize) bool {
     var off: usize = 0;
     while (off < data.len) {
-        if (!waitWritable(fd, deadline_ns)) return;
+        if (!waitWritable(fd, deadline_ns)) return false;
         const n = c.write(fd, data.ptr + off, @min(data.len - off, chunk));
         if (n <= 0) {
             if (n < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;
-            return;
+            return false;
         }
         off += @intCast(n);
     }
+    return true;
+}
+
+/// Set on a thread after a bounded write dropped part of its data: the next bounded write starts with a newline so
+/// a torn line can never merge with the following record (line-delimited consumers see one bad line, not two).
+threadlocal var torn: bool = false;
+
+/// One bounded attempt: true when every byte was accepted before the deadline.
+fn writeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        if (linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx) == 0 and stx.mask.TYPE) {
+            const kind = stx.mode & linux.S.IFMT;
+            if (kind == linux.S.IFIFO) return writePipeBounded(fd, data, deadline_ns);
+            if (kind == linux.S.IFSOCK) {
+                var off: usize = 0;
+                const flags: u32 = @intCast(c.MSG.DONTWAIT | c.MSG.NOSIGNAL);
+                while (off < data.len) {
+                    if (!waitWritable(fd, deadline_ns)) return false;
+                    const n = c.send(fd, data.ptr + off, data.len - off, flags);
+                    if (n <= 0) {
+                        if (n < 0) {
+                            const err = std.c._errno().*;
+                            if (err == @backingInt(c.E.INTR) or err == @backingInt(c.E.AGAIN)) continue;
+                        }
+                        return false;
+                    }
+                    off += @intCast(n);
+                }
+                return true;
+            }
+        }
+    }
+    return writeChunkedBounded(fd, data, deadline_ns, 512);
 }
 
 pub fn writeAll(fd: c.fd_t, data: []const u8) void {
     if (data.len == 0) return;
     if (write_bound_ms > 0) {
         const deadline_ns = sync.now() +| @as(u64, @intCast(write_bound_ms)) *| std.time.ns_per_ms;
-        if (builtin.os.tag == .linux) {
-            const linux = std.os.linux;
-            var stx = std.mem.zeroes(linux.Statx);
-            if (linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx) == 0 and stx.mask.TYPE) {
-                const kind = stx.mode & linux.S.IFMT;
-                if (kind == linux.S.IFIFO) return writePipeBounded(fd, data, deadline_ns);
-                if (kind == linux.S.IFSOCK) {
-                    var off: usize = 0;
-                    const flags: u32 = @intCast(c.MSG.DONTWAIT | c.MSG.NOSIGNAL);
-                    while (off < data.len) {
-                        if (!waitWritable(fd, deadline_ns)) return;
-                        const n = c.send(fd, data.ptr + off, data.len - off, flags);
-                        if (n <= 0) {
-                            if (n < 0) {
-                                const err = std.c._errno().*;
-                                if (err == @backingInt(c.E.INTR) or err == @backingInt(c.E.AGAIN)) continue;
-                            }
-                            return;
-                        }
-                        off += @intCast(n);
-                    }
-                    return;
-                }
-            }
+        if (torn) {
+            if (!writeBounded(fd, "\n", deadline_ns)) return; // still stalled: stay torn, drop this record too
+            torn = false;
         }
-        return writeChunkedBounded(fd, data, deadline_ns, 512);
+        if (!writeBounded(fd, data, deadline_ns)) torn = true;
+        return;
     }
     var off: usize = 0;
     while (off < data.len) {

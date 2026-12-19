@@ -384,7 +384,7 @@ pub fn queueProposal(rt: *Runtime, p: abi.Propose) void {
         rt.cap_mutex.lock();
         rt.cap_preflight_req +%= 1;
         rt.preflight_seq = rt.cap_preflight_req;
-        rt.cap_cond.signal();
+        rt.cap_cond.broadcast();
         rt.cap_mutex.unlock();
     }
 }

@@ -107,6 +107,7 @@ pub const Link = struct {
 };
 
 pub fn linkLoop(rt: *Runtime) void {
+    defer rt.link_dead.store(true, .release); // the guards in runtime_agent see a link that can no longer take work
     var l: Link = .{ .rt = rt, .ws = net.WebSocket.init(&rt.net, rt.link_bufs[0], rt.link_bufs[1]) };
     l.sse = moonwake.sse.Parser.init(rt.link_bufs[2], rt.link_bufs[3]);
     if (rt.opts.force_http) l.mode = .http;

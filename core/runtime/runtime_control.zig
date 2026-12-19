@@ -281,7 +281,7 @@ pub fn screenshot(rt: *Runtime, out: []u8) ?[]const u8 {
     if (!rt.running.load(.acquire)) return null;
     const want = rt.cap_shot_req +% 1;
     rt.cap_shot_req = want;
-    rt.cap_cond.signal();
+    rt.cap_cond.broadcast();
     const deadline = sync.now() +| 2 * std.time.ns_per_s;
     while (@as(i32, @bitCast(rt.cap_shot_done -% want)) < 0 and rt.running.load(.acquire) and sync.now() < deadline) {
         rt.cap_cond.waitUntil(&rt.cap_mutex, deadline);

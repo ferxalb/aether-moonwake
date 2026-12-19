@@ -101,35 +101,60 @@ pub const Journal = struct {
         return false;
     }
 
+    /// The ids protected from eviction and expiry: every directly pinned id plus the parent of each pinned
+    /// `.admitted` record. Built in one pass over the ring so a caller testing many records pays O(cap) in total.
+    const Protected = struct {
+        ids: [pin_cap * 2]u64 = @splat(0),
+        n: usize = 0,
+
+        fn contains(s: *const Protected, id: u64) bool {
+            if (id == 0) return false;
+            for (s.ids[0..s.n]) |p| if (p == id) return true;
+            return false;
+        }
+    };
+
+    fn protectedSet(j: *const Journal) Protected {
+        var s: Protected = .{};
+        for (j.pins) |p| if (p.id != 0 and p.count > 0) {
+            s.ids[s.n] = p.id;
+            s.n += 1;
+        };
+        if (s.n == 0) return s;
+        const direct = s.n;
+        var i: usize = 0;
+        while (i < j.len) : (i += 1) {
+            const r = &j.recs[(j.head + i) % cap];
+            if (r.kind != .admitted or r.parent == 0) continue;
+            if (!std.mem.containsAtLeastScalar(u64, s.ids[0..direct], r.id, 1)) continue;
+            if (s.contains(r.parent)) continue;
+            s.ids[s.n] = r.parent; // bounded: at most one parent per direct pin
+            s.n += 1;
+        }
+        return s;
+    }
+
     /// True when `id` is directly pinned or is the parent task of a directly pinned correction record.
     /// Transitive pinning makes correction-parent handoff atomic inside `put(.admitted, ...)` without extra slots.
     pub fn pinned(j: *const Journal, id: u64) bool {
-        if (id == 0) return false;
-        if (j.directlyPinned(id)) return true;
-        var i: usize = 0;
-        while (i < j.len) : (i += 1) {
-            const r = &j.recs[(j.head + i) % cap];
-            if (r.kind == .admitted and r.parent == id and j.directlyPinned(r.id)) return true;
-        }
-        return false;
+        return j.protectedSet().contains(id);
     }
 
-    /// Drops an expired unpinned record if any exists, otherwise the oldest unpinned record (the oldest overall
-    /// only if every slot were protected, which `pin_cap * 2 < cap` rules out for depth-1 corrections).
-    fn evictOne(j: *Journal, now: u64) void {
-        var victim: ?usize = null;
+    /// Drops the oldest unprotected record. Ring order is last-update order and writers pass a monotonic clock, so
+    /// an expired unprotected record, if any exists, is always the oldest unprotected one (the oldest overall only if
+    /// every slot were protected, which `pin_cap * 2 < cap` rules out for depth-1 corrections). The protected set is
+    /// built once; the scan then stops at the first victim, so eviction is O(cap) with a small constant.
+    fn evictOne(j: *Journal) void {
+        const prot = j.protectedSet();
+        var victim: usize = 0;
         var i: usize = 0;
         while (i < j.len) : (i += 1) {
-            const r = &j.recs[(j.head + i) % cap];
-            if (j.pinned(r.id)) continue;
-            if (now > r.t_ns and now - r.t_ns > ttl_ns) {
+            if (!prot.contains(j.recs[(j.head + i) % cap].id)) {
                 victim = i;
                 break;
             }
-            if (victim == null) victim = i;
         }
-        const idx = victim orelse 0;
-        var k = idx;
+        var k = victim;
         while (k > 0) : (k -= 1) j.recs[(j.head + k) % cap] = j.recs[(j.head + k - 1) % cap];
         j.head = (j.head + 1) % cap;
         j.len -= 1;
@@ -164,7 +189,7 @@ pub const Journal = struct {
             }
             break :blk &j.recs[(j.head + j.len - 1) % cap];
         } else blk: {
-            if (j.len == cap) j.evictOne(now);
+            if (j.len == cap) j.evictOne();
             const slot = &j.recs[(j.head + j.len) % cap];
             j.len += 1;
             break :blk slot;
@@ -178,7 +203,7 @@ pub const Journal = struct {
     /// Caller holds the event mutex. Copies the record for `id`, if retained.
     pub fn get(j: *Journal, now: u64, id: u64) ?Record {
         const r = j.find(id) orelse return null;
-        if (!j.pinned(id) and now > r.t_ns and now - r.t_ns > ttl_ns) return null; // expired
+        if (now > r.t_ns and now - r.t_ns > ttl_ns and !j.pinned(id)) return null; // expired (pin check only then)
         return r.*;
     }
 };
@@ -276,4 +301,25 @@ test "journal: updating in place moves to tail and eviction drops expired record
     while (id < 10 + cap - 1) : (id += 1) j.put(100 + ttl_ns + 10, id, .finished, 0, 0, 0, "z");
     try std.testing.expect(j.get(100 + ttl_ns + 10, 2) == null); // expired record evicted before updated id 1
     try std.testing.expect(j.get(100 + ttl_ns + 10, 1) != null);
+}
+
+test "journal: eviction under a full ring with pins and correction parents keeps every protected record" {
+    var j: Journal = .{};
+    // Fill the ring with pinned corrections (each protecting its parent) and plain records, then overflow it.
+    var n: u64 = 0;
+    var p: u64 = 1;
+    while (p <= pin_cap) : (p += 1) {
+        j.put(1, 1000 + p, .finished, 0, 0, 0, "parent");
+        j.put(1, 2000 + p, .admitted, 1000 + p, 0, 0, "correction");
+        try std.testing.expect(j.pin(2000 + p));
+    }
+    while (n < 4 * cap) : (n += 1) j.put(1, 5000 + n, .finished, 0, 0, 0, "noise");
+    try std.testing.expectEqual(@as(usize, cap), j.len);
+    p = 1;
+    while (p <= pin_cap) : (p += 1) {
+        try std.testing.expect(j.get(1 + ttl_ns + 1, 2000 + p) != null);
+        try std.testing.expectEqual(@as(u64, 1000 + p), j.get(1 + ttl_ns + 1, 2000 + p).?.parent);
+        try std.testing.expect(j.get(1 + ttl_ns + 1, 1000 + p) != null);
+    }
+    try std.testing.expect(j.evicted > 0);
 }

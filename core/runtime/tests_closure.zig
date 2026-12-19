@@ -233,3 +233,39 @@ test "closure: fault injection on Runtime.create and Voice.create rolls back wit
         try testing.expect(a_ok);
     }
 }
+
+test "closure: a bounded write that dropped part of a record starts the next record on a fresh line" {
+    if (builtin.os.tag != .linux) return;
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer {
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+    }
+    const prev_bound = io.write_bound_ms;
+    const prev_stop = io.write_stop;
+    defer {
+        io.write_bound_ms = prev_bound;
+        io.write_stop = prev_stop;
+    }
+    io.write_stop = null;
+    io.write_bound_ms = 50;
+    var payload: [128 * 1024]u8 = @splat('Z');
+    io.writeAll(fds[1], &payload); // stalls, then drops the rest of the record
+    // Drain everything that was accepted.
+    var sink: [4096]u8 = undefined;
+    while (true) {
+        var p = [_]c.pollfd{.{ .fd = fds[0], .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&p, 1, 0) <= 0) break;
+        if (c.read(fds[0], &sink, sink.len) <= 0) break;
+    }
+    io.writeAll(fds[1], "REC\n");
+    var got: [16]u8 = undefined;
+    const n = c.read(fds[0], &got, got.len);
+    try testing.expect(n > 0);
+    try testing.expectEqualStrings("\nREC\n", got[0..@intCast(n)]);
+    // The torn mark is cleared: the following record carries no extra newline.
+    io.writeAll(fds[1], "NEXT\n");
+    const m = c.read(fds[0], &got, got.len);
+    try testing.expectEqualStrings("NEXT\n", got[0..@intCast(m)]);
+}

@@ -1,5 +1,8 @@
 /* C consumer of libmoonwake.a (include/moonwake.h): verifies additive ABI v1 lifecycle layout and behavior. */
+#define _DEFAULT_SOURCE 1
 #include "moonwake.h"
+
+#include <malloc.h>
 
 #include <pthread.h>
 #include <stddef.h>
@@ -52,6 +55,27 @@ int main(void) {
   opts.flags = ODR_OPT_SIMULATE | ODR_OPT_NO_TAKEOVER;
   /* Empty key: no OPENAI_API_KEY or Keychain fallback, so no test ever opens a live provider connection. */
   opts.api_key = "";
+
+  /* Failed creation must release its handle (it holds a copy of the key): oversized strings are rejected with -5. */
+  {
+    char big[400];
+    memset(big, 'k', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    odr_options bad = opts;
+    bad.api_key = big;
+    odr_runtime *none = NULL;
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+    size_t before = mallinfo2().uordblks;
+#endif
+#endif
+    for (int i = 0; i < 4000; i++) CHECK(odr_create(&bad, &none) == -5 && none == NULL);
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+    CHECK(mallinfo2().uordblks - before < 64 * 1024); /* 4000 leaked handles would be ~1.8 MB */
+#endif
+#endif
+  }
 
   odr_runtime *rt = NULL;
   CHECK(odr_create(&opts, &rt) == 0 && rt != NULL);
