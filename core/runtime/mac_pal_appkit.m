@@ -17,6 +17,16 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
+/* Liquid Glass symbols (NSGlassEffectView, NSBezelStyleGlass, NSButton.borderShape) ship together in the
+ * macOS 26 SDK. Detect the SDK by header presence: `__MAC_OS_X_VERSION_MAX_ALLOWED` and `__MAC_26_0` come
+ * from the toolchain's bundled libc headers and do not reflect the framework headers in use. `@available`
+ * still guards the runtime OS version. */
+#if __has_include(<AppKit/NSGlassEffectView.h>)
+#define MW_SDK_HAS_LIQUID_GLASS 1
+#else
+#define MW_SDK_HAS_LIQUID_GLASS 0
+#endif
+
 static void *mw_autorelease_out(id obj) {
     if (obj == nil) {
         return NULL;
@@ -200,7 +210,7 @@ bool mw_glass_make(double x, double y, double w, double h, double radius, void *
     if (out_root == NULL || out_content == NULL) {
         return false;
     }
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#if MW_SDK_HAS_LIQUID_GLASS
     if (@available(macOS 26.0, *)) {
         Class glass_cls = objc_getClass("NSGlassEffectView");
         Class view_cls = objc_getClass("NSView");
@@ -239,7 +249,7 @@ void mw_glass_style_button(void *button, bool prominent) {
         return;
     }
     NSButton *btn = (__bridge NSButton *)button;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#if MW_SDK_HAS_LIQUID_GLASS
     if (@available(macOS 26.0, *)) {
         if (mw_glass_class_available() && [btn respondsToSelector:@selector(setBorderShape:)]) {
             btn.bezelStyle = NSBezelStyleGlass;
@@ -369,7 +379,7 @@ const char *mw_encode_do_command(void) {
 }
 
 intptr_t mw_const_ns_bezel_glass(void) {
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#if MW_SDK_HAS_LIQUID_GLASS
     if (@available(macOS 26.0, *)) {
         return (intptr_t)NSBezelStyleGlass;
     }
@@ -378,7 +388,7 @@ intptr_t mw_const_ns_bezel_glass(void) {
 }
 
 intptr_t mw_const_ns_border_capsule(void) {
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#if MW_SDK_HAS_LIQUID_GLASS
     if (@available(macOS 26.0, *)) {
         return (intptr_t)NSControlBorderShapeCapsule;
     }
@@ -387,7 +397,7 @@ intptr_t mw_const_ns_border_capsule(void) {
 }
 
 intptr_t mw_const_ns_glass_style_regular(void) {
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#if MW_SDK_HAS_LIQUID_GLASS
     if (@available(macOS 26.0, *)) {
         return (intptr_t)NSGlassEffectViewStyleRegular;
     }
