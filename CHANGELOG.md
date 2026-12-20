@@ -14,6 +14,8 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 - Authoritative, platform-independent task lifecycle (`core/src/task_lifecycle.zig`) with correlated task, child-operation and confirmation identities, monotonic state revisions, capability derivation and a single-terminal-outcome guarantee (`done`, `unverified`, `failed`, `stopped`).
 - Dual-lane priority inbox (`PriorityInbox`) protecting critical control transitions (`stop`, `pause`, `resume`, confirmations, takeover, submit) against data/frame queue saturation, plus coherent thread-safe runtime snapshots and explicit admission results.
 - Additive C ABI 1 runtime extensions (`odr_snapshot`, `odr_submit_v2`, `odr_pause`, `odr_resume_v2`, `odr_stop_v2`, `odr_confirm_v2`, `odr_safety_answer_v2`, `odr_next_event_v2`) and lifecycle status fields in `moonwake_status`.
+- Semantic verification for procedure replay (`core/src/verify.zig`): evidence is captured before each step and compared with fresh observations bound to the step's window, control identity and cancellation generation. Typed values are accepted only on exact equality (hash of the full value plus the stored prefix), and outcomes distinguish verified, pending, unverified, failed and stopped.
+- Bounded local recovery (`core/src/recovery.zig`, `core/runtime/runtime_desk_replay.zig`): observation retries, target re-resolution and, only when safe, action repeats, each with a fixed budget, deterministic backoff, monotonic deadlines and cancellation checks at every boundary. An unexpected dialog stops the run. `Procedure.unverified` counts runs that ended without proof; `proc info` and `stats` report it.
 
 ### Changed
 
@@ -22,6 +24,10 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 - The macOS floating HUD now renders exclusively from the runtime's authoritative snapshot and capabilities (`mac_hud_model.zig`), separating microphone state, transient notifications and terminal outcomes.
 
 ### Fixed
+- Procedure replay no longer reports success without evidence. A step with no recorded expectation was accepted as met; `window_changed` was satisfied by any window; `value_changed` by any metadata update of the element; `value_is_param` by a matching prefix or an extra suffix; `title_changed` by a different window that reused the slot; `appears` and `gone` by states that already held. Each now needs a fresh transition on the bound identity, and the weaker cases end `unverified`.
+- A successful replay no longer promotes an imported procedure to trusted unless the run was human-approved and every step had strong evidence. An unverified run is neither a success nor a failure of the procedure and never invalidates it.
+- A replayed action whose acknowledgement was lost is no longer repeated unless repeating it is safe, and a refused confirmation or a stale generation ends recovery at once.
+- `act set <field> = <text>` reports `Unverified` when the field does not hold exactly the requested text, instead of `Done.` on any observed change. `proc run` results beginning with `unverified` are MCP error results and settle the task as `unverified`.
 
 - A teardown hang in the runtime: the capture worker could pass its loop test just before `destroy` cleared `running` and then wait on its condition without seeing the broadcast, so `destroy` joined it forever (seen in about one ReleaseSafe test run in four). The flag is now re-checked under the capture mutex.
 - Automatic local commands and procedures no longer leave tasks orphaned without a terminal `finished` outcome, and escalation preserves the parent task identity.

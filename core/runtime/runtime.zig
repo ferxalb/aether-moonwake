@@ -367,6 +367,7 @@ pub const Runtime = struct {
     pub const deskFeedAx = observe.deskFeedAx;
     pub const deskFrame = observe.deskFrame;
     pub const deskRefresh = observe.deskRefresh;
+    pub const deskRefreshGen = observe.deskRefreshGen;
     pub const deskSetTarget = observe.deskSetTarget;
     pub const kickMonitor = observe.kickMonitor;
     pub const lastAxIndex = observe.lastAxIndex;

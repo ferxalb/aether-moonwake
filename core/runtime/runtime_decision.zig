@@ -286,7 +286,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
                 if (m.gen != cur_gen or !rt.tracker.matchesOp(m.task_id, m.op_id, m.gen)) return;
                 rt.proc_active = false;
                 const txt = m.textSlice();
-                const outcome: tl.TerminalOutcome = if (m.flag) .done else if (std.mem.eql(u8, txt, "stopped")) .stopped else .failed;
+                const outcome: tl.TerminalOutcome = if (m.flag) .done else if (std.mem.eql(u8, txt, "stopped")) .stopped else if (std.mem.startsWith(u8, txt, "unverified")) .unverified else .failed;
                 rt.emit(.local_result, if (m.flag) 0 else 1, txt);
                 _ = rt.finishTracked(m.task_id, outcome, txt);
             } else {

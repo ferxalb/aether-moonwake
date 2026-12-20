@@ -340,6 +340,7 @@ pub const Ax = struct {
             Role.text_field, Role.text_area, Role.slider, Role.spin_button => if (copyAttr(e, "AXValue")) |v| {
                 defer cf.CFRelease(v);
                 nd.value_len = @intCast(valueText(v, &nd.value).len);
+                if (nd.value_len + 1 >= nd.value.len) nd.flags |= AxFlag.value_truncated; // a prefix at most: never proof of the whole value
             },
             Role.checkbox, Role.radio => if (copyAttr(e, "AXValue")) |v| {
                 defer cf.CFRelease(v);

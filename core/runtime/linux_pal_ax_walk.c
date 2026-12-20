@@ -80,6 +80,11 @@ static uint32_t state_flags(AtspiAccessible *node) {
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
         if (atspi_state_set_contains(ss, map[i].state)) flags |= map[i].flag;
     }
+    /* GTK4 reports a toggle button's on/off state as PRESSED, not CHECKED. Without it the state change is invisible to
+     * verification. Only toggle buttons are mapped: a plain button is PRESSED only while the pointer holds it down. */
+    if (!(flags & ODL_AX_CHECKED) && atspi_state_set_contains(ss, ATSPI_STATE_PRESSED) &&
+        atspi_accessible_get_role(node, NULL) == ATSPI_ROLE_TOGGLE_BUTTON)
+        flags |= ODL_AX_CHECKED;
     g_object_unref(ss);
     return flags;
 }
@@ -111,6 +116,9 @@ static void read_value(AtspiAccessible *node, odl_ax_node *nd) {
         gchar *val = atspi_text_get_text(txt, 0, cc > ODL_AX_VALUE_CHARS ? ODL_AX_VALUE_CHARS : cc, &err);
         if (err) { g_error_free(err); err = NULL; }
         if (val) {
+            /* Only a prefix reaches the core when the text is longer than the field capacity: say so, so that a hash of
+             * the prefix is never mistaken for proof of the whole value. */
+            if (cc > ODL_AX_VALUE_CHARS || strlen(val) >= sizeof(nd->value) - 1) nd->flags |= ODL_AX_VALUE_TRUNC;
             odl_copy_trunc(nd->value, &nd->value_len, sizeof(nd->value), val);
             g_free(val);
         }

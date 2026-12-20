@@ -249,12 +249,19 @@ pub fn kickMonitor(rt: *Runtime) void {
 
 /// Ask the AX worker for a fresh snapshot and wait (bounded) until the map has absorbed it.
 pub fn deskRefresh(rt: *Runtime, timeout_ms: u32) bool {
+    return deskRefreshGen(rt, timeout_ms, null);
+}
+
+/// Like `deskRefresh`, but returns false at once when the cancellation generation is no longer `expected_gen`, so a Stop
+/// or takeover is never delayed by a pending refresh.
+pub fn deskRefreshGen(rt: *Runtime, timeout_ms: u32, expected_gen: ?u32) bool {
     rt.kickMonitor();
     const want = rt.ax_req_seq.fetchAdd(1, .acq_rel) + 1;
     if (!rt.ax_q.push(.snapshot)) return false;
     const t0 = sync.now();
     while (rt.ax_applied.load(.acquire) < want) {
         if (!rt.running.load(.acquire)) return false;
+        if (expected_gen) |g| if (moonwake.moonwake_current_gen(rt.engine) != g) return false;
         if (sync.now() -| t0 > @as(u64, timeout_ms) *| std.time.ns_per_ms) return false;
         sync.sleepNs(2 * std.time.ns_per_ms);
     }

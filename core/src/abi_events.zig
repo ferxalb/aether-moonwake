@@ -67,6 +67,8 @@ pub const AxFlag = struct {
     pub const focusable: u32 = 1 << 10;
     pub const modal: u32 = 1 << 11;
     pub const offscreen: u32 = 1 << 12;
+    /// The platform delivered only a prefix of the value: its hash covers that prefix, never the whole value.
+    pub const value_truncated: u32 = 1 << 13;
 };
 
 pub const AxUpsert = extern struct {

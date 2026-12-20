@@ -5,6 +5,7 @@ const std = @import("std");
 const moonwake = @import("moonwake");
 const rtm = @import("runtime.zig");
 const sync = @import("sync.zig");
+const jobs = @import("runtime_jobs.zig");
 
 const Runtime = rtm.Runtime;
 const Event = rtm.Event;
@@ -167,6 +168,31 @@ test "race: a stale desk result never settles a newer step" {
     rt.publishDeskResult(m.op_id, .not_executed);
     th.join();
     try std.testing.expectEqual(Runtime.StepOutcome.not_executed, out);
+}
+
+test "race: retryable and declined desk results stay distinct and settle only their own step" {
+    const rt = try manual(null, .ui);
+    defer rt.destroy();
+    const g = moonwake.moonwake_current_gen(rt.engine);
+    const Caller = struct {
+        fn run(r: *Runtime, gen: u32, out: *Runtime.StepOutcome) void {
+            out.* = r.deskStepWithGen(.key, 0, "", "", 36, false, gen);
+        }
+    };
+    const expect = [_]struct { posted: jobs.DeskOutcome, want: Runtime.StepOutcome }{
+        .{ .posted = .retryable, .want = .retryable },
+        .{ .posted = .declined, .want = .declined },
+        .{ .posted = .unverified, .want = .unverified },
+    };
+    for (expect) |c| {
+        var out: Runtime.StepOutcome = .done;
+        const th = try std.Thread.spawn(.{}, Caller.run, .{ rt, g, &out });
+        try waitData(rt);
+        const m = rt.inbox.tryPop().?;
+        rt.publishDeskResult(m.op_id, c.posted);
+        th.join();
+        try std.testing.expectEqual(c.want, out);
+    }
 }
 
 test "race: a stop whose message was lost stops only tasks admitted before it" {

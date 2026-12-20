@@ -127,7 +127,8 @@ enum {
     ODL_AX_EDITABLE = 1u << 8,
     ODL_AX_HAS_ACTION = 1u << 9,
     ODL_AX_FOCUSABLE = 1u << 10,
-    ODL_AX_MODAL = 1u << 11
+    ODL_AX_MODAL = 1u << 11,
+    ODL_AX_VALUE_TRUNC = 1u << 13
 };
 
 /* Event class bits reported by odl_ax_pump_events. */

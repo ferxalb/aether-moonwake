@@ -162,6 +162,10 @@ pub fn finishLocalOutcome(rt: *Runtime, outcome: moonwake.task_lifecycle.Termina
     const desk_req = rt.local.desk_req;
     const ok = outcome == .done;
     const unverified = outcome == .unverified or rt.local.unverified;
+    const transient = rt.local.transient;
+    const declined = rt.local.declined;
+    rt.local.transient = false;
+    rt.local.declined = false;
     rt.local.active = false;
     rt.local.from_task = false;
     rt.local.desk_internal = false;
@@ -171,7 +175,7 @@ pub fn finishLocalOutcome(rt: *Runtime, outcome: moonwake.task_lifecycle.Termina
     if (desk_internal) {
         if (rt.desk_confirm.confirm_id != 0) rt.setDeskConfirm(.{});
         rt.releaseDeskOwner(desk_req);
-        publishDeskResult(rt, desk_req, if (ok) .done else if (unverified) .unverified else .not_executed);
+        publishDeskResult(rt, desk_req, if (ok) .done else if (unverified) .unverified else if (declined) .declined else if (transient) .retryable else .not_executed);
     } else {
         rt.emit(.local_result, if (ok) 0 else 1, text);
         _ = rt.finishTracked(tid, outcome, text);
@@ -333,5 +337,5 @@ pub fn resolveLocal(rt: *Runtime) void {
 /// stale or superseded step can never settle a newer call.
 pub fn publishDeskResult(rt: *Runtime, req: u64, outcome: jobs.DeskOutcome) void {
     if (req == 0) return;
-    rt.desk_result.store((req << 2) | @as(u64, @backingInt(outcome)), .release);
+    rt.desk_result.store((req << 3) | @as(u64, @backingInt(outcome)), .release);
 }

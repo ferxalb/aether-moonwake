@@ -66,6 +66,7 @@ pub const AxFlag = struct {
     pub const editable: u32 = 1 << 8;
     pub const has_action: u32 = 1 << 9;
     pub const modal: u32 = 1 << 11;
+    pub const value_truncated: u32 = 1 << 13;
 };
 
 pub const max_ax_wins = 8;
