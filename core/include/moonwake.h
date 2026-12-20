@@ -45,7 +45,7 @@ typedef struct odr_options {
     uint32_t confirm_mode;
     uint32_t flags;
     uint32_t max_steps; /* 0 = 60 */
-    uint32_t _pad;
+    uint32_t context_window_k; /* model context window in 1024-token units; 0 = not declared (a default is assumed) */
     const char *ODR_NULLABLE model;            /* NUL-terminated; NULL = default */
     const char *ODR_NULLABLE reasoning_effort; /* "none" | "low" | "medium" | "high"; NULL = "low" */
     const char *ODR_NULLABLE api_key;          /* NULL = OPENAI_API_KEY, then the Keychain */

@@ -4,6 +4,7 @@
 const std = @import("std");
 const provider = @import("provider.zig");
 const openai = @import("openai.zig");
+const json = @import("json.zig");
 const budget = @import("ctx_budget.zig");
 const compact = @import("ctx_compact.zig");
 const hub_agent = @import("agent.zig");
@@ -24,6 +25,8 @@ pub const Plan = struct {
     raw: u32 = 0,
     base: u32 = 0,
     img: u32 = 0,
+    /// The last serialized request is within capacity even by the byte bound (see `verifySerialized`).
+    guaranteed: bool = false,
 };
 
 pub const Verdict = enum(u8) { ok, rotated, capacity };
@@ -52,7 +55,7 @@ pub fn dropRemote(a: *Agent) void {
     a.head_len = 0;
     a.pending_call_len = 0;
     a.remote = .{};
-    a.ctx.remote_rev = 0;
+    a.ctx.forgetRemote();
 }
 
 fn fault(a: *Agent, msg: []const u8) Verdict {
@@ -67,12 +70,17 @@ fn fault(a: *Agent, msg: []const u8) Verdict {
 pub fn admit(a: *Agent, o: Admit) Verdict {
     const l = a.cfg.limits;
     const th = a.cfg.thresholds;
+    if (!l.declared and !a.window_noted) {
+        a.window_noted = true;
+        var nb: [128]u8 = undefined;
+        a.pushNote(.status, std.fmt.bufPrint(&nb, "Model context window not configured; assuming {d} tokens.", .{l.context_window}) catch "");
+    }
     const cap = budget.capacity(l) catch return fault(a, "Stopped: the context limits are invalid.");
     const ref = budget.reference(l, cap);
     const target = budget.targetTokens(ref, th);
     const cal = a.calib;
-    const map_est: u32 = @intCast(@min((o.map_bytes + 1) / 2, std.math.maxInt(u32)));
-    var raw_tr = budget.estimate(a.notes[0..a.notes_len]) +| a.n_acked * 64;
+    const map_est: u32 = @intCast(@min((o.map_bytes +| 1) / 2, std.math.maxInt(u32)));
+    var raw_tr = budget.estimate(a.notes[0..a.notes_len]) +| @as(u32, a.n_acked) * 64;
     for (0..a.n_fn) |i| raw_tr +|= budget.estimate(a.fn_out[i][0..a.fn_out_len[i]]) + 16;
     const raw_fixed = budget.estimate(o.instructions) +| (if (o.local_tools) tools_tokens else 0) +| map_est;
     const img: u32 = if (o.image_bytes > 0) l.image_tokens else 0;
@@ -89,7 +97,8 @@ pub fn admit(a: *Agent, o: Admit) Verdict {
     a.plan = .{ .admitted = true, .hist_tokens = hist_budget, .img = img };
     var verdict: Verdict = .ok;
     if (a.head_len > 0 and o.transport == .websocket) {
-        const delta = a.ctx.unsentTokens() +| transient +| img +| over +| cal.apply(map_est);
+        // a chained request still resends the instructions, tool schemas and the map: they are new input on every turn
+        const delta = a.ctx.unsentTokens() +| transient +| fixed;
         const remote_need: u32 = switch (a.remote.kind) {
             .exact => a.remote.tokens +| delta,
             .estimated => cal.apply(a.remote.tokens) +| delta,
@@ -105,7 +114,7 @@ pub fn admit(a: *Agent, o: Admit) Verdict {
         }
         if (verdict == .ok) {
             a.plan.base = a.remote.tokens;
-            a.plan.raw = raw_tr +| map_est +| a.ctx.unsentTokens();
+            a.plan.raw = raw_tr +| raw_fixed +| a.ctx.unsentTokens();
             return .ok;
         }
     }
@@ -172,4 +181,23 @@ pub fn recordCall(a: *Agent, f: *const provider.FunctionCall) u32 {
         n += 1 + f.args_len;
     }
     return a.ctx.add(.tool_call, .local, a.gen, 0, buf[0..n]) catch 0;
+}
+
+/// Checks the request `writeRequest` actually serialized (map, tools, images, overhead and the chained remote
+/// size included) against the input capacity. Returns false when it does not fit; the caller must not send it.
+/// Two bounds, kept apart: the calibrated estimate decides, and `plan.guaranteed` records whether even the byte
+/// bound (hypothesis: at most one token per serialized byte, exact usage for the remote) fits.
+pub fn verifySerialized(a: *Agent, w: *const json.Writer) bool {
+    const l = a.cfg.limits;
+    const cap = budget.capacity(l) catch return false;
+    const over = l.request_overhead +| l.caps.replay_tokens;
+    const text_end = if (w.opaque_len > 0) w.opaque_start else w.len;
+    const tail = w.buf[text_end + w.opaque_len .. w.len];
+    const text = w.buf[0..text_end];
+    const base = if (a.head_len > 0) a.plan.base else 0;
+    const exact_base = a.remote.kind == .exact or base == 0;
+    const est = base +| a.calib.apply(budget.estimate(text) +| budget.estimate(tail)) +| a.plan.img +| over;
+    const bound = base +| @as(u32, @intCast(@min(text.len + tail.len, std.math.maxInt(u32)))) +| a.plan.img +| over;
+    a.plan.guaranteed = exact_base and bound <= cap;
+    return est <= cap;
 }

@@ -35,6 +35,10 @@ pub const Options = struct {
     confirm: ConfirmMode = .dialog,
     confirm_timeout_s: f64 = 30,
     max_steps: u32 = 60,
+    /// Model limits in tokens (0 = not declared: a built-in default is assumed and each task says so).
+    context_window: u32 = 0,
+    max_input_tokens: u32 = 0,
+    max_output_tokens: u32 = 0,
     /// minimum quiet time before an observation is taken
     settle_ns: u64 = 150 * std.time.ns_per_ms,
     /// upper bound on waiting for the screen to settle

@@ -37,6 +37,11 @@ pub const RequestOptions = struct {
 /// Bytes of the stack buffer holding the rebuilt (or delta) context plus the transient tail.
 const intro_cap = 40 * 1024;
 const tail_cap = notes_cap + max_fn * (512 + 96) + provider.max_safety * 300 + 512;
+comptime {
+    // The rebuilt mandatory text (protected quota including per-record rendering) plus its fixed headers must fit the
+    // compile part of the buffer, so protected state that is stored can always be dispatched.
+    std.debug.assert(context.mandatory_cap + 1024 <= intro_cap - tail_cap);
+}
 
 /// Writes the request for the current `send` command into `w`. Admission runs here when the host did not run it
 /// before building the desktop map. A capacity fault marks the writer failed: nothing is dispatched.
@@ -145,6 +150,11 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
         .max_output_tokens = a.cfg.limits.reserved_output,
         .inputs = inputs[0..n],
     });
+    if (w.ok() and !a.verifySerialized(w)) {
+        a.cap_fault = true;
+        a.pushNote(.warning, "Stopped: the serialized request exceeds the model's input capacity.");
+        w.overflow = true;
+    }
 }
 
 /// Called by the host once the request for `send` has been handed to the transport.
@@ -181,6 +191,9 @@ pub fn resetTask(a: *Agent) void {
     a.steer_active = false;
     a.steer_text_len = 0;
     a.steer_target_len = 0;
+    a.steer_rev = 0;
+    a.window_noted = false;
+    a.unc = @splat(.{});
     a.ws_disconnected_while_paused = false;
 }
 
@@ -247,8 +260,10 @@ pub fn onComputerCall(a: *Agent, b: *const provider.Batch) void {
     a.batch = b.*;
     a.have_batch = true;
     if (a.batch.n_invalid > 0) {
+        // Later actions of a plan depend on the earlier ones: a call with a malformed part is not actionable at all.
         var tmp: [160]u8 = undefined;
-        a.addNote("", std.fmt.bufPrint(&tmp, "{d} action(s) in your last call were malformed or unsupported and were not executed.", .{a.batch.n_invalid}) catch "");
+        a.addNote("", std.fmt.bufPrint(&tmp, "{d} action(s) in your last call were malformed or unsupported; none of that call was executed.", .{a.batch.n_invalid}) catch "");
+        a.batch.n = 0;
     }
     a.summarizeBatch();
     if (a.batch.n_safety > 0) {
@@ -278,12 +293,36 @@ pub fn onFunctionCall(a: *Agent, f: *const provider.FunctionCall) void {
     a.push(.{ .run_function = i });
 }
 
+/// A response that stopped before it finished (output limit, provider cut-off). Its claims are not facts and the
+/// provider-side chain is in an unknown state, so nothing is committed and the next request is a rebuild from the
+/// session store. Effects it already dispatched stand: they resolve through their own outcomes and are never
+/// replayed. A response with no dispatched effects is retried from a fresh observation, bounded by `max_retries`.
+fn onIncomplete(a: *Agent, u: provider.Usage) void {
+    a.ctx.rollback();
+    a.reconcile(u); // exact usage still calibrates the estimator; the remote it describes is dropped next
+    a.usage_in += u.input_tokens;
+    a.usage_out += u.output_tokens;
+    a.usage_cached += u.cached_tokens;
+    a.dropRemote();
+    a.sent_notes = 0; // the rebuilt request carries them again
+    a.pushNote(.warning, "The response ended incomplete (output limit or provider cut-off); its claims were discarded.");
+    if (a.n_exec > 0 or a.n_fn_next > 0 or a.phase == .awaiting_safety) return a.maybeBatchDone();
+    if (a.retries >= a.cfg.max_retries) {
+        a.pushNote(.warning, "Stopped: the model response kept ending incomplete.");
+        return a.finish(.failed);
+    }
+    a.retries += 1;
+    a.have_batch = false;
+    a.phase = .observing;
+    a.push(.capture);
+}
+
 pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) void {
     if (a.completed) return; // a duplicate completion is applied exactly once
     a.completed = true;
+    if (u.incomplete) return onIncomplete(a, u);
     a.ctx.commit();
     a.reconcile(u);
-    if (u.incomplete) a.pushNote(.warning, "The response ended incomplete (output limit or provider cut-off).");
     a.usage_in += u.input_tokens;
     a.usage_out += u.output_tokens;
     a.usage_cached += u.cached_tokens;

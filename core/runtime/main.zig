@@ -58,6 +58,9 @@ const usage =
     \\  --effort LEVEL       reasoning effort: none|low|medium|high|xhigh|max (default low)
     \\  --width PX           screenshot width in model space (default 1280)
     \\  --max-steps N        model turns per task (default 60)
+    \\  --context-window N   model context window in tokens (default: assumed 128000, stated in each task)
+    \\  --max-input N        independent input cap in tokens (default none)
+    \\  --max-output N       model output cap in tokens (default none)
     \\  --http               use HTTP streaming instead of the WebSocket session
     \\  --json               print events as JSON lines
     \\  --voice              (chat) speak instead of typing
@@ -79,6 +82,9 @@ const Flags = struct {
     http: bool = false,
     confirm: rtm.ConfirmMode = .dialog,
     max_steps: u32 = 60,
+    context_window: u32 = 0,
+    max_input: u32 = 0,
+    max_output: u32 = 0,
     voice: bool = false,
     json_out: bool = false,
     takeover: bool = true,
@@ -126,6 +132,15 @@ pub fn main(init: std.process.Init) u8 {
             i += 1;
         } else if (eq(a, "--max-steps")) {
             f.max_steps = std.fmt.parseInt(u32, next, 10) catch 60;
+            i += 1;
+        } else if (eq(a, "--context-window")) {
+            f.context_window = std.fmt.parseInt(u32, next, 10) catch 0;
+            i += 1;
+        } else if (eq(a, "--max-input")) {
+            f.max_input = std.fmt.parseInt(u32, next, 10) catch 0;
+            i += 1;
+        } else if (eq(a, "--max-output")) {
+            f.max_output = std.fmt.parseInt(u32, next, 10) catch 0;
             i += 1;
         } else if (eq(a, "--idle")) {
             f.idle_s = std.fmt.parseInt(u64, next, 10) catch 300;
@@ -212,6 +227,9 @@ pub fn main(init: std.process.Init) u8 {
         .force_http = f.http,
         .confirm = f.confirm,
         .max_steps = f.max_steps,
+        .context_window = f.context_window,
+        .max_input_tokens = f.max_input,
+        .max_output_tokens = f.max_output,
         .takeover = f.takeover,
         .background_first = f.background_first,
         .target_pid = f.target_pid,

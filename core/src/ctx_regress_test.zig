@@ -1,4 +1,4 @@
-//! Regress    for (1..40) |    for (1..40) |i| _ = try ;| _ = try turn();on tests for the context lifecycle defects confirmed against the pre-engine implementation.
+//! Regression tests for the context lifecycle defects confirmed against the pre-engine implementation.
 //! Each test states the required behavior; every one of them failed on the audited reference.
 const std = @import("std");
 const provider = @import("provider.zig");
@@ -83,7 +83,6 @@ test "regress: the newest results are kept when history exceeds the summary capa
     _ = try expectCmd(&a, .send);
     var w = json.Writer.init(&buf);
     a.writeRequest(&w, .{ .transport = .http, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/jpeg", .bytes = "J" } });
-    std.debug.print("REQ: {s}\n", .{w.slice()});
     try testing.expect(std.mem.indexOf(u8, w.slice(), "LATEST-MARKER") != null);
 }
 

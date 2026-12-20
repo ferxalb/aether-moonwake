@@ -106,7 +106,8 @@ pub fn fresh(c: *Context, out: []u8, history: bool, max_tokens: u32) ctx.Error!R
     list(&o, c, "\n\nUnresolved (verify on the fresh screenshot before acting again):", &.{ .uncertain, .pending_confirm });
     if (o.need > out.len) return error.Capacity;
     var res: Result = .{ .mandatory_tokens = c.toks[0] + 16 };
-    if (history) {
+    // History is optional: it needs the header plus at least one record and never displaces mandatory text.
+    if (history and out.len - o.need > hist_header.len) {
         // Walk back to the oldest slot whose history still fits, then skip an orphaned result.
         const room_bytes = out.len - o.need - hist_header.len;
         var toks: u32 = 0;
@@ -118,9 +119,10 @@ pub fn fresh(c: *Context, out: []u8, history: bool, max_tokens: u32) ctx.Error!R
             const r = &c.recs[j];
             if (!isHistory(r)) continue;
             const t = r.tok + 3;
-            if (toks +| t > max_tokens or bytes + r.len + 20 > room_bytes) break;
+            const cost = 1 + tag(r).len + r.len; // exactly what the emit pass writes for this record
+            if (toks +| t > max_tokens or bytes + cost > room_bytes) break;
             toks += t;
-            bytes += r.len + 20;
+            bytes += cost;
             start = j;
         }
         const min_rev: u32 = if (start < c.n) c.recs[start].rev else 0;
@@ -154,10 +156,10 @@ fn orphan(r: *const Rec, min_rev: u32) bool {
 /// Protected records newer than the confirmed remote conversation. Returns bytes written (0 = nothing new).
 pub fn delta(c: *Context, out: []u8) ctx.Error!usize {
     var o: Out = .{ .buf = out };
-    var i: usize = 0;
+    var i: usize = c.slotAtRev(c.remote_rev +| 1);
     while (i < c.n) {
         const r = &c.recs[i];
-        if (r.state != .active or r.class != .protected or r.cont or r.rev <= c.remote_rev) {
+        if (r.state != .active or r.class != .protected or r.cont or c.held(r)) {
             i += 1;
             continue;
         }

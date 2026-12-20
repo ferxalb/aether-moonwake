@@ -12,13 +12,25 @@ const std = @import("std");
 const budget = @import("ctx_budget.zig");
 
 pub const max_recs = 1024;
-pub const arena_cap = 256 * 1024;
 /// Protected text is stored in chunks of at most this many bytes (never split inside a UTF-8 sequence).
 pub const chunk = 1024;
 /// Working records are clipped to this many bytes with an explicit omission marker.
 pub const max_working_text = 512;
+/// Eviction frees a little more than needed so its cost stays proportional to what was added, never a burst.
+const evict_slack_bytes = 512;
+const evict_slack_slots = 4;
 const np_reserve = 64; // slots only protected records may use
-const quota = [3]u32{ 96 * 1024, 112 * 1024, 32 * 1024 };
+/// Rendered bytes one protected record adds on top of its text (list marker, correction/decision tag).
+pub const render_overhead = 24;
+/// Protected state is bounded by what a rebuilt request can actually carry: text plus `render_overhead` per logical
+/// record. `agent_request.zig` asserts at comptime that its rebuild buffer holds this much plus its fixed headers.
+pub const mandatory_cap = 32 * 1024;
+pub const quota = [3]u32{ mandatory_cap, 112 * 1024, 32 * 1024 };
+/// Live bytes never exceed the sum of the class quotas, so one reclaim always makes room in the arena.
+pub const arena_cap = 192 * 1024;
+comptime {
+    std.debug.assert(quota[0] + quota[1] + quota[2] <= arena_cap);
+}
 
 pub const Class = enum(u8) { protected, working, episodic };
 pub const Kind = enum(u8) {
@@ -92,6 +104,12 @@ pub const Context = struct {
     /// Highest protected revision the confirmed remote conversation already holds / the in-flight request carries.
     remote_rev: u32 = 0,
     inflight_rev: u32 = 0,
+    /// Protected record an accepted mid-turn steer already carried to the remote (never resent as a delta).
+    steered_rev: u32 = 0,
+    /// Rendered bytes of active protected records (text + `render_overhead` per logical record), capped by `mandatory_cap`.
+    mand: u32 = 0,
+    /// Lowest revision of an unconfirmed model claim (maxInt = none): commit and rollback look no further back.
+    tent_rev: u32 = std.math.maxInt(u32),
     /// Compaction is skipped until a record newer than this arrives (it could not make progress).
     stall_rev: u32 = 0,
     obs: Observation = .{},
@@ -107,6 +125,9 @@ pub const Context = struct {
         c.next_rev = 1;
         c.remote_rev = 0;
         c.inflight_rev = 0;
+        c.steered_rev = 0;
+        c.mand = 0;
+        c.tent_rev = std.math.maxInt(u32);
         c.stall_rev = 0;
         c.obs = .{};
         c.stats = .{};
@@ -129,19 +150,29 @@ pub const Context = struct {
         return c.obs.valid and c.obs.seq == seq and now_ns -| c.obs.t_ns <= max_age_ns;
     }
 
-    /// Appends one logical record; returns its revision. Protected text is exact (chunked), never clipped;
-    /// working text is clipped with an explicit marker. `error.Capacity` means mandatory state cannot fit.
+    /// Appends one logical record atomically; returns its revision. Protected text is exact (chunked), never
+    /// clipped; working text is clipped with an explicit marker. On `error.Capacity` (quota, slots, arena or
+    /// revision space) nothing was stored and no revision was consumed.
     pub fn add(c: *Context, kind: Kind, prov: Prov, gen: u32, pair: u32, src: []const u8) Error!u32 {
         const class = classOf(kind);
+        if (c.next_rev == std.math.maxInt(u32)) return error.Capacity;
         const rev = c.next_rev;
         var tmp: [max_working_text]u8 = undefined;
         var s = src;
         if (class != .protected and s.len > max_working_text) s = tmp[0..clipInto(&tmp, src)];
+        var n_chunks: u32 = 0;
         var rest = s;
+        while (true) {
+            n_chunks += 1;
+            rest = rest[clipLen(rest, chunk)..];
+            if (rest.len == 0) break;
+        }
+        try c.reserve(class, n_chunks, s.len);
+        rest = s;
         var cont = false;
         while (true) {
             const n = clipLen(rest, chunk);
-            try c.put(.{
+            c.append(.{
                 .off = 0,
                 .len = @intCast(n),
                 .tok = @intCast(@min(budget.estimate(rest[0..n]) + 4, std.math.maxInt(u16))),
@@ -164,25 +195,31 @@ pub const Context = struct {
         return rev;
     }
 
-    fn put(c: *Context, r0: Rec, t: []const u8) Error!void {
+    /// Makes room for `n_chunks` records of `bytes` text in `class`, evicting only what policy allows. Fails
+    /// before anything is stored; afterwards `append` cannot fail.
+    fn reserve(c: *Context, class: Class, n_chunks: u32, bytes: usize) Error!void {
+        const ci = @backingInt(class);
+        if (class == .protected) {
+            if (c.mand + bytes + render_overhead > mandatory_cap) return error.Capacity;
+        } else if (c.bytes[ci] + bytes > quota[ci]) {
+            c.evict(class, @intCast(c.bytes[ci] + bytes - quota[ci] + evict_slack_bytes), 0);
+            if (c.bytes[ci] + bytes > quota[ci]) return error.Capacity;
+        }
+        const limit: u32 = if (class == .protected) max_recs else max_recs - np_reserve;
+        if (c.live + n_chunks > limit) {
+            const over = c.live + n_chunks - limit + evict_slack_slots;
+            c.evict(.working, 0, over);
+            if (c.live + n_chunks > limit) c.evict(.episodic, 0, over);
+            if (c.live + n_chunks > limit) return error.Capacity;
+        }
+        if (c.n + n_chunks > max_recs) c.packSlots();
+        if (c.top + bytes > arena_cap) c.reclaim();
+        std.debug.assert(c.n + n_chunks <= max_recs and c.top + bytes <= arena_cap);
+    }
+
+    fn append(c: *Context, r0: Rec, t: []const u8) void {
         var r = r0;
         const ci = @backingInt(r.class);
-        if (c.bytes[ci] + t.len > quota[ci]) {
-            if (r.class == .protected) return error.Capacity;
-            c.evict(r.class, c.bytes[ci] + @as(u32, @intCast(t.len)) - quota[ci] + quota[ci] / 8, 0);
-            if (c.bytes[ci] + t.len > quota[ci]) return error.Capacity;
-        }
-        const limit: u32 = if (r.class == .protected) max_recs else max_recs - np_reserve;
-        if (c.n >= max_recs or c.live >= limit) {
-            if (c.n > c.live) c.reclaim();
-            if (c.live >= limit) {
-                c.evict(.working, 0, max_recs / 8);
-                if (c.live >= limit) c.evict(.episodic, 0, max_recs / 8);
-                if (c.live >= limit) return error.Capacity;
-            }
-            if (c.n >= max_recs) c.reclaim();
-        }
-        if (c.top + t.len > arena_cap) c.reclaim();
         r.off = c.top;
         @memcpy(c.arena[c.top..][0..t.len], t);
         c.top += @intCast(t.len);
@@ -191,6 +228,8 @@ pub const Context = struct {
         c.live += 1;
         c.bytes[ci] += @intCast(t.len);
         c.toks[ci] += r.tok;
+        if (r.class == .protected) c.mand += mandCost(&r);
+        if (r.tentative) c.tent_rev = @min(c.tent_rev, r.rev);
     }
 
     /// Marks record `i` dead (its pair partner with it) and releases its accounting.
@@ -201,11 +240,28 @@ pub const Context = struct {
         const ci = @backingInt(r.class);
         c.bytes[ci] -= r.len;
         c.toks[ci] -= r.tok;
+        if (r.class == .protected) c.mand -= mandCost(r);
         c.live -= 1;
         c.stats.dropped += 1;
     }
 
-    /// Drops the oldest non-pinned records of `class` until `free_bytes` and `free_slots` are released.
+    fn mandCost(r: *const Rec) u32 {
+        return r.len + if (r.cont) @as(u32, 0) else render_overhead;
+    }
+
+    /// First slot whose revision is at least `rev` (slots are in revision order).
+    pub fn slotAtRev(c: *const Context, rev: u32) usize {
+        var lo: usize = 0;
+        var hi: usize = c.n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (c.recs[mid].rev < rev) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Drops the oldest non-pinned records of `class` until `free_bytes` and `free_slots` are released. The
+    /// freed space is repacked lazily by `reserve`, only when a slot or the arena is actually exhausted.
     fn evict(c: *Context, class: Class, free_bytes: u32, free_slots: u32) void {
         var fb: u32 = 0;
         var fs: u32 = 0;
@@ -218,7 +274,6 @@ pub const Context = struct {
             c.killUnit(i);
             c.stats.evicted += 1;
         }
-        c.reclaim();
     }
 
     /// A call whose result has not arrived yet in its own generation is part of an open protocol pair.
@@ -257,6 +312,17 @@ pub const Context = struct {
         }
     }
 
+    /// Drops dead slots only (about 1 KiB of record moves); arena bytes stay where they are.
+    fn packSlots(c: *Context) void {
+        var w: u32 = 0;
+        for (0..c.n) |i| {
+            if (c.recs[i].state == .dead) continue;
+            c.recs[w] = c.recs[i];
+            w += 1;
+        }
+        c.n = w;
+    }
+
     /// Packs live records and arena bytes; order is preserved.
     pub fn reclaim(c: *Context) void {
         var w: u32 = 0;
@@ -279,13 +345,15 @@ pub const Context = struct {
     /// compile never lists it as an instruction again.
     pub fn retire(c: *Context, rev: u32, as: Kind, keep_bytes: usize) bool {
         var found = false;
-        for (0..c.n) |i| {
+        var i = c.slotAtRev(rev);
+        while (i < c.n and c.recs[i].rev == rev) : (i += 1) {
             const r = &c.recs[i];
-            if (r.rev != rev or r.state == .dead or r.class != .protected) continue;
+            if (r.state == .dead or r.class != .protected) continue;
             found = true;
             const ci = @backingInt(Class.protected);
             c.bytes[ci] -= r.len;
             c.toks[ci] -= r.tok;
+            c.mand -= mandCost(r);
             if (r.cont) {
                 r.len = 0;
                 r.tok = 0;
@@ -300,6 +368,7 @@ pub const Context = struct {
             c.bytes[2] += r.len;
             c.toks[2] += r.tok;
         }
+        if (c.bytes[2] > quota[2]) c.evict(.episodic, c.bytes[2] - quota[2], 0);
         return found;
     }
 
@@ -318,34 +387,56 @@ pub const Context = struct {
         return null;
     }
 
+    /// The response completed: its claims become facts and the confirmed remote conversation now holds every
+    /// protected record the request carried. Work is proportional to the claims of this response.
     pub fn commit(c: *Context) void {
-        for (c.recs[0..c.n]) |*r| r.tentative = false;
+        if (c.tent_rev != std.math.maxInt(u32)) {
+            for (c.recs[c.slotAtRev(c.tent_rev)..c.n]) |*r| r.tentative = false;
+            c.tent_rev = std.math.maxInt(u32);
+        }
         c.remote_rev = c.inflight_rev;
+        if (c.steered_rev <= c.remote_rev) c.steered_rev = 0;
     }
 
-    /// Drops the model claims of a response that did not complete (a retry regenerates them).
+    /// Drops the model claims of a response that did not complete (a retry regenerates them). The confirmed
+    /// remote revision does not move.
     pub fn rollback(c: *Context) void {
-        for (0..c.n) |i| {
+        if (c.tent_rev == std.math.maxInt(u32)) return;
+        var i = c.slotAtRev(c.tent_rev);
+        while (i < c.n) : (i += 1) {
             if (c.recs[i].state == .active and c.recs[i].tentative) c.kill(i);
         }
+        c.tent_rev = std.math.maxInt(u32);
     }
 
-    /// Tokens of protected records the remote conversation does not hold yet.
+    /// Forgets that the remote conversation holds anything (rotation, lost state, reconnect).
+    pub fn forgetRemote(c: *Context) void {
+        c.remote_rev = 0;
+        c.steered_rev = 0;
+    }
+
+    /// A protected record already carried to the remote by an accepted mid-turn steer; it is not resent.
+    pub fn held(c: *const Context, r: *const Rec) bool {
+        return r.rev <= c.remote_rev or r.rev == c.steered_rev;
+    }
+
+    /// Tokens of protected records the remote conversation does not hold yet (binary search + suffix only).
     pub fn unsentTokens(c: *const Context) u32 {
         var t: u32 = 0;
-        for (c.recs[0..c.n]) |r| {
-            if (r.state == .active and r.class == .protected and r.rev > c.remote_rev) t +|= r.tok;
+        for (c.recs[c.slotAtRev(c.remote_rev +| 1)..c.n]) |*r| {
+            if (r.state == .active and r.class == .protected and !c.held(r)) t +|= r.tok;
         }
         return t;
     }
 };
 
-/// Length of the longest prefix of `s` that is at most `cap` bytes and ends on a UTF-8 boundary.
+/// Length of the longest prefix of `s` that is at most `cap` bytes and ends on a UTF-8 boundary. Bytes that are
+/// not valid UTF-8 (a run of continuation bytes) are cut at `cap` so every call makes progress.
 pub fn clipLen(s: []const u8, cap: usize) usize {
     if (s.len <= cap) return s.len;
     var n = cap;
     while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
-    return n;
+    return if (n == 0) cap else n;
 }
 
 /// Copies `src` into `dst`; when it does not fit, ends with an explicit "[+N bytes omitted]" marker and never
@@ -366,80 +457,6 @@ pub fn clipInto(dst: []u8, src: []const u8) usize {
     return n + m.len;
 }
 
-test "protected text is exact and chunked; working text is clipped with a marker on a char boundary" {
-    const t = std.testing;
-    var c: Context = .{};
-    var long: [3000]u8 = undefined;
-    for (&long, 0..) |*b, i| b.* = @intCast('a' + i % 26);
-    long[1023] = 0xC3; // chunk boundary falls inside a two-byte character
-    long[1024] = 0xA9;
-    const rev = try c.add(.correction, .user, 1, 0, &long);
-    var total: usize = 0;
-    var chunks: u32 = 0;
-    for (c.recs[0..c.n]) |r| {
-        try t.expectEqual(rev, r.rev);
-        total += r.len;
-        chunks += 1;
-    }
-    try t.expectEqual(@as(usize, 3000), total);
-    try t.expect(chunks >= 3);
-    var e: [800]u8 = undefined;
-    for (0..400) |i| @memcpy(e[2 * i ..][0..2], "é");
-    _ = try c.add(.assistant, .model, 1, 0, &e);
-    const w = c.recs[c.n - 1];
-    try t.expect(w.len <= max_working_text and std.unicode.utf8ValidateSlice(c.text(&w)));
-    try t.expect(std.mem.endsWith(u8, c.text(&w), "bytes omitted]"));
-}
-
-test "supersede retires explicitly and keeps counters consistent; reclaim preserves order" {
-    const t = std.testing;
-    var c: Context = .{};
-    const a = try c.add(.instruction, .user, 1, 0, "Use blue.");
-    _ = try c.add(.user, .user, 1, 0, "hello");
-    const b = try c.add(.correction, .user, 1, 0, "Use green instead of blue.");
-    try t.expect(c.supersede(a));
-    try t.expect(!c.supersede(9999));
-    try t.expectEqual(b, c.latest(.correction).?);
-    try t.expect(c.latest(.instruction) == null);
-    const before = c.tokens();
-    c.kill(1);
-    c.reclaim();
-    try t.expect(c.tokens() < before);
-    try t.expectEqual(@as(u32, 2), c.n);
-    try t.expectEqualStrings("Use blue.", c.text(&c.recs[0]));
-    try t.expectEqualStrings("Use green instead of blue.", c.text(&c.recs[1]));
-}
-
-test "tool pairs die together; open pairs are pinned; rollback drops only tentative claims" {
-    const t = std.testing;
-    var c: Context = .{};
-    c.observe(1, 0, 1);
-    const call = try c.add(.tool_call, .local, 1, 0, "press_element Save");
-    try t.expect(c.pinned(0));
-    _ = try c.add(.tool_result, .local, 1, call, "ok");
-    try t.expect(!c.pinned(0));
-    c.killUnit(0);
-    try t.expectEqual(@as(u32, 0), c.live);
-    _ = try c.add(.assistant, .model, 1, 0, "claim");
-    _ = try c.add(.user, .user, 1, 0, "keep");
-    c.rollback();
-    try t.expectEqual(@as(u32, 1), c.live);
-}
-
-test "capacity: protected overflow is a typed error; working overflow evicts oldest and stays bounded" {
-    const t = std.testing;
-    var c: Context = .{};
-    var big: [1024]u8 = @splat('p');
-    var err = false;
-    for (0..200) |_| _ = c.add(.instruction, .user, 1, 0, &big) catch {
-        err = true;
-        break;
-    };
-    try t.expect(err);
-    try t.expect(c.bytes[0] <= quota[0]);
-    var d: Context = .{};
-    var w: [500]u8 = @splat('w');
-    for (0..5000) |i| _ = try d.add(.user, .user, 1, 0, w[0 .. 100 + i % 400]);
-    try t.expect(d.bytes[1] <= quota[1] and d.n <= max_recs and d.top <= arena_cap);
-    try t.expect(d.stats.evicted > 0);
+test {
+    _ = @import("session_test.zig");
 }

@@ -107,6 +107,10 @@ pub fn fillFailure(f: *provider.Failure, err_obj: ?[]const u8) void {
 
 pub fn decodeItem(item: []const u8, s: *provider.Scratch) provider.Event {
     const ity = json.rawStr(item, "type") orelse return .ignored;
+    // A call item that did not finish (status other than "completed") is a truncated proposal: never actionable.
+    if (json.rawStr(item, "status")) |st| {
+        if (!std.mem.eql(u8, st, "completed") and (std.mem.eql(u8, ity, "computer_call") or std.mem.eql(u8, ity, "function_call"))) return .ignored;
+    }
     if (std.mem.eql(u8, ity, "computer_call")) {
         decodeComputerCall(item, &s.batch);
         return .computer_call;

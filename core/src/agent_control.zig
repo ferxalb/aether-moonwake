@@ -71,7 +71,7 @@ pub fn instruct(a: *Agent, now: u64, gen: u32, text: []const u8) void {
                 provider.copyId(&a.steer_target, &a.steer_target_len, a.tentative[0..a.tentative_len]);
                 a.steer_active = true;
                 a.gen = gen;
-                _ = a.remember(.correction, .user, text);
+                a.steer_rev = a.remember(.correction, .user, text);
                 a.push(.{ .steer = a.req_id });
                 return;
             }
@@ -198,6 +198,7 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
         .function_call => a.onFunctionCall(&s.call),
         .completed => |u| a.onCompleted(u, s),
         .incomplete_steered => |u| {
+            a.ctx.steered_rev = a.steer_rev;
             // Server interrupted the original response to apply our steer; keep reading for the automatic successor.
             a.usage_in += u.input_tokens;
             a.usage_out += u.output_tokens;
@@ -206,14 +207,20 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
             a.deadline = a.now +| a.cfg.request_timeout_ns;
             a.pushNote(.status, "Steering applied; receiving updated response.");
         },
-        .steer_accepted => a.pushNote(.status, "Correction queued on live connection."),
+        .steer_accepted => {
+            a.ctx.steered_rev = a.steer_rev; // the remote conversation holds the correction now: the next delta skips it
+            a.pushNote(.status, "Correction queued on live connection.");
+        },
         .steer_pending => {
+            a.ctx.steered_rev = a.steer_rev;
             // Server needs pending tool outputs before applying steer; do not resend the steer text.
             a.steer_active = false;
             a.steer_text_len = 0;
             a.pushNote(.status, "Steering queued; completing current tool turn.");
         },
         .steer_failed => {
+            a.steer_rev = 0;
+            a.ctx.steered_rev = 0;
             // Mid-turn steer was rejected (e.g. model/transport doesn't support it): fall back cleanly to
             // abandon + fresh response.create carrying the user's correction.
             a.steer_active = false;
@@ -249,6 +256,7 @@ pub fn transportError(a: *Agent, now: u64, req_id: u32, retryable: bool, lost_st
 /// MOONWAKE_CMD_REJECT (reason != 0).
 pub fn actionOutcome(a: *Agent, now: u64, action_id: u64, reason: u32, detail: u32) void {
     a.now = now;
+    a.resolveUncertain(action_id, reason, detail);
     if (a.phase != .executing) return;
     for (a.exec[0..a.n_exec]) |*e| {
         if (e.id != action_id or e.resolved) continue;

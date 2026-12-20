@@ -85,6 +85,9 @@ fn runSession(gpa: std.mem.Allocator, out: *std.Io.Writer, cfg: Session) !void {
     var t_ev: Samples = .{ .v = try gpa.alloc(u64, cfg.n) };
     var t_adm: Samples = .{ .v = try gpa.alloc(u64, cfg.n) };
     var t_cmp: Samples = .{ .v = try gpa.alloc(u64, cfg.n) };
+    var t_ph: [4]Samples = undefined; // ingestion phases: message, function call, function result, completion
+    for (&t_ph) |*p| p.* = .{ .v = try gpa.alloc(u64, cfg.n) };
+    defer for (&t_ph) |*p| gpa.free(p.v);
     defer gpa.free(t_cmp.v);
     defer gpa.free(t_req.v);
     defer gpa.free(t_ev.v);
@@ -157,7 +160,9 @@ fn runSession(gpa: std.mem.Allocator, out: *std.Io.Writer, cfg: Session) !void {
         const id = std.fmt.bufPrint(&idb, "resp_{d}", .{i}) catch unreachable;
         setId(id);
         a.providerEvent(tclock, rid, .started, &scratch);
+        const p0 = now();
         a.providerEvent(tclock, rid, .{ .message = texts[i % texts.len] }, &scratch);
+        t_ph[0].add(now() - p0);
         const f = &scratch.call;
         f.* = .{};
         const name = "press_element";
@@ -168,11 +173,17 @@ fn runSession(gpa: std.mem.Allocator, out: *std.Io.Writer, cfg: Session) !void {
         const args = "{\"label\":\"Save\"}";
         @memcpy(f.args[0..args.len], args);
         f.args_len = args.len;
+        const p1 = now();
         a.providerEvent(tclock, rid, .function_call, &scratch);
+        t_ph[1].add(now() - p1);
         _ = drainCmds(a);
         const res_len: usize = if (i % 211 == 0) big.len else rnd.intRangeAtMost(usize, 8, 120);
+        const p2 = now();
         a.functionResult(tclock, 0, true, big[0..res_len]);
+        const p3 = now();
+        t_ph[2].add(p3 - p2);
         a.providerEvent(tclock, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 40 } }, &scratch);
+        t_ph[3].add(now() - p3);
         t_ev.add(now() - e0);
         _ = drainCmds(a);
     }
@@ -183,6 +194,7 @@ fn runSession(gpa: std.mem.Allocator, out: *std.Io.Writer, cfg: Session) !void {
     var nm: [48]u8 = undefined;
     try t_req.emit(out, std.fmt.bufPrint(&nm, "request_build_{d}k_{s}", .{ cfg.window / 1024, if (cfg.http) "http" else "ws" }) catch unreachable, base);
     try t_ev.emit(out, std.fmt.bufPrint(&nm, "event_ingest_{d}k_{s}", .{ cfg.window / 1024, if (cfg.http) "http" else "ws" }) catch unreachable, "");
+    for (&t_ph, [_][]const u8{ "message", "call", "result", "completed" }) |*p, ph| try p.emit(out, std.fmt.bufPrint(&nm, "ingest_phase_{s}_{d}k_{s}", .{ ph, cfg.window / 1024, if (cfg.http) "http" else "ws" }) catch unreachable, "");
     if (has_admit) {
         const nc = t_cmp.n;
         try t_adm.emit(out, std.fmt.bufPrint(&nm, "admission_{d}k_{s}", .{ cfg.window / 1024, if (cfg.http) "http" else "ws" }) catch unreachable, "");

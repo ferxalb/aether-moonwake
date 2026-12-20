@@ -145,6 +145,8 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     initialized = true;
     errdefer rt.destroy();
     rt.agent.cfg.max_steps = opts.max_steps;
+    rt.agent.cfg.limits = moonwake.ctx_budget.forWindow(opts.context_window, opts.max_input_tokens, opts.max_output_tokens);
+    _ = moonwake.ctx_budget.capacity(rt.agent.cfg.limits) catch return error.InvalidLimits;
     @import("runtime_redact.zig").configure(&rt.redaction);
     if (opts.target_pid > 0 or opts.target_title.len > 0) rt.ax.setTarget(opts.target_pid, opts.target_title);
     try rt.ax_ids.ensureTotalCapacity(gpa, 1100);

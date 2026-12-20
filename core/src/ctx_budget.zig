@@ -30,6 +30,8 @@ pub const Limits = struct {
     /// Operational target below the hard capacity; 0 = use the hard capacity. Expansion up to the hard capacity
     /// is allowed when the mandatory context needs it.
     working_target: u32 = 0,
+    /// The window comes from the operator (runtime options). False = the built-in default is assumed and a task says so.
+    declared: bool = false,
     /// Conservative cost of one screenshot at the configured detail.
     image_tokens: u32 = 2_500,
     /// Fixed per-request protocol overhead.
@@ -102,8 +104,28 @@ const weight: [256]u8 = blk: {
     break :blk t;
 };
 
-/// Conservative token estimate for `s` (hypothesis; reconciled against provider usage by `Calib`).
+/// Conservative token estimate for `s` (hypothesis; reconciled against provider usage by `Calib`). Explicit
+/// `@Vector` classification: 32 bytes per step, identical result to `estimateScalar`.
 pub fn estimate(s: []const u8) u32 {
+    const V = @Vector(32, u8);
+    var non: u64 = 0; // bytes that cost three thirds
+    var i: usize = 0;
+    while (i + 32 <= s.len) : (i += 32) {
+        const v: V = s[i..][0..32].*;
+        const lower = v | @as(V, @splat(0x20));
+        const alpha = (lower >= @as(V, @splat('a'))) & (lower <= @as(V, @splat('z')));
+        const digit = (v >= @as(V, @splat('0'))) & (v <= @as(V, @splat('9')));
+        const cheap = alpha | digit | (v == @as(V, @splat(' ')));
+        non += @reduce(.Add, @select(u8, cheap, @as(V, @splat(0)), @as(V, @splat(1))));
+    }
+    var thirds: u64 = 0;
+    for (s[i..]) |c| thirds += weight[c];
+    thirds += @as(u64, i) + 2 * non;
+    return @intCast(@min((thirds + 2) / 3, std.math.maxInt(u32)));
+}
+
+/// Byte-at-a-time reference of `estimate` (used by tests and the comptime estimate).
+pub fn estimateScalar(s: []const u8) u32 {
     var thirds: u64 = 0;
     for (s) |c| thirds += weight[c];
     return @intCast(@min((thirds + 2) / 3, std.math.maxInt(u32)));
@@ -112,7 +134,7 @@ pub fn estimate(s: []const u8) u32 {
 /// Fixed cost of the built-in tool schemas (comptime estimate of their JSON text).
 pub fn estimateComptime(comptime s: []const u8) u32 {
     @setEvalBranchQuota(100_000);
-    return comptime estimate(s);
+    return comptime estimateScalar(s);
 }
 
 /// Multiplicative correction of the estimate in permille, learned from provider usage. Rises at once when the
@@ -168,4 +190,51 @@ test "estimate is conservative for non-ASCII and monotone; calibration rises fas
     n = n.add(10, .estimated).add(std.math.maxInt(u32), .exact);
     try t.expectEqual(Accounting.estimated, n.kind);
     try t.expectEqual(@as(u32, std.math.maxInt(u32)), n.tokens);
+}
+
+test "vector estimate equals the scalar reference for every length and byte class" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(42);
+    const r = prng.random();
+    var buf: [300]u8 = undefined;
+    for (0..400) |round| {
+        r.bytes(&buf);
+        if (round % 3 == 0) for (&buf) |*b| {
+            b.* = "aZ09 .,é你\n@[`{"[r.uintLessThan(usize, 17)];
+        };
+        for ([_]usize{ 0, 1, 31, 32, 33, 63, 64, 65, 299, 300 }) |n| try t.expectEqual(estimateScalar(buf[0..n]), estimate(buf[0..n]));
+    }
+    for (0..256) |b| {
+        var one: [64]u8 = @splat(@intCast(b));
+        try t.expectEqual(estimateScalar(&one), estimate(&one));
+    }
+}
+
+/// Limits for a model the operator described. Reservations scale down for small windows (output reserve at most
+/// a quarter of the window, safety margin at most a sixteenth) and never exceed the declared output cap.
+/// `window` 0 keeps the built-in default and leaves `declared` false, so a task states the assumption.
+pub fn forWindow(window: u32, max_input: u32, max_output: u32) Limits {
+    var l: Limits = .{};
+    if (window == 0) return l;
+    l.declared = true;
+    l.context_window = window;
+    l.max_input = max_input;
+    l.max_output = max_output;
+    l.reserved_output = @max(@min(l.reserved_output, window / 4), 1);
+    if (max_output != 0) l.reserved_output = @min(l.reserved_output, max_output);
+    l.safety_margin = @min(l.safety_margin, window / 16);
+    l.image_tokens = @min(l.image_tokens, window / 16);
+    return l;
+}
+
+test "forWindow scales reservations to the declared model and defaults stay explicit" {
+    const t = std.testing;
+    try t.expect(!forWindow(0, 0, 0).declared);
+    const small = forWindow(8_192, 0, 0);
+    try t.expect(small.declared);
+    try t.expect((try capacity(small)) > 4_000);
+    const capped = forWindow(1_000_000, 200_000, 8_000);
+    try t.expectEqual(@as(u32, 8_000), capped.reserved_output);
+    try t.expectEqual(@as(u32, 200_000), try capacity(capped));
+    try t.expect((try capacity(forWindow(100, 0, 0))) < 100);
 }

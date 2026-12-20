@@ -7,6 +7,7 @@
 //! Writer: appends into a caller-provided fixed buffer and records overflow instead of failing per call, so a
 //! request is built with straight-line code and checked once (`ok()`).
 const std = @import("std");
+const escape = @import("json_escape.zig");
 
 fn isWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
@@ -235,6 +236,9 @@ pub const Writer = struct {
     buf: []u8,
     len: usize = 0,
     overflow: bool = false,
+    /// Span of opaque payload (base64 image data) inside `buf`: not text, so token estimates skip it.
+    opaque_start: usize = 0,
+    opaque_len: usize = 0,
 
     pub fn init(buf: []u8) Writer {
         return .{ .buf = buf };
@@ -243,6 +247,8 @@ pub const Writer = struct {
     pub fn reset(w: *Writer) void {
         w.len = 0;
         w.overflow = false;
+        w.opaque_start = 0;
+        w.opaque_len = 0;
     }
 
     pub fn ok(w: *const Writer) bool {
@@ -273,6 +279,12 @@ pub const Writer = struct {
 
     /// Escaped string content without the surrounding quotes.
     pub fn strBody(w: *Writer, s: []const u8) void {
+        if (!w.overflow) {
+            if (escape.fast(w.buf, w.len, s)) |n| {
+                w.len = n;
+                return;
+            }
+        }
         var start: usize = 0;
         for (s, 0..) |c, i| {
             const esc: ?[]const u8 = switch (c) {
@@ -329,7 +341,9 @@ pub const Writer = struct {
             w.overflow = true;
             return;
         }
+        if (w.opaque_len == 0) w.opaque_start = w.len;
         _ = enc.encode(w.buf[w.len .. w.len + n], bytes);
+        w.opaque_len += n;
         w.len += n;
     }
 
@@ -357,6 +371,10 @@ pub const Writer = struct {
 // ------------------------------------------------------------------------------------------------ tests
 
 const testing = std.testing;
+
+test {
+    _ = @import("json_escape_test.zig");
+}
 
 test "json get, path, arrays and unescape" {
     const doc =

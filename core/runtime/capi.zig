@@ -20,7 +20,8 @@ pub const Options = extern struct {
     /// OptFlag bits
     flags: u32 = 0,
     max_steps: u32 = 0,
-    _pad: u32 = 0,
+    /// Model context window in units of 1024 tokens (0 = not declared: a default is assumed and each task says so).
+    context_window_k: u32 = 0,
     /// NUL-terminated; null = defaults
     model: ?[*:0]const u8 = null,
     reasoning_effort: ?[*:0]const u8 = null,
@@ -100,6 +101,7 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
         .api_key = key,
         .confirm = confirm,
         .max_steps = if (opts.max_steps == 0) 60 else opts.max_steps,
+        .context_window = opts.context_window_k *| 1024,
         .simulate = opts.flags & OptFlag.simulate != 0,
         .force_http = opts.flags & OptFlag.force_http != 0,
         .takeover = opts.flags & OptFlag.no_takeover == 0,

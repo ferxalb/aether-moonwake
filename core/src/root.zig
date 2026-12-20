@@ -20,6 +20,7 @@ pub const framediff = @import("framediff.zig");
 pub const provider = @import("provider.zig");
 pub const openai = @import("openai.zig");
 pub const agent = @import("agent.zig");
+pub const ctx_budget = @import("ctx_budget.zig");
 pub const vision = @import("vision.zig");
 pub const desk = @import("desk.zig");
 pub const resolve = @import("resolve.zig");

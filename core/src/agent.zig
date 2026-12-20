@@ -95,6 +95,9 @@ pub const goal_cap = 2048;
 pub const final_cap = 4096;
 pub const cmd_cap = 48;
 
+/// Link from an action whose outcome was uncertain to its protected record (resolved only by verified evidence).
+const Unc = struct { id: u64 = 0, rev: u32 = 0 };
+
 const Exec = struct {
     id: u64 = 0,
     /// index into batch.actions (0xFF = function tool)
@@ -126,6 +129,8 @@ pub const Agent = struct {
     rotations: u32 = 0,
     /// Mandatory context could not be stored or sent: the task stops before the next dispatch.
     cap_fault: bool = false,
+    /// the "window not configured" notice was shown for this task
+    window_noted: bool = false,
     /// Store revision of each pending function call (its result pairs with it).
     fn_rev: [max_fn]u32 = @splat(0),
 
@@ -196,6 +201,11 @@ pub const Agent = struct {
     steer_target: [provider.max_id]u8 = undefined,
     steer_target_len: u8 = 0,
     steer_active: bool = false,
+    /// store revision of the correction a mid-turn steer carries (skipped by the next delta once the steer is accepted)
+    steer_rev: u32 = 0,
+    /// uncertain effects awaiting engine evidence: action id and the revision of their protected record
+    unc: [16]Unc = @splat(.{}),
+    unc_next: u8 = 0,
     /// true if the WebSocket dropped while paused (reconnect cleanly on resume without failing)
     ws_disconnected_while_paused: bool = false,
 
@@ -240,6 +250,7 @@ pub const Agent = struct {
     pub const proposeAction = agent_batch.proposeAction;
     pub const maybeBatchDone = agent_batch.maybeBatchDone;
     pub const reconcileUncertainOutcomes = agent_batch.reconcileUncertainOutcomes;
+    pub const resolveUncertain = agent_batch.resolveUncertain;
     pub const noteRejection = agent_batch.noteRejection;
     pub const noteNoEffect = agent_batch.noteNoEffect;
     pub const summarizeBatch = agent_batch.summarizeBatch;
@@ -255,6 +266,7 @@ pub const Agent = struct {
     pub const dropRemote = agent_ctx.dropRemote;
     pub const recordCall = agent_ctx.recordCall;
     pub const reconcile = agent_ctx.reconcile;
+    pub const verifySerialized = agent_ctx.verifySerialized;
 };
 
 pub fn actionName(b: *const provider.Batch, index: u8) []const u8 {
@@ -281,6 +293,7 @@ pub const testing = std.testing;
 
 test {
     _ = @import("ctx_regress_test.zig");
+    _ = @import("ctx_closure_test.zig");
     _ = @import("ctx_sim_test.zig");
     _ = agent_ctx;
     _ = @import("ctx_budget.zig");

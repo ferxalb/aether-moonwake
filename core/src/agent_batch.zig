@@ -130,8 +130,28 @@ pub fn reconcileUncertainOutcomes(a: *Agent, cause: []const u8) void {
                 .{ e.action + 1, actionName(&a.batch, e.action), cause },
             ) catch continue;
             a.addNote("", s);
-            _ = a.remember(.uncertain, .verified, s);
+            const rev = a.remember(.uncertain, .verified, s);
+            if (rev != 0) {
+                a.unc[a.unc_next % a.unc.len] = .{ .id = e.id, .rev = rev };
+                a.unc_next +%= 1;
+            }
         }
+    }
+}
+
+/// Engine evidence (outcome or rejection) for an action whose effect was recorded as uncertain: the uncertain
+/// record is retired explicitly and the verified result takes its place. Unresolved effects stay protected.
+pub fn resolveUncertain(a: *Agent, action_id: u64, reason: u32, detail: u32) void {
+    for (&a.unc, 0..) |*u, k| {
+        if (u.rev == 0 or u.id != action_id) continue;
+        _ = a.ctx.supersede(u.rev);
+        const what: []const u8 = if (reason != 0) "was not executed" else if (detail == abi.EffectDetail.none) "produced no visible change" else "took effect";
+        var tmp: [160]u8 = undefined;
+        const s = std.fmt.bufPrint(&tmp, "Earlier uncertain action #{d} is now engine-verified: it {s}.", .{ action_id, what }) catch return;
+        a.addNote("", s);
+        _ = a.ctx.add(.progress, .verified, a.gen, 0, s) catch 0;
+        a.unc[k] = .{};
+        return;
     }
 }
 
