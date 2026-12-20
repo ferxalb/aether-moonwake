@@ -47,6 +47,7 @@ pub const Phase = enum(u8) {
 };
 
 pub const Outcome = enum(u8) { none, done, failed, stopped };
+pub const RespState = enum(u8) { none, completed, incomplete, failed };
 
 pub const NoteKind = enum(u8) { status, assistant, assistant_delta, action, warning, usage };
 
@@ -68,8 +69,10 @@ pub const Cmd = union(enum) {
     propose: abi.Propose,
     /// Run local function tool `index` (see `functionCall`); report with `functionResult`.
     run_function: u8,
-    /// Ask the human to acknowledge the pending provider safety checks (`safetyChecks`); answer with `safetyAnswer`.
-    ask_safety,
+    /// Ask the human to acknowledge the pending provider safety checks (`safetyChecks`); answer with `safetyAnswerFor`.
+    ask_safety: u64,
+    /// Retire the pending host safety confirmation matching this proposal id (withdraw UI, reject late answers).
+    retire_safety: u64,
     /// Human-readable progress (borrowed until the next agent call).
     note: Note,
     finished: Outcome,
@@ -149,7 +152,7 @@ pub const Agent = struct {
     req_id: u32 = 0,
     lane: u32 = 0,
     got_event: bool = false,
-    completed: bool = false,
+    resp_state: RespState = .none,
     retries: u8 = 0,
     malformed: u8 = 0,
     step: u32 = 0,
@@ -167,10 +170,16 @@ pub const Agent = struct {
     wait_requested: bool = false,
 
     fns: [max_fn]provider.FunctionCall = undefined,
+    staged_fns: [max_fn]provider.FunctionCall = undefined,
     fn_out: [max_fn][512]u8 = undefined,
     fn_out_len: [max_fn]u16 = @splat(0),
     fn_done: [max_fn]bool = @splat(false),
+    fn_dispatched: [max_fn]bool = @splat(false),
     n_fn: u8 = 0,
+    proposal_extra_batch: bool = false,
+    proposal_extra_fn: bool = false,
+    safety_proposal_id: u64 = 0,
+    next_safety_id: u64 = 1,
 
     notes: [notes_cap]u8 = undefined,
     notes_len: u16 = 0,
@@ -187,7 +196,7 @@ pub const Agent = struct {
     usage_in: u64 = 0,
     usage_out: u64 = 0,
     usage_cached: u64 = 0,
-    /// function calls of the response being received
+    /// function calls staged for the response being received
     n_fn_next: u8 = 0,
     /// bytes of `notes` already written into the in-flight request (dropped once it completes)
     sent_notes: u16 = 0,
@@ -225,7 +234,7 @@ pub const Agent = struct {
     pub const transportError = agent_control.transportError;
     pub const actionOutcome = agent_control.actionOutcome;
     pub const functionResult = agent_control.functionResult;
-    pub const safetyAnswer = agent_control.safetyAnswer;
+    pub const safetyAnswerFor = agent_control.safetyAnswerFor;
     pub const tick = agent_control.tick;
     pub const nextDeadline = agent_control.nextDeadline;
     pub const nextCmd = agent_control.nextCmd;
@@ -242,11 +251,17 @@ pub const Agent = struct {
     pub const sendRequest = agent_request.sendRequest;
     pub const abandonRequest = agent_request.abandonRequest;
     pub const dropExecution = agent_request.dropExecution;
+    pub const clearStaged = agent_request.clearStaged;
+    pub const retireSafety = agent_request.retireSafety;
+    pub const hasPendingFn = agent_request.hasPendingFn;
     pub const onComputerCall = agent_request.onComputerCall;
     pub const onFunctionCall = agent_request.onFunctionCall;
     pub const onCompleted = agent_request.onCompleted;
     pub const onFailure = agent_request.onFailure;
+    pub const commitProposals = agent_batch.commitProposals;
     pub const executeBatch = agent_batch.executeBatch;
+    pub const dispatchFunctions = agent_batch.dispatchFunctions;
+    pub const clearDispatchedFns = agent_batch.clearDispatchedFns;
     pub const proposeAction = agent_batch.proposeAction;
     pub const maybeBatchDone = agent_batch.maybeBatchDone;
     pub const reconcileUncertainOutcomes = agent_batch.reconcileUncertainOutcomes;
@@ -294,6 +309,8 @@ pub const testing = std.testing;
 test {
     _ = @import("ctx_regress_test.zig");
     _ = @import("ctx_closure_test.zig");
+    _ = @import("ctx_pr16_test.zig");
+    _ = @import("ctx_terminal_test.zig");
     _ = @import("ctx_sim_test.zig");
     _ = agent_ctx;
     _ = @import("ctx_budget.zig");

@@ -277,6 +277,7 @@ test "closure: a failed preflight capture rejects queued proposals and dispatche
     defer rt.destroy();
     _ = try race.beginModel(rt, "summarize the window"); // a live task, so the rejection branch runs
     rt.agent.n_fn = 1;
+    rt.agent.fn_dispatched[0] = true;
     rt.agent.fn_done[0] = false;
     const id: u64 = 7; // an agent action id (below the local-command range)
     rt.trackFnAction(id, 0, 0, 0);

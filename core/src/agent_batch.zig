@@ -17,6 +17,105 @@ const Agent = hub_agent.Agent;
 const actionName = hub_agent.actionName;
 const takeover = hub_agent.Agent.takeover;
 
+pub fn dispatchFunctions(a: *Agent) void {
+    for (0..a.n_fn) |i| {
+        if (a.fn_dispatched[i]) continue;
+        a.fn_dispatched[i] = true;
+        a.fn_done[i] = false;
+        a.fn_out_len[i] = 0;
+        a.fn_rev[i] = a.recordCall(&a.fns[i]);
+        a.push(.{ .run_function = @intCast(i) });
+    }
+}
+
+pub fn clearDispatchedFns(a: *Agent) void {
+    a.n_fn = 0;
+    a.fn_dispatched = @splat(false);
+    a.fn_done = @splat(false);
+    a.fn_out_len = @splat(0);
+    a.fn_rev = @splat(0);
+}
+
+pub fn commitProposals(a: *Agent) void {
+    if (a.proposal_extra_batch) a.addNote("", "Only one computer call per turn is executed; the extra call was ignored.");
+    if (a.proposal_extra_fn) a.addNote("", "Too many function calls in one turn; extra calls were ignored.");
+    a.proposal_extra_batch = false;
+    a.proposal_extra_fn = false;
+
+    const batch_had_safety = a.have_batch and a.batch.n_safety > 0;
+    var batch_malformed = false;
+    if (a.have_batch) {
+        if (a.batch.n_invalid > 0 or a.batch.n == 0 or a.batch.call_id_len == 0) {
+            batch_malformed = true;
+            var tmp: [160]u8 = undefined;
+            if (a.batch.n_invalid > 0) {
+                a.addNote("", std.fmt.bufPrint(&tmp, "{d} action(s) in your last call were malformed or unsupported; none of that call was executed.", .{a.batch.n_invalid}) catch "");
+            } else if (a.batch.n == 0) {
+                a.addNote("", "Your last computer call had no actions; nothing was executed.");
+            } else {
+                a.addNote("", "Your last computer call had no call_id; none of that call was executed.");
+            }
+            a.batch.n = 0;
+            a.batch.n_safety = 0;
+        }
+    }
+
+    const n_staged = a.n_fn_next;
+    a.n_fn_next = 0;
+    var fn_malformed = false;
+    for (a.staged_fns[0..n_staged]) |*f| {
+        if (f.call_id_len == 0 or f.name_len == 0) {
+            fn_malformed = true;
+            break;
+        }
+    }
+    if (batch_malformed and batch_had_safety and n_staged > 0) {
+        a.addNote("", "Function calls accompanying a malformed safety-gated computer call were not executed.");
+        clearDispatchedFns(a);
+    } else if (fn_malformed) {
+        a.addNote("", "One or more function calls were malformed (missing name or call_id); none of them was executed.");
+        clearDispatchedFns(a);
+    } else {
+        clearDispatchedFns(a);
+        a.n_fn = n_staged;
+        for (0..n_staged) |i| a.fns[i] = a.staged_fns[i];
+    }
+
+    if (a.have_batch and a.batch.call_id_len > 0) {
+        provider.copyId(&a.pending_call, &a.pending_call_len, a.batch.callId());
+    } else {
+        a.pending_call_len = 0;
+    }
+
+    if (!a.have_batch and a.n_fn == 0 and !batch_malformed and !fn_malformed) return a.finish(.done);
+    if ((batch_malformed or fn_malformed) and (!a.have_batch or a.batch.n == 0) and a.n_fn == 0) {
+        if (a.have_batch) a.summarizeBatch();
+        a.malformed += 1;
+        if (a.malformed > a.cfg.max_malformed) {
+            a.pushNote(.warning, "Stopped: the model repeatedly produced malformed actions.");
+            return a.finish(.failed);
+        }
+        a.phase = .executing;
+        return a.maybeBatchDone();
+    }
+    if (a.have_batch and a.batch.n > 0 and a.batch.n_safety > 0) {
+        a.summarizeBatch();
+        a.safety_proposal_id = a.next_safety_id;
+        a.next_safety_id +|= 1;
+        if (a.next_safety_id == 0) a.next_safety_id = 1;
+        a.phase = .awaiting_safety;
+        a.push(.{ .ask_safety = a.safety_proposal_id });
+        return;
+    }
+    a.phase = .executing;
+    if (a.n_fn > 0) dispatchFunctions(a);
+    if (a.have_batch) {
+        a.summarizeBatch();
+        if (a.batch.n > 0) executeBatch(a);
+    }
+    a.maybeBatchDone();
+}
+
 pub fn executeBatch(a: *Agent) void {
     a.batch_started = true;
     const b = &a.batch;
@@ -110,11 +209,12 @@ fn callText(a: *const Agent, buf: []u8, index: u8) []const u8 {
 
 pub fn maybeBatchDone(a: *Agent) void {
     if (a.phase != .executing) return;
-    if (!a.completed) return;
+    if (a.resp_state != .completed and a.resp_state != .incomplete) return;
     for (a.exec[0..a.n_exec]) |e| if (!e.resolved) return;
     for (a.fn_done[0..a.n_fn]) |d| if (!d) return;
-    // Every proposal is resolved and the head is committed: observe the result and report it.
+    // Every proposal is resolved: observe the result and continue (incomplete responses already dropped remote state).
     a.n_exec = 0;
+    if (a.resp_state == .incomplete) a.have_batch = false;
     a.phase = .observing;
     a.push(.capture);
 }
@@ -235,6 +335,8 @@ pub fn addNote(a: *Agent, prefix: []const u8, text: []const u8) void {
 
 pub fn finish(a: *Agent, o: Outcome) void {
     if (a.phase == .idle) return;
+    a.retireSafety();
+    a.clearStaged();
     a.phase = .idle;
     a.outcome = o;
     a.deadline = std.math.maxInt(u64);

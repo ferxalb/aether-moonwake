@@ -25,6 +25,19 @@ fn createSimRuntime(api_key: ?[]const u8) !*Runtime {
     });
 }
 
+/// No decision thread: tests that drive `rt.agent` directly own every ordering and every command.
+fn createManualRuntime(api_key: ?[]const u8) !*Runtime {
+    return Runtime.create(std.heap.c_allocator, .{
+        .simulate = true,
+        .manual_decision = true,
+        .confirm = .ui,
+        .takeover = false,
+        .api_key = api_key,
+        .settle_ns = 1 * std.time.ns_per_ms,
+        .settle_max_ns = 5 * std.time.ns_per_ms,
+    });
+}
+
 fn waitForFinished(rt: *Runtime, task_id: u64, timeout_ms: u64, out: *Event) bool {
     const dl = sync.now() + timeout_ms * std.time.ns_per_ms;
     while (rt.nextEvent(dl, out)) {
@@ -198,4 +211,47 @@ test "regression: UI projection recovers cleanly from local, warning, pause, and
     try std.testing.expect(!vm_fail.show_spinner);
     try std.testing.expect(!vm_fail.show_stop);
     try std.testing.expectEqual(hud_model.Mode.failed, vm_fail.mode);
+}
+
+test "regression: host-rejected safety confirmation never wedges agent and duplicate completion never double-counts usage" {
+    const rt = try createManualRuntime("sk-test-00000000000000000000");
+    defer rt.destroy();
+
+    // Host rejects safety confirmation when no tracked task is active -> agent is denied and stops immediately.
+    var s: moonwake.provider.Scratch = .{};
+    rt.agent.start(1, moonwake.moonwake_current_gen(rt.engine), "safety");
+    rt.agent.observed(2, 1);
+    const rid = rt.agent.req_id;
+    while (rt.agent.nextCmd()) |_| {}
+    moonwake.provider.copyId(&s.response_id, &s.response_id_len, "resp_rej");
+    rt.agent.providerEvent(3, rid, .started, &s);
+    s.batch = .{};
+    moonwake.provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_rej");
+    s.batch.n = 1;
+    s.batch.actions[0] = .{ .kind = .click, .x = 1, .y = 2 };
+    s.batch.n_safety = 1;
+    s.batch.safety[0] = .{};
+    moonwake.provider.copyId(&s.batch.safety[0].id, &s.batch.safety[0].id_len, "sc_rej");
+    rt.agent.providerEvent(4, rid, .computer_call, &s);
+    rt.agent.providerEvent(5, rid, .{ .completed = .{ .input_tokens = 40, .output_tokens = 10 } }, &s);
+    var pid: u64 = 0;
+    while (rt.agent.nextCmd()) |c| if (c == .ask_safety) {
+        pid = c.ask_safety;
+    };
+    try std.testing.expect(pid != 0);
+    @import("runtime_engine.zig").askSafety(rt, pid);
+    try std.testing.expectEqual(moonwake.agent.Phase.idle, rt.agent.phase);
+    try std.testing.expectEqual(moonwake.agent.Outcome.stopped, rt.agent.outcome);
+
+    // Duplicate completion on runtime.onProviderEvent accounts usage exactly once.
+    rt.agent.start(10, moonwake.moonwake_current_gen(rt.engine), "usage");
+    rt.agent.observed(11, 2);
+    const rid2 = rt.agent.req_id;
+    while (rt.agent.nextCmd()) |_| {}
+    moonwake.provider.copyId(&s.response_id, &s.response_id_len, "resp_u");
+    rt.onProviderEvent(rid2, .started, &s);
+    const before = rt.statsSnapshot().tokens_in;
+    rt.onProviderEvent(rid2, .{ .completed = .{ .input_tokens = 123, .output_tokens = 7 } }, &s);
+    rt.onProviderEvent(rid2, .{ .completed = .{ .input_tokens = 123, .output_tokens = 7 } }, &s);
+    try std.testing.expectEqual(before + 123, rt.statsSnapshot().tokens_in);
 }

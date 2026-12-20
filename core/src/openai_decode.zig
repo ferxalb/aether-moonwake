@@ -5,6 +5,22 @@ const hub_openai = @import("openai.zig");
 
 const provider = hub_openai.provider;
 
+fn isObject(raw: []const u8) bool {
+    return raw.len >= 2 and raw[0] == '{' and raw[raw.len - 1] == '}';
+}
+
+fn validRespId(resp: []const u8) ?[]const u8 {
+    const id = json.rawStr(resp, "id") orelse return null;
+    if (id.len == 0 or id.len > provider.max_id) return null;
+    return id;
+}
+
+fn invalidTerminal(s: *provider.Scratch, msg: []const u8) provider.Event {
+    s.failure = .{ .retryable = true };
+    s.failure.set(msg);
+    return .failed;
+}
+
 /// Decodes one Responses event (a WebSocket text message or an SSE `data:` payload).
 pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Event {
     const ty = json.rawStr(data, "type") orelse return .ignored;
@@ -14,7 +30,8 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
     }
     if (std.mem.eql(u8, ty, "response.created") or std.mem.eql(u8, ty, "response.in_progress")) {
         const resp = json.get(data, "response") orelse return .ignored;
-        const id = json.rawStr(resp, "id") orelse return .ignored;
+        if (!isObject(resp)) return .ignored;
+        const id = validRespId(resp) orelse return .ignored;
         provider.copyId(&s.response_id, &s.response_id_len, id);
         return if (std.mem.eql(u8, ty, "response.created")) .started else .ignored;
     }
@@ -23,17 +40,49 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
         return decodeItem(item, s);
     }
     if (std.mem.eql(u8, ty, "response.completed")) {
-        const resp = json.get(data, "response") orelse return .{ .completed = .{} };
-        if (json.rawStr(resp, "id")) |id| provider.copyId(&s.response_id, &s.response_id_len, id);
+        const resp = json.get(data, "response") orelse return invalidTerminal(s, "malformed response.completed: missing response");
+        if (!isObject(resp)) return invalidTerminal(s, "malformed response.completed: response is not an object");
+        const id = validRespId(resp) orelse return invalidTerminal(s, "malformed response.completed: missing or invalid id");
+        const st = json.rawStr(resp, "status") orelse return invalidTerminal(s, "malformed response.completed: missing status");
+        provider.copyId(&s.response_id, &s.response_id_len, id);
+        if (std.mem.eql(u8, st, "failed")) {
+            s.failure = .{};
+            fillFailure(&s.failure, json.get(resp, "error"));
+            return .failed;
+        }
+        if (std.mem.eql(u8, st, "incomplete")) {
+            var u = decodeUsage(resp);
+            u.incomplete = true;
+            return .{ .completed = u };
+        }
+        if (!std.mem.eql(u8, st, "completed")) {
+            return invalidTerminal(s, "malformed response.completed: unsupported status");
+        }
+        if (json.get(resp, "error")) |e| {
+            if (!json.isNull(e)) return invalidTerminal(s, "malformed response.completed: contradictory error field");
+        }
+        if (json.get(resp, "incomplete_details")) |d| {
+            if (!json.isNull(d)) return invalidTerminal(s, "malformed response.completed: contradictory incomplete_details");
+        }
         return .{ .completed = decodeUsage(resp) };
     }
     if (std.mem.eql(u8, ty, "response.incomplete")) {
-        const resp = json.get(data, "response") orelse return .{ .completed = .{} };
-        if (json.rawStr(resp, "id")) |id| provider.copyId(&s.response_id, &s.response_id_len, id);
+        // Scratch slots are reused across events: an event without an id must not inherit a stale one.
+        s.response_id_len = 0;
+        const resp = json.get(data, "response") orelse return .{ .completed = .{ .incomplete = true } };
+        if (!isObject(resp)) return invalidTerminal(s, "malformed response.incomplete: response is not an object");
+        const opt_id = validRespId(resp);
+        if (opt_id) |id| provider.copyId(&s.response_id, &s.response_id_len, id);
+        const st = json.rawStr(resp, "status");
+        if (st) |sv| {
+            if (!std.mem.eql(u8, sv, "incomplete")) return invalidTerminal(s, "malformed response.incomplete: invalid status");
+        }
         if (json.path(resp, &.{ "incomplete_details", "reason" })) |r| {
             var rb: [32]u8 = undefined;
             if (json.str(r, &rb)) |rs| {
-                if (std.mem.eql(u8, rs, "steered")) return .{ .incomplete_steered = decodeUsage(resp) };
+                if (std.mem.eql(u8, rs, "steered") and opt_id != null and st != null) {
+                    return .{ .incomplete_steered = decodeUsage(resp) };
+                }
             }
         }
         var u = decodeUsage(resp);
@@ -107,9 +156,9 @@ pub fn fillFailure(f: *provider.Failure, err_obj: ?[]const u8) void {
 
 pub fn decodeItem(item: []const u8, s: *provider.Scratch) provider.Event {
     const ity = json.rawStr(item, "type") orelse return .ignored;
-    // A call item that did not finish (status other than "completed") is a truncated proposal: never actionable.
+    // Items that did not finish (status other than "completed") are truncated proposals or partial claims.
     if (json.rawStr(item, "status")) |st| {
-        if (!std.mem.eql(u8, st, "completed") and (std.mem.eql(u8, ity, "computer_call") or std.mem.eql(u8, ity, "function_call"))) return .ignored;
+        if (!std.mem.eql(u8, st, "completed") and (std.mem.eql(u8, ity, "computer_call") or std.mem.eql(u8, ity, "function_call") or std.mem.eql(u8, ity, "message"))) return .ignored;
     }
     if (std.mem.eql(u8, ity, "computer_call")) {
         decodeComputerCall(item, &s.batch);

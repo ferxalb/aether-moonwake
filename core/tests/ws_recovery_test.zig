@@ -119,15 +119,15 @@ fn handleConn(fd: std.c.fd_t, st: *ServerState) void {
             // Reconnected session: complete cleanly
             sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_mock_3\"}}");
             sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Recovered after pause.\"}]}}");
-            sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mock_3\",\"usage\":{\"input_tokens\":100,\"output_tokens\":12}}}");
+            sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mock_3\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":12}}}");
             return;
         } else if (std.mem.eql(u8, ty, "response.steer")) {
             _ = st.steers_seen.fetchAdd(1, .acq_rel);
             sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.steer.accepted\",\"steer\":{\"id\":\"steer_1\",\"previous_response_id\":\"resp_mock_1\"}}");
-            sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_mock_1\",\"incomplete_details\":{\"reason\":\"steered\"}}}");
+            sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_mock_1\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"steered\"}}}");
             sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_mock_2\"}}");
             sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Steered cleanly.\"}]}}");
-            sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mock_2\",\"usage\":{\"input_tokens\":80,\"output_tokens\":10}}}");
+            sendServerFrame(fd, ws.Opcode.text, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mock_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":10}}}");
             // Deliberately drop socket afterwards to test reconnect recovery on next connection
             return;
         }

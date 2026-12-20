@@ -58,6 +58,7 @@ pub const ConfirmJob = struct {
     id: u64 = 0,
     task_id: u64 = 0,
     confirm_id: u64 = 0,
+    proposal_id: u64 = 0,
     gen: u32 = 0,
     text: [512]u8 = undefined,
     len: u16 = 0,

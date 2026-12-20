@@ -39,8 +39,14 @@ pub const ImageRef = struct {
     bytes: []const u8,
 };
 
+pub const TextStream = struct {
+    ctx: *anyopaque,
+    write: *const fn (*anyopaque, *json.Writer) void,
+};
+
 pub const Input = union(enum) {
     user_text: []const u8,
+    user_text_stream: TextStream,
     user_image: ImageRef,
     computer_output: struct {
         call_id: []const u8,
@@ -134,7 +140,7 @@ pub fn writeResponsesCreate(w: *json.Writer, r: Request) void {
         if (!first_item) w.byte(',');
         first_item = false;
         switch (r.inputs[i]) {
-            .user_text, .user_image => {
+            .user_text, .user_text_stream, .user_image => {
                 w.raw("{\"role\":\"user\",\"content\":[");
                 var j = i;
                 while (j < r.inputs.len) : (j += 1) {
@@ -144,6 +150,12 @@ pub fn writeResponsesCreate(w: *json.Writer, r: Request) void {
                             w.raw("{\"type\":\"input_text\",\"text\":");
                             w.str(t);
                             w.byte('}');
+                        },
+                        .user_text_stream => |ts| {
+                            if (j > i) w.byte(',');
+                            w.raw("{\"type\":\"input_text\",\"text\":\"");
+                            ts.write(ts.ctx, w);
+                            w.raw("\"}");
                         },
                         .user_image => |img| {
                             if (j > i) w.byte(',');

@@ -5,6 +5,7 @@
 //! Mutated exclusively on the single decision thread; published as value Snapshots to readers.
 const std = @import("std");
 const cm = @import("confirm_meta.zig");
+const confirm_ops = @import("task_lifecycle_confirm.zig");
 
 pub const summary_cap = 256;
 pub const confirm_text_cap = 512;
@@ -178,6 +179,7 @@ pub const Tracker = struct {
     confirm_id: u64 = 0,
     confirm_kind: ConfirmKind = .none,
     confirm_action_id: u64 = 0,
+    confirm_proposal_id: u64 = 0,
     confirm_gen: u32 = 0,
 
     started_ns: u64 = 0,
@@ -281,51 +283,18 @@ pub const Tracker = struct {
         t.revision += 1;
     }
 
-    pub fn beginConfirm(t: *Tracker, kind: ConfirmKind, action_id: u64, gen: u32, text: []const u8) ?u64 {
-        if (!t.isActive() or t.phase == .paused or t.phase == .stopping or t.phase == .awaiting_confirm) return null;
-        if (kind == .none or (kind == .action and action_id == 0) or gen != t.gen) return null;
-        const cid = t.reserveConfirmId();
-        t.phase = .awaiting_confirm;
-        t.confirm_id = cid;
-        t.confirm_kind = kind;
-        t.confirm_action_id = action_id;
-        t.confirm_gen = t.gen;
-        t.setConfirmText(text);
-        t.revision += 1;
-        return cid;
-    }
+    pub const beginConfirm = confirm_ops.beginConfirm;
+    pub const beginSafetyConfirm = confirm_ops.beginSafetyConfirm;
+    pub const retireConfirm = confirm_ops.retireConfirm;
+    pub const retireSafetyConfirm = confirm_ops.retireSafetyConfirm;
+    pub const resolveConfirm = confirm_ops.resolveConfirm;
+    pub const resolveSafetyConfirm = confirm_ops.resolveSafetyConfirm;
 
     /// Reserves a confirmation id without changing task state (standalone desk confirmations share the id space).
     pub fn reserveConfirmId(t: *Tracker) u64 {
         const cid = t.next_confirm_id;
         t.next_confirm_id += 1;
         return cid;
-    }
-
-    /// Retires a pending action confirmation whose action the engine rejected (expired, cancelled or replaced).
-    /// Only the matching action confirmation is cleared; a newer confirmation or a safety prompt is kept.
-    pub fn retireConfirm(t: *Tracker, action_id: u64) bool {
-        if (!t.isActive() or t.phase != .awaiting_confirm) return false;
-        if (t.confirm_kind != .action or t.confirm_action_id != action_id) return false;
-        t.phase = .working;
-        t.clearConfirm();
-        t.revision += 1;
-        return true;
-    }
-
-    /// Validates a confirmation answer before any mutation or engine dispatch.
-    /// Rejects stale, duplicate, wrong-kind, wrong-task, or wrong-generation answers.
-    pub fn resolveConfirm(t: *Tracker, task_id: u64, confirm_id: u64, action_id: u64, kind: ConfirmKind, gen: u32) bool {
-        if (!t.isActive() or t.phase != .awaiting_confirm) return false;
-        if (t.confirm_kind != kind) return false;
-        if (task_id != t.task_id or confirm_id != t.confirm_id or confirm_id == 0) return false;
-        if (kind == .action and action_id != t.confirm_action_id) return false;
-        if (gen != t.confirm_gen) return false;
-        if (t.gen != t.confirm_gen) return false;
-        t.phase = .working;
-        t.clearConfirm();
-        t.revision += 1;
-        return true;
     }
 
     pub fn pause(t: *Tracker, reason: PauseReason, summary: []const u8) bool {
@@ -417,10 +386,11 @@ pub const Tracker = struct {
         t.clearConfirm();
     }
 
-    fn clearConfirm(t: *Tracker) void {
+    pub fn clearConfirm(t: *Tracker) void {
         t.confirm_id = 0;
         t.confirm_kind = .none;
         t.confirm_action_id = 0;
+        t.confirm_proposal_id = 0;
         t.confirm_gen = 0;
         t.confirm_text_len = 0;
         t.confirm_meta = .{};
@@ -439,7 +409,7 @@ pub const Tracker = struct {
         t.summary_len = @intCast(n);
     }
 
-    fn setConfirmText(t: *Tracker, s: []const u8) void {
+    pub fn setConfirmText(t: *Tracker, s: []const u8) void {
         const n = utf8Len(s, confirm_text_cap);
         if (n > 0) @memcpy(t.confirm_text[0..n], s[0..n]);
         t.confirm_text_len = @intCast(n);

@@ -39,8 +39,8 @@ fn turn(a: *Agent, s: *provider.Scratch, i: usize, transport: openai.Transport, 
     a.providerEvent(10 * i + 3, rid, .started, s);
     fnCall(s, i, "press_element", "{\"label\":\"Save\"}");
     a.providerEvent(10 * i + 4, rid, .function_call, s);
-    a.functionResult(10 * i + 5, 0, true, result);
-    a.providerEvent(10 * i + 6, rid, .{ .completed = .{ .input_tokens = 100, .output_tokens = 10 } }, s);
+    a.providerEvent(10 * i + 5, rid, .{ .completed = .{ .input_tokens = 100, .output_tokens = 10 } }, s);
+    a.functionResult(10 * i + 6, 0, true, result);
     return w.slice();
 }
 
@@ -181,6 +181,8 @@ test "regress: typed text is not retained in the progress summary" {
     a.observed(1, 1);
     const rid = (try expectCmd(&a, .send)).send;
     a.requestSent(2);
+    provider.copyId(&s.response_id, &s.response_id_len, "resp_type");
+    a.providerEvent(2, rid, .started, &s);
     const item = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c1\",\"actions\":[{\"type\":\"type\",\"text\":\"hunter2-secret\"}]}}";
     try testing.expect(openai.decodeResponsesEvent(item, &s) == .computer_call);
     a.providerEvent(3, rid, .computer_call, &s);

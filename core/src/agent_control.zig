@@ -63,15 +63,23 @@ pub fn instruct(a: *Agent, now: u64, gen: u32, text: []const u8) void {
             _ = a.remember(.correction, .user, text);
         },
         .requesting => {
-            // If we already have a tentative response ID on a live WebSocket turn, attempt mid-turn steering.
-            if (a.tentative_len > 0 and !a.completed and !a.steer_active and text.len <= a.steer_text.len) {
+            // If we already have a tentative response ID on a live WebSocket turn and a free steer hold slot, attempt mid-turn steering.
+            if (a.tentative_len > 0 and a.resp_state == .none and !a.steer_active and a.ctx.canMarkSteered() and text.len <= a.steer_text.len) {
+                const rev = a.remember(.correction, .user, text);
+                if (rev == 0) {
+                    a.abandonRequest();
+                    a.dropExecution();
+                    a.phase = .observing;
+                    a.push(.capture);
+                    return;
+                }
                 const n = @min(text.len, a.steer_text.len);
                 @memcpy(a.steer_text[0..n], text[0..n]);
                 a.steer_text_len = @intCast(n);
                 provider.copyId(&a.steer_target, &a.steer_target_len, a.tentative[0..a.tentative_len]);
                 a.steer_active = true;
                 a.gen = gen;
-                a.steer_rev = a.remember(.correction, .user, text);
+                a.steer_rev = rev;
                 a.push(.{ .steer = a.req_id });
                 return;
             }
@@ -172,6 +180,7 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
     a.now = now;
     if (req_id != a.req_id) return; // abandoned request
     if (a.phase != .requesting and a.phase != .executing and a.phase != .awaiting_safety) return;
+    if (a.resp_state != .none) return; // no late/duplicate provider events after a terminal event
     a.got_event = true;
     a.first_event_deadline = std.math.maxInt(u64);
     switch (ev) {
@@ -179,9 +188,10 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
         .started => {
             const id = s.responseId();
             provider.copyId(&a.tentative, &a.tentative_len, id);
-            // If a successor response starts after an incomplete_steered, clear steer_active.
+            // If a successor response starts after an incomplete_steered, clear active steer state.
             if (a.steer_active and a.steer_target_len > 0 and !std.mem.eql(u8, id, a.steer_target[0..a.steer_target_len])) {
                 a.steer_active = false;
+                a.steer_rev = 0;
                 a.steer_text_len = 0;
                 a.steer_target_len = 0;
             }
@@ -198,7 +208,11 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
         .function_call => a.onFunctionCall(&s.call),
         .completed => |u| a.onCompleted(u, s),
         .incomplete_steered => |u| {
-            a.ctx.steered_rev = a.steer_rev;
+            if (a.tentative_len > 0 and s.response_id_len > 0 and !std.mem.eql(u8, s.responseId(), a.tentative[0..a.tentative_len])) return;
+            a.ctx.rollback();
+            a.final_len = 0;
+            a.clearStaged();
+            if (a.steer_rev != 0) a.ctx.markSteered(a.steer_rev);
             // Server interrupted the original response to apply our steer; keep reading for the automatic successor.
             a.usage_in += u.input_tokens;
             a.usage_out += u.output_tokens;
@@ -208,30 +222,33 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
             a.pushNote(.status, "Steering applied; receiving updated response.");
         },
         .steer_accepted => {
-            a.ctx.steered_rev = a.steer_rev; // the remote conversation holds the correction now: the next delta skips it
+            if (a.steer_rev != 0) a.ctx.markSteered(a.steer_rev); // remote conversation holds this correction: later delta skips it
             a.pushNote(.status, "Correction queued on live connection.");
         },
         .steer_pending => {
-            a.ctx.steered_rev = a.steer_rev;
+            if (a.steer_rev != 0) a.ctx.markSteered(a.steer_rev);
             // Server needs pending tool outputs before applying steer; do not resend the steer text.
             a.steer_active = false;
+            a.steer_rev = 0;
             a.steer_text_len = 0;
             a.pushNote(.status, "Steering queued; completing current tool turn.");
         },
         .steer_failed => {
+            a.reconcileUncertainOutcomes("steering failed");
+            if (a.steer_rev != 0) a.ctx.unmarkSteered(a.steer_rev);
             a.steer_rev = 0;
-            a.ctx.steered_rev = 0;
-            // Mid-turn steer was rejected (e.g. model/transport doesn't support it): fall back cleanly to
-            // abandon + fresh response.create carrying the user's correction.
             a.steer_active = false;
             a.steer_target_len = 0;
+            a.steer_text_len = 0;
             a.abandonRequest();
             a.dropExecution();
-            a.steer_text_len = 0;
             a.phase = .observing;
             a.push(.capture);
         },
-        .failed => a.onFailure(&s.failure),
+        .failed => {
+            a.reconcileUncertainOutcomes("provider response failed");
+            a.onFailure(&s.failure);
+        },
     }
 }
 
@@ -277,7 +294,7 @@ pub fn actionOutcome(a: *Agent, now: u64, action_id: u64, reason: u32, detail: u
 pub fn functionResult(a: *Agent, now: u64, index: u8, ok: bool, text: []const u8) void {
     a.now = now;
     if (a.phase == .idle) return;
-    if (index >= a.n_fn or a.fn_done[index]) return;
+    if (index >= a.n_fn or !a.fn_dispatched[index] or a.fn_done[index]) return;
     a.fn_done[index] = true;
     const prefix = if (ok) "ok: " else "error: ";
     @memcpy(a.fn_out[index][0..prefix.len], prefix);
@@ -289,11 +306,14 @@ pub fn functionResult(a: *Agent, now: u64, index: u8, ok: bool, text: []const u8
     if (a.phase == .executing) a.maybeBatchDone();
 }
 
-pub fn safetyAnswer(a: *Agent, now: u64, approved: bool) void {
+pub fn safetyAnswerFor(a: *Agent, now: u64, proposal_id: u64, approved: bool) void {
     a.now = now;
     if (a.phase != .awaiting_safety) return;
+    if (proposal_id == 0 or proposal_id != a.safety_proposal_id) return;
+    a.safety_proposal_id = 0;
     if (!approved) {
         a.pushNote(.warning, "You declined the provider safety check; the task was stopped.");
+        a.clearDispatchedFns();
         a.abandonRequest();
         a.dropExecution();
         return a.finish(.stopped);
@@ -301,6 +321,7 @@ pub fn safetyAnswer(a: *Agent, now: u64, approved: bool) void {
     a.n_acked = a.batch.n_safety;
     @memcpy(a.acked[0..a.n_acked], a.batch.safety[0..a.n_acked]);
     a.phase = .executing;
+    if (a.n_fn > 0) a.dispatchFunctions();
     a.executeBatch();
 }
 
@@ -315,7 +336,7 @@ pub fn tick(a: *Agent, now: u64) u64 {
         .requesting, .executing => {
             if (!a.got_event and now >= a.first_event_deadline) {
                 a.transportError(now, a.req_id, true, false, "no response from the provider (first-event timeout)");
-            } else if (!a.completed and now >= a.deadline) {
+            } else if (a.resp_state == .none and now >= a.deadline) {
                 a.transportError(now, a.req_id, true, false, "provider response timed out");
             }
         },
@@ -327,7 +348,7 @@ pub fn tick(a: *Agent, now: u64) u64 {
 pub fn nextDeadline(a: *const Agent) u64 {
     return switch (a.phase) {
         .backoff => a.deadline,
-        .requesting, .executing => if (a.completed) std.math.maxInt(u64) else @min(a.deadline, a.first_event_deadline),
+        .requesting, .executing => if (a.resp_state != .none) std.math.maxInt(u64) else @min(a.deadline, a.first_event_deadline),
         else => std.math.maxInt(u64),
     };
 }

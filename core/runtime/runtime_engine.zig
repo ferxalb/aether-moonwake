@@ -203,11 +203,34 @@ fn retireRejectedConfirm(rt: *Runtime, action_id: u64) void {
 }
 
 pub fn askConfirm(rt: *Runtime, kind: anytype, id: u64, text: []const u8) void {
-    askConfirmMeta(rt, kind, id, text, .{});
+    askConfirmFull(rt, kind, id, 0, text, .{});
 }
 
 /// As `askConfirm`, with the engine's structured description of the action, published in the same snapshot.
 pub fn askConfirmMeta(rt: *Runtime, kind: anytype, id: u64, text: []const u8, meta: moonwake.confirm_meta.Meta) void {
+    askConfirmFull(rt, kind, id, 0, text, meta);
+}
+
+pub fn askSafety(rt: *Runtime, proposal_id: u64) void {
+    var w = json.Writer.init(&rt.confirm_text);
+    w.raw("The model's provider flagged this step:\n");
+    for (rt.agent.safetyChecks()) |*s| {
+        w.raw("• ");
+        w.raw(if (s.message_len > 0) s.messageSlice() else s.codeSlice());
+        w.raw("\n");
+    }
+    w.raw("Allow AETHER Moonwake to continue?");
+    askConfirmFull(rt, .safety, 0, proposal_id, w.slice(), .{});
+}
+
+pub fn retireSafetyConfirm(rt: *Runtime, proposal_id: u64) void {
+    const prev_cid = rt.tracker.confirm_id;
+    if (!rt.tracker.retireSafetyConfirm(proposal_id)) return;
+    rt.publishSnapshot();
+    rt.emitCorrelated(.status, 0, rt.tracker.task_id, prev_cid, rt.tracker.revision, rt.tracker.gen, 0, "Pending safety confirmation withdrawn.");
+}
+
+fn askConfirmFull(rt: *Runtime, kind: anytype, id: u64, proposal_id: u64, text: []const u8, meta: moonwake.confirm_meta.Meta) void {
     const ckind: moonwake.task_lifecycle.ConfirmKind = if (kind == .safety) .safety else .action;
     const is_desk_step = kind != .safety and rt.local.active and rt.local.desk_internal and rt.local.action_id == id;
     var tid: u64 = 0;
@@ -215,7 +238,13 @@ pub fn askConfirmMeta(rt: *Runtime, kind: anytype, id: u64, text: []const u8, me
     var gen: u32 = undefined;
     if (rt.tracker.isActive()) {
         gen = rt.tracker.gen;
-        cid = rt.tracker.beginConfirm(ckind, id, gen, text) orelse return;
+        cid = if (ckind == .safety)
+            rt.tracker.beginSafetyConfirm(proposal_id, gen, text) orelse {
+                rt.agent.safetyAnswerFor(sync.now(), proposal_id, false);
+                return;
+            }
+        else
+            rt.tracker.beginConfirm(ckind, id, gen, text) orelse return;
         rt.tracker.confirm_meta = meta;
         tid = rt.tracker.task_id;
         rt.publishSnapshot();
@@ -227,19 +256,20 @@ pub fn askConfirmMeta(rt: *Runtime, kind: anytype, id: u64, text: []const u8, me
         rt.setDeskConfirm(.{ .confirm_id = cid, .action_id = id, .gen = gen });
         rt.emitCorrelated(.confirm_request, id, 0, cid, rt.tracker.revision, gen, 0, text);
     } else {
+        if (ckind == .safety) rt.agent.safetyAnswerFor(sync.now(), proposal_id, false);
         return;
     }
     const deny: Msg = if (kind == .safety)
-        .{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false }
+        .{ .kind = .safety_answer, .task_id = tid, .confirm_id = cid, .op_id = proposal_id, .gen = gen, .flag = false }
     else
         .{ .kind = .confirm, .a = id, .task_id = tid, .confirm_id = cid, .gen = gen, .flag = false };
     switch (rt.opts.confirm) {
-        .ui => rt.ui_confirm_pending = id, // the attached UI answers with confirm()/safety
+        .ui => rt.ui_confirm_pending = if (kind == .safety) 0 else id, // the attached UI answers with confirm()/safety
         // Automatic denials are applied here, on the decision thread, through the same correlated handler: they
         // never wait for space in the inbox this thread drains, so they cannot be lost.
         .deny => rt.handle(&deny),
         .dialog => {
-            var j: ConfirmJob = .{ .kind = kind, .id = id, .task_id = tid, .confirm_id = cid, .gen = gen };
+            var j: ConfirmJob = .{ .kind = kind, .id = id, .task_id = tid, .confirm_id = cid, .proposal_id = proposal_id, .gen = gen };
             const n = @min(text.len, j.text.len);
             @memcpy(j.text[0..n], text[0..n]);
             j.len = @intCast(n);

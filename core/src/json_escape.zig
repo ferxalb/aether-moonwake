@@ -18,6 +18,7 @@ const code: [256]u8 = blk: {
 pub fn fast(buf: []u8, len: usize, s: []const u8) ?usize {
     if (s.len > (buf.len -| len) / 6) return null;
     const V = @Vector(32, u8);
+    const V16 = @Vector(16, u8);
     var o = len;
     var i: usize = 0;
     while (i < s.len) {
@@ -28,6 +29,15 @@ pub fn fast(buf: []u8, len: usize, s: []const u8) ?usize {
                 @memcpy(buf[o..][0..32], s[i..][0..32]);
                 o += 32;
                 i += 32;
+                continue;
+            }
+        } else if (i + 16 <= s.len) {
+            const v: V16 = s[i..][0..16].*;
+            const bad = (v < @as(V16, @splat(0x20))) | (v == @as(V16, @splat('"'))) | (v == @as(V16, @splat('\\')));
+            if (!@reduce(.Or, bad)) {
+                @memcpy(buf[o..][0..16], s[i..][0..16]);
+                o += 16;
+                i += 16;
                 continue;
             }
         }

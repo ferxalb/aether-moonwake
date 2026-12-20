@@ -301,6 +301,7 @@ test "race: Pause keeps a valid outstanding function result without executing" {
     defer rt.destroy();
     const a = try beginModel(rt, "summarize the window");
     rt.agent.n_fn = 1;
+    rt.agent.fn_dispatched[0] = true;
     rt.agent.fn_done[0] = false;
     // Captured before the pause, as the worker does when it starts the operation.
     const gen = rt.agent.gen;
@@ -324,6 +325,7 @@ test "race: a function result is matched by its operation token, not the provide
     defer rt.destroy();
     const a = try beginModel(rt, "summarize the window");
     rt.agent.n_fn = 1;
+    rt.agent.fn_dispatched[0] = true;
     rt.agent.fn_done[0] = false;
     const gen = rt.agent.gen;
     const op = rt.beginFnOp(0);
@@ -347,6 +349,7 @@ test "race: Stop revokes outstanding function operations" {
     defer rt.destroy();
     const a = try beginModel(rt, "summarize the window");
     rt.agent.n_fn = 1;
+    rt.agent.fn_dispatched[0] = true;
     rt.agent.fn_done[0] = false;
     const gen = rt.agent.gen;
     const op = rt.beginFnOp(0);

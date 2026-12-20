@@ -53,20 +53,19 @@ test "agent: full turn with streaming overlap, rejection feedback and completion
     const item = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"call_1\",\"actions\":[{\"type\":\"click\",\"x\":10,\"y\":20},{\"type\":\"click\",\"x\":10,\"y\":20}]}}";
     try testing.expect(openai.decodeResponsesEvent(item, &s) == .computer_call);
     a.providerEvent(13, rid, .computer_call, &s);
-    // Execution starts before response.completed (streaming overlap).
+    // Proposal is staged: nothing executes before a valid terminal completion (MW-01).
+    try testing.expectEqual(Phase.requesting, a.phase);
+    while (a.nextCmd()) |c| try testing.expect(c == .note);
+    const done = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}", &s);
+    a.providerEvent(14, rid, done, &s);
     const p1 = (try expectCmd(&a, .propose)).propose;
     const p2 = (try expectCmd(&a, .propose)).propose;
     try testing.expectEqual(@as(u64, 5), p1.planned_at);
     try testing.expectEqual(@as(u32, 1), p1.gen);
     try testing.expectEqual(abi.ActionKind.click, p2.kind);
-    a.actionOutcome(14, p1.action_id, 0, abi.EffectDetail.seen);
-    a.actionOutcome(15, p2.action_id, abi.RejectReason.stale, 0);
-    try testing.expect(a.nextCmd() == null or true);
-    _ = drain(&a, &.{});
-    // Not observed yet: the response has not completed.
     try testing.expectEqual(Phase.executing, a.phase);
-    const done = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}", &s);
-    a.providerEvent(16, rid, done, &s);
+    a.actionOutcome(15, p1.action_id, 0, abi.EffectDetail.seen);
+    a.actionOutcome(16, p2.action_id, abi.RejectReason.stale, 0);
     _ = try expectCmd(&a, .capture);
     a.observed(20, 9);
     const send2 = try expectCmd(&a, .send);
@@ -86,9 +85,12 @@ test "agent: full turn with streaming overlap, rejection feedback and completion
     try testing.expect(std.mem.find(u8, w.slice(), "stale") != null);
     a.requestSent(21);
 
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\"}}", &s);
+    a.providerEvent(21, send2.send, .started, &s);
     _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done: clicked twice.\"}]}}", &s);
     a.providerEvent(22, send2.send, .{ .message = "Done: clicked twice." }, &s);
-    a.providerEvent(23, send2.send, .{ .completed = .{} }, &s);
+    const done2 = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}", &s);
+    a.providerEvent(23, send2.send, done2, &s);
     var cmds: [16]Cmd = undefined;
     const n = drain(&a, &cmds);
     try testing.expect(cmds[n - 1] == .finished and cmds[n - 1].finished == .done);
@@ -161,12 +163,14 @@ test "agent: safety checks require acknowledgement and are echoed" {
     a.providerEvent(1, rid, .started, &s);
     _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c\",\"actions\":[{\"type\":\"click\",\"x\":1,\"y\":1}],\"pending_safety_checks\":[{\"id\":\"sc\",\"code\":\"irrelevant_domain\",\"message\":\"m\"}]}}", &s);
     a.providerEvent(2, rid, .computer_call, &s);
-    _ = try expectCmd(&a, .ask_safety);
+    try testing.expect(a.nextCmd() == null); // nothing asks or executes before valid completion (MW-01)
+    const done_s = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}", &s);
+    a.providerEvent(3, rid, done_s, &s);
+    const spid = (try expectCmd(&a, .ask_safety)).ask_safety;
     try testing.expect(a.nextCmd() == null); // nothing executes before the human answers
-    a.safetyAnswer(3, true);
+    a.safetyAnswerFor(4, spid, true);
     const p = (try expectCmd(&a, .propose)).propose;
-    a.actionOutcome(4, p.action_id, 0, abi.EffectDetail.seen);
-    a.providerEvent(5, rid, .{ .completed = .{} }, &s);
+    a.actionOutcome(5, p.action_id, 0, abi.EffectDetail.seen);
     _ = try expectCmd(&a, .capture);
     a.observed(6, 2);
     _ = try expectCmd(&a, .send);
@@ -191,10 +195,11 @@ test "agent: function tools run locally and their outputs are returned" {
     a.providerEvent(1, rid, .started, &s);
     _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"f1\",\"name\":\"open_app\",\"arguments\":\"{\\\"name\\\":\\\"TextEdit\\\"}\"}}", &s);
     a.providerEvent(2, rid, .function_call, &s);
+    try testing.expect(a.nextCmd() == null); // staged until completion (MW-01)
+    const done_f = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}", &s);
+    a.providerEvent(3, rid, done_f, &s);
     const rf = (try expectCmd(&a, .run_function)).run_function;
     try testing.expectEqualStrings("open_app", a.functionCall(rf).nameSlice());
-    a.providerEvent(3, rid, .{ .completed = .{} }, &s);
-    try testing.expect(a.nextCmd().? == .note); // usage
     a.functionResult(4, rf, true, "TextEdit is frontmost");
     _ = try expectCmd(&a, .capture);
     a.observed(5, 2);
@@ -231,14 +236,15 @@ test "agent: mid-turn response.steer succeeds and handles incomplete_steered" {
     // Server accepts steer, ends resp_1 with incomplete(reason=steered), starts resp_2, completes
     try testing.expect(openai.decodeResponsesEvent("{\"type\":\"response.steer.accepted\",\"steer\":{\"id\":\"steer_1\",\"previous_response_id\":\"resp_1\"}}", &s) == .steer_accepted);
     a.providerEvent(4, rid, .steer_accepted, &s);
-    const inc = openai.decodeResponsesEvent("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"incomplete_details\":{\"reason\":\"steered\"}}}", &s);
+    const inc = openai.decodeResponsesEvent("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"steered\"}}}", &s);
     try testing.expect(inc == .incomplete_steered);
     a.providerEvent(5, rid, inc, &s);
     _ = openai.decodeResponsesEvent("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\"}}", &s);
     a.providerEvent(6, rid, .started, &s);
     _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Short plan.\"}]}}", &s);
     a.providerEvent(7, rid, .{ .message = "Short plan." }, &s);
-    a.providerEvent(8, rid, .{ .completed = .{} }, &s);
+    const done_st = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}", &s);
+    a.providerEvent(8, rid, done_st, &s);
     var cmds: [8]Cmd = undefined;
     const n = drain(&a, &cmds);
     try testing.expect(n > 0 and cmds[n - 1] == .finished and cmds[n - 1].finished == .done);
@@ -257,10 +263,12 @@ test "agent: prolonged pause disconnect stays paused and reconciles uncertain po
     a.providerEvent(2, rid, .started, &s);
     _ = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c1\",\"actions\":[{\"type\":\"click\",\"x\":100,\"y\":200}]}}", &s);
     a.providerEvent(3, rid, .computer_call, &s);
+    const done_p = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}", &s);
+    a.providerEvent(4, rid, done_p, &s);
     const prop = (try expectCmd(&a, .propose)).propose;
     // Host actually posted the click, then human took over before result arrived
     a.actionPosted(prop.action_id);
-    a.takeover(4);
+    a.takeover(5);
     try testing.expectEqual(Phase.paused, a.phase);
     _ = drain(&a, &.{});
 

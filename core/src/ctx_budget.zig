@@ -116,7 +116,9 @@ pub fn estimate(s: []const u8) u32 {
         const alpha = (lower >= @as(V, @splat('a'))) & (lower <= @as(V, @splat('z')));
         const digit = (v >= @as(V, @splat('0'))) & (v <= @as(V, @splat('9')));
         const cheap = alpha | digit | (v == @as(V, @splat(' ')));
-        non += @reduce(.Add, @select(u8, cheap, @as(V, @splat(0)), @as(V, @splat(1))));
+        // One mask bit per byte: a popcount cannot overflow, unlike a lane-wise checked add.
+        const costly: u32 = @bitCast(~cheap);
+        non += @popCount(costly);
     }
     var thirds: u64 = 0;
     for (s[i..]) |c| thirds += weight[c];

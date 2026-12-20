@@ -265,10 +265,12 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
         },
         .safety_answer => {
             if (m.gen != cur_gen) return;
-            if (!rt.tracker.resolveConfirm(m.task_id, m.confirm_id, 0, .safety, m.gen)) return;
+            const pid = rt.tracker.confirm_proposal_id;
+            if (m.op_id != 0 and m.op_id != pid) return;
+            if (!rt.tracker.resolveSafetyConfirm(m.task_id, m.confirm_id, pid, m.gen)) return;
             rt.ui_confirm_pending = 0;
             rt.publishSnapshot();
-            rt.agent.safetyAnswer(now, m.flag);
+            rt.agent.safetyAnswerFor(now, pid, m.flag);
         },
         .frame => rt.onFrame(m),
         .ax_ready => rt.applyAx(),
@@ -322,7 +324,7 @@ pub fn handle(rt: *Runtime, m: *const Msg) void {
 
 pub fn onProviderEvent(rt: *Runtime, req_id: u32, ev: provider.Event, s: *const provider.Scratch) void {
     const now = sync.now();
-    if (req_id == rt.agent.req_id) {
+    if (req_id == rt.agent.req_id and rt.agent.resp_state == .none) {
         if (rt.stats.last_ttfe_ns == 0 and ev != .ignored) rt.setStat("last_ttfe_ns", now - rt.send_ns);
         if (ev == .computer_call or ev == .function_call) {
             if (!rt.first_action_seen) {
@@ -330,14 +332,16 @@ pub fn onProviderEvent(rt: *Runtime, req_id: u32, ev: provider.Event, s: *const 
                 rt.setStat("last_ttfa_ns", now - rt.send_ns);
             }
         }
-        if (ev == .completed) {
-            const u = ev.completed;
-            rt.stats_mutex.lock();
-            rt.stats.tokens_in += u.input_tokens;
-            rt.stats.tokens_out += u.output_tokens;
-            rt.stats.tokens_cached += u.cached_tokens;
-            rt.stats_mutex.unlock();
-        }
     }
+    const prev_in = rt.agent.usage_in;
+    const prev_out = rt.agent.usage_out;
+    const prev_cached = rt.agent.usage_cached;
     rt.agent.providerEvent(now, req_id, ev, s);
+    if (rt.agent.usage_in != prev_in or rt.agent.usage_out != prev_out or rt.agent.usage_cached != prev_cached) {
+        rt.stats_mutex.lock();
+        rt.stats.tokens_in += rt.agent.usage_in - prev_in;
+        rt.stats.tokens_out += rt.agent.usage_out - prev_out;
+        rt.stats.tokens_cached += rt.agent.usage_cached - prev_cached;
+        rt.stats_mutex.unlock();
+    }
 }

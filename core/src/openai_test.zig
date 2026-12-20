@@ -44,7 +44,7 @@ test "decode lifecycle, function call, message and errors" {
     try testing.expectEqualStrings("{\"name\":\"TextEdit\"}", s.call.argsSlice());
     const msg = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}}";
     try testing.expectEqualStrings("Done.", decodeResponsesEvent(msg, &s).message);
-    const done = "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":1500,\"output_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":1024}}}}";
+    const done = "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1500,\"output_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":1024}}}}";
     const u = decodeResponsesEvent(done, &s).completed;
     try testing.expectEqual(@as(u32, 1500), u.input_tokens);
     try testing.expectEqual(@as(u32, 1024), u.cached_tokens);

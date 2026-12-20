@@ -239,6 +239,7 @@ pub const Writer = struct {
     /// Span of opaque payload (base64 image data) inside `buf`: not text, so token estimates skip it.
     opaque_start: usize = 0,
     opaque_len: usize = 0,
+    opaque_ok: bool = true,
 
     pub fn init(buf: []u8) Writer {
         return .{ .buf = buf };
@@ -249,6 +250,7 @@ pub const Writer = struct {
         w.overflow = false;
         w.opaque_start = 0;
         w.opaque_len = 0;
+        w.opaque_ok = true;
     }
 
     pub fn ok(w: *const Writer) bool {
@@ -341,7 +343,11 @@ pub const Writer = struct {
             w.overflow = true;
             return;
         }
-        if (w.opaque_len == 0) w.opaque_start = w.len;
+        if (w.opaque_len == 0) {
+            w.opaque_start = w.len;
+        } else if (w.opaque_start + w.opaque_len != w.len) {
+            w.opaque_ok = false;
+        }
         _ = enc.encode(w.buf[w.len .. w.len + n], bytes);
         w.opaque_len += n;
         w.len += n;
