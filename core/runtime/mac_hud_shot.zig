@@ -58,7 +58,7 @@ pub fn placeBackdrop() void {
 pub fn capture(path: [*:0]const u8) bool {
     const rtld_default: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))));
     const sym = dlsym(rtld_default, "CGWindowListCreateImageFromArray") orelse return false;
-    const create: CaptureFn = @ptrCast(sym);
+    const create: CaptureFn = @ptrCast(@alignCast(sym));
     const inf = std.math.inf(f64);
     const null_rect: cf.CGRect = .{ .origin = .{ .x = inf, .y = inf }, .size = .{ .width = 0, .height = 0 } };
     // The array holds raw window numbers (no retain callbacks), not objects.

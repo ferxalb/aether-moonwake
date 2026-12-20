@@ -71,13 +71,13 @@ test "record and replay a calculator procedure after the window moved" {
     var rec: Recorder = .{};
     try testing.expect(rec.begin("add_one", "calc", d.wins[c.w].app_hash));
     try press(d, &rec, "1", 10, 50, 50, "1", &c);
-    try press(d, &rec, "+", 20, 50, 50, "1", &c);
-    try press(d, &rec, "2", 30, 50, 50, "2", &c);
+    try press(d, &rec, "+", 20, 50, 50, "1+", &c);
+    try press(d, &rec, "2", 30, 50, 50, "1+2", &c);
     try press(d, &rec, "=", 40, 50, 50, "3", &c);
     const idx = try rec.finish(d, &store);
     try testing.expectEqual(@as(u8, 4), store.procs[idx].n_steps);
     try testing.expect(store.procs[idx].n_sig > 5);
-    // the two display-changing steps recorded a value expectation, others a weaker one
+    // every step changed the display, so every step recorded a value expectation
     try testing.expectEqual(ExpectKind.value_changed, store.procs[idx].steps[0].expect);
 
     // new session state: window moved, display cleared
@@ -88,7 +88,7 @@ test "record and replay a calculator procedure after the window moved" {
     var pressed: [8]u32 = undefined;
     var np: usize = 0;
     var disp: []const u8 = "0";
-    const results = [_][]const u8{ "1", "1", "2", "3" };
+    const results = [_][]const u8{ "1", "1+", "1+2", "3" };
     while (guard < 20) : (guard += 1) {
         switch (run.next(d, 100 + guard, null)) {
             .act => |a| {
@@ -103,6 +103,7 @@ test "record and replay a calculator procedure after the window moved" {
                 try testing.expectEqual(Verify.ok, run.poll(d, 200 + guard));
             },
             .done => break,
+            .wait => return error.TestUnexpectedResult,
             .fail => |f| {
                 std.debug.print("unexpected fail {s} at step {d}\n", .{ failName(f), run.step });
                 return error.TestUnexpectedResult;
@@ -286,8 +287,16 @@ test "a step whose target is covered, disabled or consequential is not executed 
     }
     d.endSnapshot(40, c.w);
     try testing.expectEqual(Fail.none, run.start(d, &store, idx, 41, false));
-    const nx = run.next(d, 41, null);
+    // A disabled control may be transient: the runner asks to observe again (bounded), then refuses.
+    var t: u64 = 41;
+    var waits: u32 = 0;
+    var nx = run.next(d, t, null);
+    while (nx == .wait) : (nx = run.next(d, t, null)) {
+        waits += 1;
+        t = nx.wait;
+    }
     try testing.expect(nx == .fail and nx.fail == .target_disabled);
+    try testing.expect(waits >= 1 and waits <= 4);
 }
 
 test "procedure: app identity survives X11 and AT-SPI spelling the app name in different case" {

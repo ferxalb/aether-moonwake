@@ -293,14 +293,22 @@ pub fn str(s: []const u8) ?CFStringRef {
     return CFStringCreateWithBytes(null, s.ptr, @intCast(s.len), kCFStringEncodingUTF8, 0);
 }
 
+pub const Utf8Result = struct { bytes: []const u8, truncated: bool };
+
+/// Copies a CFString (or nothing if `v` is not a string) into `out` as UTF-8, reporting whether all source characters fit.
+pub fn toUtf8Checked(v: ?CFTypeRef, out: []u8) Utf8Result {
+    const s = v orelse return .{ .bytes = out[0..0], .truncated = false };
+    if (CFGetTypeID(s) != CFStringGetTypeID()) return .{ .bytes = out[0..0], .truncated = false };
+    const len = CFStringGetLength(s);
+    if (len <= 0) return .{ .bytes = out[0..0], .truncated = false };
+    var used: CFIndex = 0;
+    const conv = CFStringGetBytes(s, .{ .location = 0, .length = len }, kCFStringEncodingUTF8, '?', 0, out.ptr, @intCast(out.len), &used);
+    return .{ .bytes = out[0..@intCast(used)], .truncated = conv < len };
+}
+
 /// Copies a CFString (or nothing if `v` is not a string) into `out` as UTF-8; returns the written slice.
 pub fn toUtf8(v: ?CFTypeRef, out: []u8) []const u8 {
-    const s = v orelse return out[0..0];
-    if (CFGetTypeID(s) != CFStringGetTypeID()) return out[0..0];
-    const len = CFStringGetLength(s);
-    var used: CFIndex = 0;
-    _ = CFStringGetBytes(s, .{ .location = 0, .length = len }, kCFStringEncodingUTF8, '?', 0, out.ptr, @intCast(out.len), &used);
-    return out[0..@intCast(used)];
+    return toUtf8Checked(v, out).bytes;
 }
 
 pub fn dict(keys: []const CFTypeRef, values: []const CFTypeRef) ?CFDictionaryRef {

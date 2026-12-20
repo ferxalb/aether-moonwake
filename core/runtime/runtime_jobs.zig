@@ -82,6 +82,8 @@ pub const LocalCmd = struct {
     query_len: u16 = 0,
     waiting_ax: bool = false,
     unverified: bool = false, // set just before finishLocal when the action was dispatched but not confirmed
+    transient: bool = false, // the engine rejected the action for a transient reason: it did not run
+    declined: bool = false, // the human declined the confirmation
     action_id: u64 = 0,
     candidates: [9]u64 = undefined,
     n_candidates: u8 = 0,
@@ -99,5 +101,6 @@ pub const DeskConfirm = struct {
     gen: u32 = 0,
 };
 
-/// Desk-step outcomes published through Runtime.desk_result (low two bits).
-pub const DeskOutcome = enum(u2) { not_executed = 0, done = 1, unverified = 2 };
+/// Desk-step outcomes published through Runtime.desk_result (low three bits). `retryable`: confirmed not executed for a
+/// transient reason (stale target, focus change, full queue); `declined`: the human refused the confirmation.
+pub const DeskOutcome = enum(u3) { not_executed = 0, done = 1, unverified = 2, retryable = 3, declined = 4 };

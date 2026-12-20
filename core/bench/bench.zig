@@ -413,6 +413,7 @@ pub fn main(init: std.process.Init) !void {
     try benchDesk(&b, gpa, iters);
     try bench_desk.benchPolicy(&b, iters);
     try @import("bench_guard.zig").benchGuard(&b, gpa, iters);
+    try @import("bench_replay.zig").benchReplay(&b, gpa, iters);
 }
 
 test {

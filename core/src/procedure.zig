@@ -71,6 +71,8 @@ pub const Procedure = struct {
     uses: u32 = 0,
     successes: u32 = 0,
     failures: u32 = 0,
+    /// Runs that ended without proof of the result (not a success, not a defect of the procedure).
+    unverified: u32 = 0,
     fail_streak: u8 = 0,
 
     pub fn nameSlice(p: *const Procedure) []const u8 {
@@ -236,6 +238,10 @@ pub const failName = procedure_run.failName;
 pub const Act = procedure_run.Act;
 pub const Next = procedure_run.Next;
 pub const Verify = procedure_run.Verify;
+pub const Exec = procedure_run.Exec;
+pub const RunOutcome = procedure_run.RunOutcome;
+pub const verify = @import("verify.zig");
+pub const recovery = @import("recovery.zig");
 pub const Runner = procedure_run.Runner;
 const hex = procedure_codec.hex;
 const putHex = procedure_codec.putHex;
@@ -258,4 +264,9 @@ test {
     _ = procedure_run;
     _ = procedure_codec;
     _ = procedure_test;
+    _ = verify;
+    _ = @import("procedure_verify_test.zig");
+    _ = @import("procedure_recover_test.zig");
+    _ = @import("procedure_closure_test.zig");
+    _ = recovery;
 }

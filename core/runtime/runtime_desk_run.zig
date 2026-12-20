@@ -107,143 +107,7 @@ pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
     return deskRunWithGen(rt, arg, out, moonwake.moonwake_current_gen(rt.engine));
 }
 
-pub fn deskRunWithGen(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u32) []const u8 {
-    rt.desk_op_mu.lock();
-    defer rt.desk_op_mu.unlock();
-    const P = moonwake.procedure;
-    var w = moonwake.resolve.BufWriter{ .buf = out };
-    var it = std.mem.tokenizeAny(u8, arg, " \t");
-    const name = it.next() orelse return "usage: proc run <name> [k=v ...]";
-    if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) return "stopped";
-    _ = rt.deskRefresh(1500);
-    if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) return "stopped";
-    rt.desk_mu.lock();
-    const s = rt.desk_s;
-    const d = s.desk;
-    s.n.proc_runs += 1;
-    const idx = s.store.find(name) orelse {
-        rt.desk_mu.unlock();
-        return "unknown procedure";
-    };
-    // Imported procedures stay untrusted until a human-approved run: `trusted=` is never granted implicitly.
-    const f = s.run.start(d, &s.store, idx, sync.now(), false);
-    if (f != .none) {
-        s.n.proc_refused += 1;
-        rt.desk_mu.unlock();
-        w.print("refused: {s}", .{P.failName(f)});
-        return out[0..w.len];
-    }
-    while (it.next()) |kv| {
-        const eq_at = std.mem.indexOfScalar(u8, kv, '=') orelse {
-            s.run.active = false;
-            rt.desk_mu.unlock();
-            return "parameters are k=v";
-        };
-        if (!s.run.setParam(kv[0..eq_at], kv[eq_at + 1 ..])) {
-            s.run.active = false;
-            rt.desk_mu.unlock();
-            return "bad parameter";
-        }
-    }
-    rt.desk_mu.unlock();
-    var steps: u32 = 0;
-    var result: ?P.Fail = null;
-    var cancelled = false;
-    while (true) {
-        if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
-            cancelled = true;
-            break;
-        }
-        _ = rt.deskRefresh(1500);
-        if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
-            cancelled = true;
-            break;
-        }
-        var act: P.Act = undefined;
-        var id: u64 = 0;
-        var lab: [64]u8 = undefined;
-        var lab_len: usize = 0;
-        var txt: [P.param_value_cap]u8 = undefined;
-        var txt_len: usize = 0;
-        {
-            rt.desk_mu.lock();
-            defer rt.desk_mu.unlock();
-            switch (s.run.next(d, sync.now(), null)) {
-                .done => break,
-                .fail => |why| {
-                    result = why;
-                    break;
-                },
-                .act => |a| act = a,
-            }
-            if (act.kind != .key) {
-                const e = d.elem(act.slot).?;
-                id = e.id;
-                lab_len = @min(e.label_len, lab.len);
-                @memcpy(lab[0..lab_len], e.label[0..lab_len]);
-            }
-            txt_len = @min(act.text.len, txt.len);
-            @memcpy(txt[0..txt_len], act.text[0..txt_len]);
-        }
-        const kind: DeskKind = switch (act.kind) {
-            .press, .focus, .select => .press,
-            .set_value => .set_value,
-            .key => .key,
-            .scroll => .scroll,
-        };
-        const step_arg: u32 = if (kind == .scroll) @as(u16, @bitCast(act.scroll_dy)) else act.key;
-        const ok = rt.deskStepWithGen(kind, id, lab[0..lab_len], txt[0..txt_len], step_arg, act.force_confirm, expected_gen) == .done;
-        if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
-            cancelled = true;
-            break;
-        }
-        rt.desk_mu.lock();
-        const bad = s.run.executed(sync.now(), ok, 1500 * std.time.ns_per_ms);
-        rt.desk_mu.unlock();
-        if (bad) |why| {
-            result = why;
-            break;
-        }
-        while (true) {
-            if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
-                cancelled = true;
-                break;
-            }
-            _ = rt.deskRefresh(1500);
-            // A Stop during the blocking refresh must surface as `stopped`, not as an expectation failure.
-            if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) {
-                cancelled = true;
-                break;
-            }
-            rt.desk_mu.lock();
-            const v = s.run.poll(d, sync.now());
-            rt.desk_mu.unlock();
-            if (v == .ok) break;
-            if (v == .failed) {
-                result = s.run.last_fail;
-                break;
-            }
-            sync.sleepNs(20 * std.time.ns_per_ms);
-        }
-        if (cancelled or result != null) break;
-        steps += 1;
-    }
-    // Commit boundary: the cancellation check runs under desk_mu, after any wait for the lock, so a Stop that landed
-    // while this thread waited records no result. The check is the linearization point: a Stop after it is ordered
-    // after the commit, and the verified result is kept.
-    rt.desk_mu.lock();
-    defer rt.desk_mu.unlock();
-    if (!rt.running.load(.acquire) or moonwake.moonwake_current_gen(rt.engine) != expected_gen) cancelled = true;
-    if (cancelled) {
-        s.run.active = false;
-        return "stopped";
-    }
-    const ok = result == null;
-    s.run.conclude(&s.store, idx, ok);
-    if (ok) s.n.proc_ok += 1 else s.n.proc_refused += 1;
-    if (ok) w.print("ok steps={d}", .{steps}) else w.print("failed: {s} at step {d} (best={d} runner-up={d})", .{ P.failName(result.?), s.run.failed_step + 1, s.run.last_res.score, s.run.last_res.second });
-    return out[0..w.len];
-}
+pub const deskRunWithGen = @import("runtime_desk_replay.zig").deskRunWithGen;
 
 pub const Target = union(enum) { slot: u32, refuse: []const u8 };
 
@@ -363,7 +227,20 @@ pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
         }
     }
     const outcome = rt.deskStep(kind, id, lab[0..lab_len], value, key, force);
-    const ok = outcome == .done;
+    // The engine's `Done` means it saw a change at the target. For a typed value, compare what the field now holds with
+    // the requested text exactly: a different, truncated or normalized value is unverified, not done.
+    var mismatch = false;
+    var refresh_failed = false;
+    if (outcome == .done and kind == .set_value and id != 0) {
+        if (!rt.deskRefresh(1500)) {
+            refresh_failed = true;
+        } else {
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            mismatch = !verifySetValueElem(rt.desk_s.desk.store.get(id), value);
+        }
+    }
+    const ok = outcome == .done and !refresh_failed and !mismatch;
     const recording = blk: {
         rt.desk_mu.lock();
         defer rt.desk_mu.unlock();
@@ -375,9 +252,19 @@ pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
         defer rt.desk_mu.unlock();
         rt.desk_s.rec.endStep(rt.desk_s.desk, ok);
     }
+    if (refresh_failed) return "Unverified: accessibility refresh failed; could not confirm the requested text (not counted as done).";
+    if (mismatch) return "Unverified: the field does not hold exactly the requested text, or its value cannot be read in full (not counted as done).";
     return switch (outcome) {
         .done => "Done.",
         .unverified => "Unverified: dispatched, but no observable effect was confirmed (not counted as done).",
         .not_executed => "Not executed (declined, stale, disabled or rejected by the engine).",
+        .retryable => "Not executed (the target changed before the action ran; nothing happened, resolve it again).",
+        .declined => "Not executed (declined by the human).",
     };
+}
+
+/// Exact verification requires a present element whose readable value matches `value` verbatim.
+pub fn verifySetValueElem(e: ?*const moonwake.elements.Element, value: []const u8) bool {
+    const el = e orelse return false;
+    return moonwake.procedure.verify.exactValue(el, value);
 }

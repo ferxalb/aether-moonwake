@@ -244,8 +244,10 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
     if (1 + ll > m.len) return rt.finishLocal(false, "Bad step.");
     const label = m.text[1 .. 1 + ll];
     const value = m.text[1 + ll .. m.len];
+    rt.local.transient = true; // the engine mirror may lag the desk: nothing ran, so observing again is safe
     const el = rt.engine.store.get(m.a) orelse return rt.finishLocal(false, "Target is not in the live accessibility state; nothing executed.");
     if (!std.mem.eql(u8, el.label[0..el.label_len], label)) return rt.finishLocal(false, "Target label changed; nothing executed.");
+    rt.local.transient = false;
     var win_id: u64 = rt.ax_copy[rt.lastAxIndex()].window_id;
     {
         rt.desk_mu.lock();
@@ -268,7 +270,8 @@ pub fn onDeskAct(rt: *Runtime, m: *const Msg) void {
 }
 
 /// Tool thread: run one step and wait for the engine's verdict (up to a human-confirmation timeout when forced).
-pub const StepOutcome = enum { done, unverified, not_executed };
+/// `retryable`: confirmed not executed for a transient reason. `declined`: the human refused. Neither ran.
+pub const StepOutcome = enum { done, unverified, not_executed, retryable, declined };
 
 /// Binds the step to the generation current when it is issued: a Stop or takeover that lands before the decision
 /// thread executes it cancels it (it never adopts a later generation).
@@ -300,10 +303,12 @@ pub fn deskStepWithGen(rt: *Runtime, kind: DeskKind, id: u64, label: []const u8,
     const deadline = sync.now() + wait;
     while (true) {
         const r = rt.desk_result.load(.acquire);
-        if (r >> 2 == req) return switch (@as(jobs.DeskOutcome, @fromBackingInt(@intCast(@as(u2, @truncate(r)))))) {
+        if (r >> 3 == req) return switch (@as(jobs.DeskOutcome, @fromBackingInt(@intCast(@as(u3, @truncate(r)))))) {
             .done => .done,
             .unverified => .unverified,
             .not_executed => .not_executed,
+            .retryable => .retryable,
+            .declined => .declined,
         };
         if (!rt.running.load(.acquire)) return .not_executed;
         if (expected_gen) |g| if (moonwake.moonwake_current_gen(rt.engine) != g) return .not_executed;

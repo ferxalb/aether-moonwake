@@ -122,6 +122,19 @@ check "missing parameter is refused" $(has "$out" "failed\|refused"; echo $?)
 out=$(dk "proc run fill name=bob")
 check "procedure replays with a new value" $(has "$out" "ok steps=1"; echo $?)
 check "app state: new text present" $([ "$(state entry)" = "bob" ]; echo $?)
+# 6b. Semantic verification end to end, judged by the application's own state file.
+out=$(dk "proc run fill name=bob")
+check "a value already shown before the replay is unverified, never ok" $(has "$out" "unverified: preexisting_state"; echo $?) "$out"
+check "app state: text still bob" $([ "$(state entry)" = "bob" ]; echo $?)
+long=$(printf 'q%.0s' $(seq 1 110))
+out=$(dk "proc run fill name=$long")
+check "a value too long to be observed in full is unverified, not ok" $(has "$out" "unverified: value_truncated"; echo $?) "$out"
+check "app state: the action itself ran with the full text" $([ "$(state entry)" = "$long" ]; echo $?)
+out=$(dk "proc list")
+check "unverified runs are counted apart and do not invalidate the procedure" $(has "$out" "state=valid" && has "$out" "unverified=2"; echo $?) "$out"
+out=$(dk "proc run fill name=carol")
+check "the procedure still replays and verifies after unverified runs" $(has "$out" "ok steps=1"; echo $?) "$out"
+check "app state: carol" $([ "$(state entry)" = "carol" ]; echo $?)
 dk "proc save $WORK/procs.txt" >/dev/null
 check "saved procedures never contain typed values" $(! grep -q "alice\|bob" "$WORK/procs.txt"; echo $?)
 

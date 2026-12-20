@@ -86,7 +86,7 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
         if (std.mem.startsWith(u8, cmd, "proc ") and !std.mem.startsWith(u8, cmd, "proc list") and !std.mem.startsWith(u8, cmd, "proc info") and !std.mem.startsWith(u8, cmd, "proc drop")) {
             drain(rt);
             const res = rt.deskProc(cmd[5..], img_buf[0..@min(img_buf.len, 4096)]);
-            return textResult(w, res, std.mem.startsWith(u8, res, "refused") or std.mem.startsWith(u8, res, "failed") or std.mem.startsWith(u8, res, "usage") or std.mem.startsWith(u8, res, "unknown") or std.mem.startsWith(u8, res, "cannot") or std.mem.startsWith(u8, res, "bad") or std.mem.eql(u8, res, "stopped"));
+            return textResult(w, res, std.mem.startsWith(u8, res, "refused") or std.mem.startsWith(u8, res, "failed") or std.mem.startsWith(u8, res, "unverified") or std.mem.startsWith(u8, res, "usage") or std.mem.startsWith(u8, res, "unknown") or std.mem.startsWith(u8, res, "cannot") or std.mem.startsWith(u8, res, "bad") or std.mem.eql(u8, res, "stopped"));
         }
         if (refresh) _ = rt.deskRefresh(1500);
         const out = img_buf[0..@min(img_buf.len, 64 * 1024)];

@@ -157,7 +157,7 @@ pub const Store = struct {
         e.value_hash = vh;
         e.label_len = @intCast(label.len);
         e.value_len = @intCast(value.len);
-        e.truncated = label.len < u.label.len or (!secure and value.len < raw_value.len);
+        e.truncated = label.len < u.label.len or (!secure and (value.len < raw_value.len or u.flags & abi.AxFlag.value_truncated != 0));
         @memcpy(e.label[0..label.len], label);
         if (secure) @memset(&e.value, 0) else @memcpy(e.value[0..value.len], value);
         e.ver = ver;
