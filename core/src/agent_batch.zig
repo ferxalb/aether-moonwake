@@ -45,11 +45,13 @@ pub fn commitProposals(a: *Agent) void {
     const batch_had_safety = a.have_batch and a.batch.n_safety > 0;
     var batch_malformed = false;
     if (a.have_batch) {
-        if (a.batch.n_invalid > 0 or (a.batch.n > 0 and a.batch.call_id_len == 0)) {
+        if (a.batch.n_invalid > 0 or a.batch.n == 0 or a.batch.call_id_len == 0) {
             batch_malformed = true;
             var tmp: [160]u8 = undefined;
             if (a.batch.n_invalid > 0) {
                 a.addNote("", std.fmt.bufPrint(&tmp, "{d} action(s) in your last call were malformed or unsupported; none of that call was executed.", .{a.batch.n_invalid}) catch "");
+            } else if (a.batch.n == 0) {
+                a.addNote("", "Your last computer call had no actions; nothing was executed.");
             } else {
                 a.addNote("", "Your last computer call had no call_id; none of that call was executed.");
             }

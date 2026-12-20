@@ -25,6 +25,19 @@ fn createSimRuntime(api_key: ?[]const u8) !*Runtime {
     });
 }
 
+/// No decision thread: tests that drive `rt.agent` directly own every ordering and every command.
+fn createManualRuntime(api_key: ?[]const u8) !*Runtime {
+    return Runtime.create(std.heap.c_allocator, .{
+        .simulate = true,
+        .manual_decision = true,
+        .confirm = .ui,
+        .takeover = false,
+        .api_key = api_key,
+        .settle_ns = 1 * std.time.ns_per_ms,
+        .settle_max_ns = 5 * std.time.ns_per_ms,
+    });
+}
+
 fn waitForFinished(rt: *Runtime, task_id: u64, timeout_ms: u64, out: *Event) bool {
     const dl = sync.now() + timeout_ms * std.time.ns_per_ms;
     while (rt.nextEvent(dl, out)) {
@@ -201,7 +214,7 @@ test "regression: UI projection recovers cleanly from local, warning, pause, and
 }
 
 test "regression: host-rejected safety confirmation never wedges agent and duplicate completion never double-counts usage" {
-    const rt = try createSimRuntime("sk-test-00000000000000000000");
+    const rt = try createManualRuntime("sk-test-00000000000000000000");
     defer rt.destroy();
 
     // Host rejects safety confirmation when no tracked task is active -> agent is denied and stops immediately.

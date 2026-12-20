@@ -310,6 +310,7 @@ test {
     _ = @import("ctx_regress_test.zig");
     _ = @import("ctx_closure_test.zig");
     _ = @import("ctx_pr16_test.zig");
+    _ = @import("ctx_terminal_test.zig");
     _ = @import("ctx_sim_test.zig");
     _ = agent_ctx;
     _ = @import("ctx_budget.zig");

@@ -67,6 +67,8 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
         return .{ .completed = decodeUsage(resp) };
     }
     if (std.mem.eql(u8, ty, "response.incomplete")) {
+        // Scratch slots are reused across events: an event without an id must not inherit a stale one.
+        s.response_id_len = 0;
         const resp = json.get(data, "response") orelse return .{ .completed = .{ .incomplete = true } };
         if (!isObject(resp)) return invalidTerminal(s, "malformed response.incomplete: response is not an object");
         const opt_id = validRespId(resp);
