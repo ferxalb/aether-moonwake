@@ -126,6 +126,18 @@ pub fn sendRequest(rt: *Runtime, req_id: u32) void {
     // byte-identical prefix that the provider can serve from its prompt cache.
     const map_head = "Current live desktop map (compact structured observation; prefer press_element/press_elements/set_text over pixel clicks):\n";
     var ctx_buf: [map_head.len + 4096]u8 = undefined;
+    // Admission comes first: it may compact the session store or rotate the provider conversation, and both
+    // decide how this turn's map is sent. The map is bounded by ctx_buf, which is the size admitted.
+    switch (rt.agent.admit(.{
+        .transport = if (rt.httpTransport()) .http else .websocket,
+        .instructions = rt.instructions[0..rt.instructions_len],
+        .image_bytes = rt.obs_jpeg_len,
+        .map_bytes = ctx_buf.len,
+    })) {
+        .ok => {},
+        .rotated => guard.resetBaseline(rt),
+        .capacity => return rt.agent.transportError(sync.now(), req_id, false, false, "context capacity exceeded"),
+    }
     @memcpy(ctx_buf[0..map_head.len], map_head);
     var ctx: []const u8 = "";
     {
@@ -157,7 +169,7 @@ pub fn sendRequest(rt: *Runtime, req_id: u32) void {
         });
     }
     if (!w.ok()) {
-        rt.agent.transportError(sync.now(), req_id, false, false, "request too large");
+        rt.agent.transportError(sync.now(), req_id, false, false, if (rt.agent.cap_fault) "context capacity exceeded" else "request too large");
         return;
     }
     if (rt.link_dead.load(.acquire)) {

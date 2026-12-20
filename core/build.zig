@@ -241,13 +241,15 @@ pub fn build(b: *std.Build) void {
     addTool(b, "sim", "sim/sim.zig", target, optimize, core, use_llvm, "Run the deterministic simulator");
     addTool(b, "workloads", "sim/workloads.zig", target, optimize, core, use_llvm, "Run the task-driven workload simulator");
     addTool(b, "replay", "tools/replay.zig", target, optimize, core, use_llvm, "Replay a trace and hash the command stream");
-    addTool(b, "bench", "bench/bench.zig", target, .ReleaseFast, b.addModule("moonwake_fast", .{
+    const fast = b.addModule("moonwake_fast", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
         .stack_protector = ssp, // benchmark what ships
         .link_libc = if (ssp) true else null,
-    }), use_llvm, "Run benchmarks (ReleaseFast)");
+    });
+    addTool(b, "bench", "bench/bench.zig", target, .ReleaseFast, fast, use_llvm, "Run benchmarks (ReleaseFast)");
+    addTool(b, "bench-context", "bench/bench_context.zig", target, .ReleaseFast, fast, use_llvm, "Run context-engine benchmarks (ReleaseFast)");
 }
 
 fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, core: *std.Build.Module, use_llvm: ?bool, desc: []const u8) void {

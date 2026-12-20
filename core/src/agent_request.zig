@@ -6,6 +6,7 @@ const openai = @import("openai.zig");
 const json = @import("json.zig");
 const keys = @import("keys.zig");
 const hub_agent = @import("agent.zig");
+const compile = @import("ctx_compile.zig");
 
 const context = hub_agent.context;
 const max_fn = hub_agent.max_fn;
@@ -33,34 +34,45 @@ pub const RequestOptions = struct {
     context: []const u8 = "",
 };
 
-/// Writes the request for the current `send` command into `w`.
+/// Bytes of the stack buffer holding the rebuilt (or delta) context plus the transient tail.
+const intro_cap = 40 * 1024;
+const tail_cap = notes_cap + max_fn * (512 + 96) + provider.max_safety * 300 + 512;
+
+/// Writes the request for the current `send` command into `w`. Admission runs here when the host did not run it
+/// before building the desktop map. A capacity fault marks the writer failed: nothing is dispatched.
 pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
-    var inputs: [4 + max_fn]openai.Input = undefined;
+    if (!a.plan.admitted) {
+        const v = a.admit(.{ .transport = o.transport, .instructions = o.instructions, .image_bytes = o.screenshot.bytes.len, .map_bytes = o.context.len, .local_tools = o.local_tools });
+        if (v == .capacity) {
+            w.overflow = true;
+            return;
+        }
+    }
+    var inputs: [5 + max_fn]openai.Input = undefined;
     var n: usize = 0;
     var lane_buf: [16]u8 = undefined;
     const lane: ?[]const u8 = if (a.lane == 0) null else std.fmt.bufPrint(&lane_buf, "l{d}", .{a.lane % 30}) catch null;
-    var intro: [goal_cap + 1600 + notes_cap + max_fn * (512 + 96)]u8 = undefined;
+    var intro: [intro_cap]u8 = undefined;
     // HTTP requests run with store=false, so the provider keeps no response to chain from: every HTTP turn is a
     // fresh, self-contained chain. WebSocket mode chains through the connection-local cache.
     const chained = a.head_len > 0 and o.transport == .websocket;
     if (!chained) {
-        // Fresh chain (first turn, HTTP, or the provider lost the conversation): goal + bounded summary + screen.
+        // Fresh chain (first turn, HTTP, rotation, or the provider lost the conversation): rebuilt from the
+        // session store (task, exact user instructions, unresolved effects, history within budget) + screen.
+        const r = compile.fresh(&a.ctx, intro[0 .. intro_cap - tail_cap], a.step > 1, a.plan.hist_tokens) catch {
+            a.cap_fault = true;
+            w.overflow = true;
+            return;
+        };
         var iw = json.Writer.init(&intro);
-        iw.raw("Task: ");
-        iw.raw(a.goal[0..a.goal_len]);
-        if (a.step > 1) { // step counts the request being written
-            iw.raw("\n\nProgress so far (local summary; the earlier conversation is no longer available):\n");
-            var sb: [1200]u8 = undefined;
-            const sn = a.ctx.formatSummary(-1, 0, a.obs_seq, a.gen, &sb);
-            iw.raw(sb[0..@min(sn, sb.len)]);
-        }
-        for (0..if (a.head_len > 0) a.n_fn else 0) |i| {
+        iw.len = r.len;
+        for (0..a.n_fn) |i| {
             iw.raw("\n\nResult of ");
             iw.raw(a.fns[i].nameSlice());
             iw.raw(": ");
             iw.raw(a.fn_out[i][0..a.fn_out_len[i]]);
         }
-        if (a.head_len > 0 and a.n_acked > 0) {
+        if (a.n_acked > 0) {
             // No computer call to acknowledge on a fresh chain: tell the model what the user approved.
             iw.raw("\n\nThe user approved these safety checks for the next step:");
             for (a.acked[0..a.n_acked]) |*c| {
@@ -72,6 +84,12 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
         if (a.notes_len > 0) {
             iw.raw("\n\n");
             iw.raw(a.notes[0..a.notes_len]);
+        }
+        if (a.notes_dropped > 0) iw.print("\n({d} status notes were omitted for lack of space.)", .{a.notes_dropped});
+        if (!iw.ok()) {
+            a.cap_fault = true;
+            w.overflow = true;
+            return;
         }
         inputs[n] = .{ .user_text = iw.slice() };
         n += 1;
@@ -89,6 +107,15 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
         }
         for (0..a.n_fn) |i| {
             inputs[n] = .{ .function_output = .{ .call_id = a.fns[i].callId(), .output = a.fn_out[i][0..a.fn_out_len[i]] } };
+            n += 1;
+        }
+        const dn = compile.delta(&a.ctx, &intro) catch {
+            a.cap_fault = true;
+            w.overflow = true;
+            return;
+        };
+        if (dn > 0) {
+            inputs[n] = .{ .user_text = intro[0..dn] };
             n += 1;
         }
         if (a.notes_len > 0) {
@@ -115,6 +142,7 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
         .reasoning_effort = o.reasoning_effort,
         .detail_original = o.detail_original,
         .local_tools = o.local_tools,
+        .max_output_tokens = a.cfg.limits.reserved_output,
         .inputs = inputs[0..n],
     });
 }
@@ -145,6 +173,7 @@ pub fn resetTask(a: *Agent) void {
     a.n_fn = 0;
     a.notes_len = 0;
     a.sent_notes = 0;
+    a.notes_dropped = 0;
     a.final_len = 0;
     a.n_acked = 0;
     a.have_obs = false;
@@ -156,12 +185,17 @@ pub fn resetTask(a: *Agent) void {
 }
 
 pub fn setGoal(a: *Agent, goal: []const u8) void {
-    const n = @min(goal.len, goal_cap);
+    const n = context.clipLen(goal, goal_cap);
     @memcpy(a.goal[0..n], goal[0..n]);
     a.goal_len = @intCast(n);
 }
 
 pub fn sendRequest(a: *Agent) void {
+    if (a.cap_fault) {
+        a.pushNote(.warning, "Stopped: the mandatory context cannot be stored within its capacity.");
+        return a.finish(.failed);
+    }
+    a.plan.admitted = false;
     if (a.step >= a.cfg.max_steps) {
         a.pushNote(.warning, "Stopped: step limit reached.");
         return a.finish(.failed);
@@ -185,6 +219,7 @@ pub fn sendRequest(a: *Agent) void {
 pub fn abandonRequest(a: *Agent) void {
     if (a.phase == .requesting or a.phase == .executing or a.phase == .awaiting_safety) {
         if (!a.completed) {
+            a.ctx.rollback();
             a.push(.{ .abandon = a.req_id });
             a.lane +%= 1; // continue on a fresh lane so the abandoned response never blocks the next one
         }
@@ -238,13 +273,17 @@ pub fn onFunctionCall(a: *Agent, f: *const provider.FunctionCall) void {
     a.fn_out_len[i] = 0;
     a.n_fn_next += 1;
     a.n_fn = a.n_fn_next;
-    a.ctx.push(a.now, a.gen, context.TurnRole.tool_call, f.nameSlice());
+    a.fn_rev[i] = a.recordCall(f);
     a.phase = .executing;
     a.push(.{ .run_function = i });
 }
 
 pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) void {
+    if (a.completed) return; // a duplicate completion is applied exactly once
     a.completed = true;
+    a.ctx.commit();
+    a.reconcile(u);
+    if (u.incomplete) a.pushNote(.warning, "The response ended incomplete (output limit or provider cut-off).");
     a.usage_in += u.input_tokens;
     a.usage_out += u.output_tokens;
     a.usage_cached += u.cached_tokens;
@@ -257,6 +296,7 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
     if (a.sent_acked) a.n_acked = 0;
     a.sent_acked = false;
     // Drop the notes the completed request carried; keep notes added since (e.g. rejections during streaming).
+    a.notes_dropped = 0;
     const keep = a.notes_len - @min(a.sent_notes, a.notes_len);
     std.mem.copyForwards(u8, a.notes[0..keep], a.notes[a.notes_len - keep .. a.notes_len]);
     a.notes_len = keep;
@@ -287,11 +327,10 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
 
 pub fn onFailure(a: *Agent, f: *const provider.Failure) void {
     a.pushNote(.warning, f.messageSlice());
+    a.ctx.rollback();
     if (f.lost_state or (a.have_batch and a.batch_started)) {
         // The provider no longer has (or never committed) the conversation we were extending.
-        a.head_len = 0;
-        a.pending_call_len = 0;
-        a.n_fn = 0;
+        a.dropRemote();
         if (f.lost_state) a.addNote("", "(The conversation was restarted after the provider lost its state.)");
     }
     a.dropExecution();

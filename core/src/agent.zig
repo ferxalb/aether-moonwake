@@ -13,7 +13,7 @@
 //! - Cancellation is a request-id bump: events of an abandoned request are ignored on arrival, so a correction or a
 //!   takeover never waits for the network.
 //! - Bounded context: the server keeps conversation state while it can; when it loses it, the loop restarts the
-//!   chain from the goal plus a bounded local summary (context.zig) and a fresh screenshot.
+//!   chain from the goal plus a bounded local summary (session.zig) and a fresh screenshot.
 const std = @import("std");
 const abi = @import("abi.zig");
 const provider = @import("provider.zig");
@@ -23,10 +23,12 @@ const keys = @import("keys.zig");
 const agent_control = @import("agent_control.zig");
 const agent_request = @import("agent_request.zig");
 const agent_batch = @import("agent_batch.zig");
+const agent_ctx = @import("agent_ctx.zig");
+const budget = @import("ctx_budget.zig");
 const agent_test = @import("agent_test.zig");
 const drain = agent_test.drain;
 const expectCmd = agent_test.expectCmd;
-pub const context = @import("context.zig");
+pub const context = @import("session.zig");
 
 pub const Phase = enum(u8) {
     idle,
@@ -82,6 +84,9 @@ pub const Config = struct {
     /// Whole response.
     request_timeout_ns: u64 = 180 * std.time.ns_per_s,
     retry_base_ns: u64 = 500 * std.time.ns_per_ms,
+    /// Model context limits used for admission and output reservation.
+    limits: budget.Limits = .{},
+    thresholds: budget.Thresholds = .{},
 };
 
 pub const max_fn = 4;
@@ -98,6 +103,8 @@ const Exec = struct {
     posted: bool = false,
     resolved: bool = false,
     effect_none: bool = false,
+    /// store revision of this action's call record
+    rev: u32 = 0,
 };
 
 pub const Agent = struct {
@@ -112,6 +119,15 @@ pub const Agent = struct {
     goal: [goal_cap]u8 = undefined,
     goal_len: u16 = 0,
     ctx: context.Context = .{},
+    /// Confirmed provider-side conversation size and the last admission plan (see agent_ctx.zig).
+    remote: agent_ctx.Remote = .{},
+    plan: agent_ctx.Plan = .{},
+    calib: budget.Calib = .{},
+    rotations: u32 = 0,
+    /// Mandatory context could not be stored or sent: the task stops before the next dispatch.
+    cap_fault: bool = false,
+    /// Store revision of each pending function call (its result pairs with it).
+    fn_rev: [max_fn]u32 = @splat(0),
 
     /// committed conversation head (a completed response)
     head: [provider.max_id]u8 = undefined,
@@ -155,6 +171,8 @@ pub const Agent = struct {
     notes_len: u16 = 0,
     final: [final_cap]u8 = undefined,
     final_len: u16 = 0,
+    /// status notes dropped because the note buffer was full (reported in the next request)
+    notes_dropped: u16 = 0,
 
     cmds: [cmd_cap]Cmd = undefined,
     cmd_head: u8 = 0,
@@ -230,6 +248,13 @@ pub const Agent = struct {
     pub const push = agent_batch.push;
     pub const pushNote = agent_batch.pushNote;
     pub const stashNote = agent_batch.stashNote;
+    pub const Admit = agent_ctx.Admit;
+    pub const Verdict = agent_ctx.Verdict;
+    pub const admit = agent_ctx.admit;
+    pub const remember = agent_ctx.remember;
+    pub const dropRemote = agent_ctx.dropRemote;
+    pub const recordCall = agent_ctx.recordCall;
+    pub const reconcile = agent_ctx.reconcile;
 };
 
 pub fn actionName(b: *const provider.Batch, index: u8) []const u8 {
@@ -255,6 +280,14 @@ pub fn actionName(b: *const provider.Batch, index: u8) []const u8 {
 pub const testing = std.testing;
 
 test {
+    _ = @import("ctx_regress_test.zig");
+    _ = @import("ctx_sim_test.zig");
+    _ = agent_ctx;
+    _ = @import("ctx_budget.zig");
+    _ = @import("ctx_compact.zig");
+    _ = @import("ctx_compile.zig");
+    _ = context;
+    _ = @import("session.zig");
     _ = agent_control;
     _ = agent_request;
     _ = agent_batch;

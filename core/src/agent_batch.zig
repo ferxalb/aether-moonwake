@@ -89,9 +89,23 @@ pub fn proposeAction(a: *Agent, p_in: abi.Propose, index: u8) void {
     var p = p_in;
     p.action_id = a.next_action_id;
     a.next_action_id += 1;
-    a.exec[a.n_exec] = .{ .id = p.action_id, .action = index };
+    var tb: [96]u8 = undefined;
+    const rev = a.ctx.add(.tool_call, .local, a.gen, 0, callText(a, &tb, index)) catch 0;
+    a.exec[a.n_exec] = .{ .id = p.action_id, .action = index, .rev = rev };
     a.n_exec += 1;
     a.push(.{ .propose = p });
+}
+
+/// Context text of one proposed action. Typed text is never retained (it may be a secret): only its length.
+fn callText(a: *const Agent, buf: []u8, index: u8) []const u8 {
+    const act = &a.batch.actions[index];
+    const name = actionName(&a.batch, index);
+    return (switch (act.kind) {
+        .click, .double_click, .move, .scroll, .drag => std.fmt.bufPrint(buf, "{s}@{d},{d}", .{ name, act.x, act.y }),
+        .type_text => std.fmt.bufPrint(buf, "type {d} chars", .{a.batch.text(act).len}),
+        .keypress => std.fmt.bufPrint(buf, "keypress", .{}),
+        else => std.fmt.bufPrint(buf, "{s}", .{name}),
+    }) catch name;
 }
 
 pub fn maybeBatchDone(a: *Agent) void {
@@ -116,12 +130,12 @@ pub fn reconcileUncertainOutcomes(a: *Agent, cause: []const u8) void {
                 .{ e.action + 1, actionName(&a.batch, e.action), cause },
             ) catch continue;
             a.addNote("", s);
-            a.ctx.push(a.now, a.gen, context.TurnRole.local_fact, s);
+            _ = a.remember(.uncertain, .verified, s);
         }
     }
 }
 
-pub fn noteRejection(a: *Agent, index: u8, reason: u32) void {
+pub fn noteRejection(a: *Agent, index: u8, reason: u32, rev: u32) void {
     const why: []const u8 = switch (reason) {
         abi.RejectReason.stale => "the screen changed at the target after your screenshot (stale); re-plan from the new screenshot",
         abi.RejectReason.focus_changed => "the focused window changed after your screenshot",
@@ -142,16 +156,22 @@ pub fn noteRejection(a: *Agent, index: u8, reason: u32) void {
     const s = std.fmt.bufPrint(&tmp, "Action {d} ({s}) was not executed: {s}.", .{ index + 1, actionName(&a.batch, index), why }) catch return;
     a.addNote("", s);
     a.pushNote(.warning, s);
+    _ = a.ctx.add(.tool_result, .verified, a.gen, rev, s) catch 0;
+    if (reason == abi.RejectReason.denied) {
+        // The user decided: it must survive compaction and rotation so the model never retries it unasked.
+        _ = a.remember(.decision, .verified, std.fmt.bufPrint(&tmp, "Action {d} ({s}) was declined by the user; do not retry it without asking.", .{ index + 1, actionName(&a.batch, index) }) catch s);
+    }
 }
 
-pub fn noteNoEffect(a: *Agent, index: u8) void {
+pub fn noteNoEffect(a: *Agent, index: u8, rev: u32) void {
     var tmp: [200]u8 = undefined;
     const s = std.fmt.bufPrint(&tmp, "Action {d} ({s}) produced no visible change.", .{ index + 1, actionName(&a.batch, index) }) catch return;
     a.addNote("", s);
+    _ = a.ctx.add(.tool_result, .verified, a.gen, rev, s) catch 0;
 }
 
 pub fn summarizeBatch(a: *Agent) void {
-    var tmp: [context.max_turn_text]u8 = undefined;
+    var tmp: [160]u8 = undefined;
     var w = json.Writer.init(&tmp);
     for (0..a.batch.n) |i| {
         if (i > 0) w.raw("; ");
@@ -173,14 +193,15 @@ pub fn summarizeBatch(a: *Agent) void {
         }
     }
     if (a.batch.n == 0) w.print("{d} invalid action(s), none executed", .{a.batch.n_invalid});
-    const s = tmp[0..@min(w.len, tmp.len)];
-    a.ctx.push(a.now, a.gen, context.TurnRole.tool_call, s);
-    a.pushNote(.action, s);
+    a.pushNote(.action, tmp[0..@min(w.len, tmp.len)]);
 }
 
 pub fn addNote(a: *Agent, prefix: []const u8, text: []const u8) void {
     const need = prefix.len + text.len + 1;
-    if (a.notes_len + need > notes_cap) return; // bounded: later notes are dropped, earlier ones matter more
+    if (a.notes_len + need > notes_cap - 48) { // bounded and counted: the request says how many were omitted
+        a.notes_dropped +|= 1;
+        return;
+    }
     const base = a.notes_len;
     if (base > 0) {
         a.notes[base] = '\n';

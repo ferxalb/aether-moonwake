@@ -134,6 +134,8 @@ pub const Usage = struct {
     input_tokens: u32 = 0,
     output_tokens: u32 = 0,
     cached_tokens: u32 = 0,
+    /// the response ended incomplete (for example at the output limit)
+    incomplete: bool = false,
 };
 
 pub const Failure = struct {

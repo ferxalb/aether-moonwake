@@ -38,10 +38,11 @@ pub fn start(a: *Agent, now: u64, gen: u32, goal: []const u8) void {
     a.head_len = 0;
     a.pending_call_len = 0;
     a.ctx.clear();
+    a.remote = .{};
+    a.cap_fault = false;
     a.gen = gen;
     a.setGoal(goal);
-    a.ctx.setGoal(a.goal[0..a.goal_len]);
-    a.ctx.push(now, gen, context.TurnRole.user_text, goal);
+    _ = a.remember(.objective, .user, goal);
     a.phase = .observing;
     a.push(.capture);
 }
@@ -54,33 +55,30 @@ pub fn instruct(a: *Agent, now: u64, gen: u32, text: []const u8) void {
             if (a.goal_len == 0) return a.start(now, gen, text);
             a.resetTask();
             a.gen = gen;
-            a.addNote("New instruction from the user: ", text);
-            a.ctx.push(now, gen, context.TurnRole.user_text, text);
+            _ = a.remember(.instruction, .user, text);
             a.phase = .observing;
             a.push(.capture);
         },
         .paused => {
-            a.addNote("User correction: ", text);
-            a.ctx.push(now, gen, context.TurnRole.correction, text);
+            _ = a.remember(.correction, .user, text);
         },
         .requesting => {
             // If we already have a tentative response ID on a live WebSocket turn, attempt mid-turn steering.
-            if (a.tentative_len > 0 and !a.completed and !a.steer_active) {
+            if (a.tentative_len > 0 and !a.completed and !a.steer_active and text.len <= a.steer_text.len) {
                 const n = @min(text.len, a.steer_text.len);
                 @memcpy(a.steer_text[0..n], text[0..n]);
                 a.steer_text_len = @intCast(n);
                 provider.copyId(&a.steer_target, &a.steer_target_len, a.tentative[0..a.tentative_len]);
                 a.steer_active = true;
                 a.gen = gen;
-                a.ctx.push(now, gen, context.TurnRole.correction, text);
+                _ = a.remember(.correction, .user, text);
                 a.push(.{ .steer = a.req_id });
                 return;
             }
             a.abandonRequest();
             a.dropExecution();
             a.gen = gen;
-            a.addNote("User correction (takes priority over earlier instructions): ", text);
-            a.ctx.push(now, gen, context.TurnRole.correction, text);
+            _ = a.remember(.correction, .user, text);
             a.phase = .observing;
             a.push(.capture);
         },
@@ -90,8 +88,7 @@ pub fn instruct(a: *Agent, now: u64, gen: u32, text: []const u8) void {
             a.abandonRequest();
             a.dropExecution();
             a.gen = gen;
-            a.addNote("User correction (takes priority over earlier instructions): ", text);
-            a.ctx.push(now, gen, context.TurnRole.correction, text);
+            _ = a.remember(.correction, .user, text);
             a.phase = .observing;
             a.push(.capture);
         },
@@ -133,9 +130,7 @@ pub fn resumeTask(a: *Agent, now: u64, gen: u32) void {
     a.gen = gen;
     if (a.ws_disconnected_while_paused) {
         a.ws_disconnected_while_paused = false;
-        a.head_len = 0;
-        a.pending_call_len = 0;
-        a.n_fn = 0;
+        a.dropRemote();
         a.addNote("", "The connection closed while paused; reconnecting with a fresh screenshot. Verify whether any earlier action already completed before repeating it.");
     } else {
         a.addNote("", "The user took over control for a moment and may have changed the screen. Re-plan from this screenshot.");
@@ -167,6 +162,7 @@ pub fn observed(a: *Agent, now: u64, seq: u64) void {
     a.now = now;
     if (a.phase != .observing) return;
     a.obs_seq = seq;
+    a.ctx.observe(seq, now, a.gen);
     a.have_obs = true;
     a.sendRequest();
 }
@@ -195,7 +191,7 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
             const n = @min(t.len, final_cap - a.final_len);
             @memcpy(a.final[a.final_len .. a.final_len + n], t[0..n]);
             a.final_len += @intCast(n);
-            a.ctx.push(now, a.gen, context.TurnRole.assistant_text, t);
+            _ = a.ctx.add(.assistant, .model, a.gen, 0, t) catch 0;
             a.pushNote(.assistant, t);
         },
         .computer_call => a.onComputerCall(&s.batch),
@@ -220,12 +216,10 @@ pub fn providerEvent(a: *Agent, now: u64, req_id: u32, ev: provider.Event, s: *c
         .steer_failed => {
             // Mid-turn steer was rejected (e.g. model/transport doesn't support it): fall back cleanly to
             // abandon + fresh response.create carrying the user's correction.
-            const txt = a.steer_text[0..a.steer_text_len];
             a.steer_active = false;
             a.steer_target_len = 0;
             a.abandonRequest();
             a.dropExecution();
-            if (txt.len > 0) a.addNote("User correction (takes priority over earlier instructions): ", txt);
             a.steer_text_len = 0;
             a.phase = .observing;
             a.push(.capture);
@@ -240,7 +234,7 @@ pub fn transportError(a: *Agent, now: u64, req_id: u32, retryable: bool, lost_st
     // Connection drop during a prolonged pause must never fail the paused task: mark for clean reconnect on resume.
     if (a.phase == .paused) {
         a.ws_disconnected_while_paused = true;
-        a.head_len = 0;
+        a.dropRemote();
         a.pushNote(.status, "Connection closed while paused; will reconnect on resume.");
         return;
     }
@@ -260,10 +254,12 @@ pub fn actionOutcome(a: *Agent, now: u64, action_id: u64, reason: u32, detail: u
         if (e.id != action_id or e.resolved) continue;
         e.resolved = true;
         if (reason != 0) {
-            a.noteRejection(e.action, reason);
+            a.noteRejection(e.action, reason, e.rev);
         } else if (detail == abi.EffectDetail.none) {
             e.effect_none = true;
-            a.noteNoEffect(e.action);
+            a.noteNoEffect(e.action, e.rev);
+        } else {
+            _ = a.ctx.add(.tool_result, .verified, a.gen, e.rev, "took effect (engine-verified)") catch 0;
         }
         break;
     }
@@ -275,12 +271,13 @@ pub fn functionResult(a: *Agent, now: u64, index: u8, ok: bool, text: []const u8
     if (a.phase == .idle) return;
     if (index >= a.n_fn or a.fn_done[index]) return;
     a.fn_done[index] = true;
-    var tmp: [512]u8 = undefined;
-    const out = std.fmt.bufPrint(&tmp, "{s}{s}", .{ if (ok) "ok: " else "error: ", text }) catch text;
-    const n = @min(out.len, a.fn_out[index].len);
-    @memcpy(a.fn_out[index][0..n], out[0..n]);
+    const prefix = if (ok) "ok: " else "error: ";
+    @memcpy(a.fn_out[index][0..prefix.len], prefix);
+    const n = prefix.len + context.clipInto(a.fn_out[index][prefix.len..], text);
     a.fn_out_len[index] = @intCast(n);
-    a.ctx.push(now, a.gen, context.TurnRole.tool_result, out[0..n]);
+    // Typed text may be a secret: the context keeps only the outcome of set_text.
+    const secret = std.mem.eql(u8, a.fns[index].nameSlice(), "set_text");
+    _ = a.ctx.add(.tool_result, .local, a.gen, a.fn_rev[index], if (secret) prefix[0 .. prefix.len - 2] else a.fn_out[index][0..n]) catch 0;
     if (a.phase == .executing) a.maybeBatchDone();
 }
 

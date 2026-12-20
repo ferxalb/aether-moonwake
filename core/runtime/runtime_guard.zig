@@ -195,3 +195,12 @@ pub fn mapForTurn(rt: *Runtime, full: []const u8, chained: bool, head: []const u
     rt.bumpStats("map_bytes_saved", full.len -| out.len);
     return out;
 }
+
+/// The provider conversation was rotated: it holds no map, so the next map goes out in full and the delta
+/// baseline restarts from it. The taint of the task is unaffected.
+pub fn resetBaseline(rt: *Runtime) void {
+    const g = &rt.guard;
+    g.base_len = 0;
+    g.pending_len = 0;
+    g.pending_head = 0;
+}

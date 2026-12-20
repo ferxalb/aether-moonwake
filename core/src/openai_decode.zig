@@ -36,7 +36,9 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
                 if (std.mem.eql(u8, rs, "steered")) return .{ .incomplete_steered = decodeUsage(resp) };
             }
         }
-        return .{ .completed = decodeUsage(resp) };
+        var u = decodeUsage(resp);
+        u.incomplete = true;
+        return .{ .completed = u };
     }
     if (std.mem.eql(u8, ty, "response.steer.accepted")) {
         if (json.path(data, &.{ "steer", "id" })) |v| {

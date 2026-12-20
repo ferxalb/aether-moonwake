@@ -66,6 +66,8 @@ pub const Request = struct {
     detail_original: bool = true,
     /// Built-in local function tools (open_app, press_element, set_text).
     local_tools: bool = true,
+    /// Hard cap on generated tokens (reasoning included): the reservation admission held back from the window.
+    max_output_tokens: ?u32 = null,
     inputs: []const Input,
 };
 
@@ -78,7 +80,7 @@ pub fn writeImageUrl(w: *json.Writer, img: ImageRef) void {
     w.byte('"');
 }
 
-const local_tools_json =
+pub const local_tools_json =
     \\{"type":"function","name":"open_app","description":"Launch or bring to front an application by name. Much faster than clicking through a dock, launcher or menu.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Application name, e.g. Safari, TextEdit, Calculator"}},"required":["name"],"additionalProperties":false},"strict":true},
     \\{"type":"function","name":"press_element","description":"Press a control in the target window by its visible label or accessibility description (e.g. 'Save', 'Increment'). Resolved locally from the accessibility tree; works even if the control is partly covered. Prefer this over a pixel click when the control has a clear label.","parameters":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false},"strict":true},
     \\{"type":"function","name":"press_elements","description":"Press several controls in the target window in order, each by its visible label or accessibility description (e.g. [\"7\",\"+\",\"5\",\"=\"]). Every label is resolved locally from the accessibility tree before anything is pressed; nothing runs if one is missing or ambiguous. No pointer movement. Prefer this over a batch of pixel clicks on labelled controls (at most 16 labels).","parameters":{"type":"object","properties":{"labels":{"type":"array","items":{"type":"string"}}},"required":["labels"],"additionalProperties":false},"strict":true},
@@ -101,7 +103,8 @@ pub fn writeResponsesCreate(w: *json.Writer, r: Request) void {
     w.str(r.model);
     w.raw(",\"store\":");
     w.raw(if (r.store) "true" else "false");
-    w.raw(",\"truncation\":\"auto\",\"parallel_tool_calls\":true");
+    w.raw(",\"truncation\":\"disabled\",\"parallel_tool_calls\":true");
+    if (r.max_output_tokens) |m| w.print(",\"max_output_tokens\":{d}", .{m});
     if (r.reasoning_effort) |e| {
         w.raw(",\"reasoning\":{\"effort\":");
         w.str(e);
