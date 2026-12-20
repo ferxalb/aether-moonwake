@@ -177,14 +177,14 @@ fn runSession(gpa: std.mem.Allocator, out: *std.Io.Writer, cfg: Session) !void {
         const p1 = now();
         a.providerEvent(tclock, rid, .function_call, &scratch);
         t_ph[1].add(now() - p1);
+        const p2 = now();
+        a.providerEvent(tclock, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 40 } }, &scratch);
+        t_ph[3].add(now() - p2);
         _ = drainCmds(a);
         const res_len: usize = if (i % 211 == 0) big.len else rnd.intRangeAtMost(usize, 8, 120);
-        const p2 = now();
-        a.functionResult(tclock, 0, true, big[0..res_len]);
         const p3 = now();
-        t_ph[2].add(p3 - p2);
-        a.providerEvent(tclock, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 40 } }, &scratch);
-        t_ph[3].add(now() - p3);
+        a.functionResult(tclock, 0, true, big[0..res_len]);
+        t_ph[2].add(now() - p3);
         t_ev.add(now() - e0);
         _ = drainCmds(a);
     }
@@ -199,7 +199,7 @@ fn runSession(gpa: std.mem.Allocator, out: *std.Io.Writer, cfg: Session) !void {
     const tr = if (cfg.http) "http" else "ws";
     try t_req.emit(out, std.fmt.bufPrint(&nm, "request_build_{d}k_{s}{s}", .{ cfg.window / 1024, tr, cfg.label_suffix }) catch unreachable, base);
     try t_ev.emit(out, std.fmt.bufPrint(&nm, "event_ingest_{d}k_{s}{s}", .{ cfg.window / 1024, tr, cfg.label_suffix }) catch unreachable, "");
-    for (&t_ph, [_][]const u8{ "message", "call", "result", "completed" }) |*p, ph| try p.emit(out, std.fmt.bufPrint(&nm, "ingest_phase_{s}_{d}k_{s}{s}", .{ ph, cfg.window / 1024, tr, cfg.label_suffix }) catch unreachable, "");
+    for (&t_ph, [_][]const u8{ "message", "call_stage", "result", "completed_barrier" }) |*p, ph| try p.emit(out, std.fmt.bufPrint(&nm, "ingest_phase_{s}_{d}k_{s}{s}", .{ ph, cfg.window / 1024, tr, cfg.label_suffix }) catch unreachable, "");
     if (has_admit) {
         const nc = t_cmp.n;
         try t_adm.emit(out, std.fmt.bufPrint(&nm, "admission_{d}k_{s}{s}", .{ cfg.window / 1024, tr, cfg.label_suffix }) catch unreachable, "");
@@ -254,23 +254,23 @@ const PacedCtx = struct {
     }
 };
 
-fn sleepUntil(due_ns: u64) void {
+fn sleepUntil(due_ns: u64) bool {
     while (true) {
         const t = now();
-        if (t >= due_ns) return;
+        if (t >= due_ns) return true;
         const rem = due_ns - t;
         if (rem > 50_000) {
-            var ts: std.os.linux.timespec = .{ .sec = @intCast(rem / std.time.ns_per_s), .nsec = @intCast(rem % std.time.ns_per_s) };
-            _ = std.os.linux.nanosleep(&ts, null);
+            std.Io.sleep(io_g, std.Io.Duration.fromNanoseconds(@intCast(rem)), .awake) catch return false;
         } else std.atomic.spinLoopHint();
     }
 }
 
-fn cpuNowNs() u64 {
-    if (builtin.os.tag != .linux) return now();
-    var ts: std.os.linux.timespec = undefined;
-    if (std.os.linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts) != 0) return 0;
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+fn cpuNowNs() ?u64 {
+    const res = std.Io.Clock.cpu_process.resolution(io_g) catch return null;
+    if (res.nanoseconds == 0) return null;
+    const ns = std.Io.Clock.cpu_process.now(io_g).nanoseconds;
+    if (ns < 0) return null;
+    return @intCast(ns);
 }
 
 /// Time-paced synthetic SSE streaming through sse.Parser -> openai.decodeResponsesEvent -> Agent.providerEvent.
@@ -299,20 +299,24 @@ fn runPacedStream(gpa: std.mem.Allocator, out: *std.Io.Writer, label: []const u8
     const start = now();
     const cpu0 = cpuNowNs();
     var cursor_ns: u64 = 0;
-    var max_backlog: u32 = 0;
+    var max_est_backlog: u32 = 0;
     var drops: u64 = 0;
     const queue_cap: u32 = 256;
     var scheduled: usize = 0;
+    var sleep_cancelled = false;
     while (scheduled < total_events) : (scheduled += 1) {
         const in_burst = burst_4x and ((scheduled % 400) < 200);
         const eff_eps = if (in_burst) base_eps * 4 else base_eps;
         cursor_ns += std.time.ns_per_s / eff_eps;
         const due = start + cursor_ns;
-        sleepUntil(due);
+        if (!sleepUntil(due)) {
+            sleep_cancelled = true;
+            break;
+        }
         const t_now = now();
-        const backlog: u32 = @intCast(@min((t_now -| due) / (std.time.ns_per_s / eff_eps) + 1, std.math.maxInt(u32)));
-        if (backlog > max_backlog) max_backlog = backlog;
-        if (backlog > queue_cap) {
+        const est_backlog: u32 = @intCast(@min((t_now -| due) / (std.time.ns_per_s / eff_eps) + 1, std.math.maxInt(u32)));
+        if (est_backlog > max_est_backlog) max_est_backlog = est_backlog;
+        if (est_backlog > queue_cap) {
             drops += 1;
             continue;
         }
@@ -320,16 +324,19 @@ fn runPacedStream(gpa: std.mem.Allocator, out: *std.Io.Writer, label: []const u8
         q_lat.add(now() -| due);
     }
     const wall_ns = now() -| start;
-    const cpu_ns = cpuNowNs() -| cpu0;
+    const cpu1 = cpuNowNs();
+    const cpu_us: ?u64 = if (cpu0 != null and cpu1 != null) (cpu1.? -| cpu0.?) / 1000 else null;
     const t_c0 = now();
     pctx.cancelled = true;
     a.stop(t_c0);
     _ = drainCmds(a);
     const cancel_ns = now() -| t_c0;
     const delivered_eps: u64 = if (wall_ns > 0) @intCast(@as(u128, pctx.delivered) * std.time.ns_per_s / wall_ns) else 0;
-    var ex: [320]u8 = undefined;
-    const extra = std.fmt.bufPrint(&ex, ",\"paced_sse\":true,\"live_provider\":false,\"target_eps\":{d},\"burst_4x\":{},\"delivered_eps\":{d},\"delivered\":{d},\"drops\":{d},\"max_backlog\":{d},\"cancel_ns\":{d},\"wall_ms\":{d},\"cpu_us\":{d},\"sse_dropped\":{d}", .{
-        base_eps, burst_4x, delivered_eps, pctx.delivered, drops, max_backlog, cancel_ns, wall_ns / std.time.ns_per_ms, cpu_ns / 1000, parser.dropped,
+    var ex: [384]u8 = undefined;
+    var cpu_buf: [24]u8 = undefined;
+    const cpu_str = if (cpu_us) |cu| std.fmt.bufPrint(&cpu_buf, "{d}", .{cu}) catch "null" else "null";
+    const extra = std.fmt.bufPrint(&ex, ",\"paced_sse\":true,\"live_provider\":false,\"target_eps\":{d},\"burst_4x\":{},\"delivered_eps\":{d},\"delivered\":{d},\"drops\":{d},\"max_est_backlog\":{d},\"queue_measured\":false,\"sleep_cancelled\":{},\"cancel_ns\":{d},\"wall_ms\":{d},\"cpu_us\":{s},\"cpu_time_available\":{},\"sse_dropped\":{d}", .{
+        base_eps, burst_4x, delivered_eps, pctx.delivered, drops, max_est_backlog, sleep_cancelled, cancel_ns, wall_ns / std.time.ns_per_ms, cpu_str, cpu_us != null, parser.dropped,
     }) catch unreachable;
     try q_lat.emit(out, label, extra);
 }

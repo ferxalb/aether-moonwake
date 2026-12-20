@@ -154,12 +154,31 @@ fn run(window: u32, n: usize, seed: u64, ws: bool) !Stats {
         }
         setCall(s, i);
         a.providerEvent(t, rid, .function_call, s);
-        if (roll == 2) { // incomplete pair: the result never arrives, a correction supersedes the turn
+        if (roll == 2) { // correction arrives while staged call is in flight: steer or abandon, never dispatch staged call
             gen += 1;
             a.instruct(t, gen, "Stop that and look at the screen again.");
+            var steered = false;
+            while (a.nextCmd()) |c| {
+                if (c == .steer) steered = true;
+                try testing.expect(c != .run_function and c != .propose);
+            }
+            if (steered) {
+                if (ws and rnd.boolean()) {
+                    a.providerEvent(t, rid, .steer_accepted, s);
+                    a.providerEvent(t, rid, .{ .incomplete_steered = .{} }, s);
+                    provider.copyId(&s.response_id, &s.response_id_len, "resp_steered");
+                    a.providerEvent(t, rid, .started, s);
+                    a.providerEvent(t, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 10 } }, s);
+                    prov_ctx = in_tok + 10;
+                } else {
+                    s.failure = .{ .retryable = true };
+                    s.failure.set("steer failed");
+                    a.providerEvent(t, rid, .steer_failed, s);
+                    prov_ctx = 0;
+                }
+            }
             continue;
         }
-        a.functionResult(t, 0, true, claims[(i + 1) % claims.len]);
         const usage: provider.Usage = .{ .input_tokens = in_tok, .output_tokens = 40 };
         const before = a.usage_in;
         a.providerEvent(t, rid, .{ .completed = usage }, s);
@@ -167,6 +186,7 @@ fn run(window: u32, n: usize, seed: u64, ws: bool) !Stats {
         try testing.expectEqual(before + in_tok, a.usage_in);
         a.providerEvent(t, rid -% 1, .{ .completed = usage }, s); // stale request id: ignored
         try testing.expectEqual(before + in_tok, a.usage_in);
+        a.functionResult(t, 0, true, claims[(i + 1) % claims.len]);
         prov_ctx = in_tok + 40;
         st.completions += 1;
     }
@@ -218,8 +238,8 @@ test "context downgrade from 1M to 8K compacts or rotates and never dispatches o
         a.providerEvent(10, rid, .started, s);
         setCall(s, i);
         a.providerEvent(10, rid, .function_call, s);
-        a.functionResult(10, 0, true, body[0 .. 100 + i % 1500]);
         a.providerEvent(10, rid, .{ .completed = .{ .input_tokens = @intCast(a.remote.tokens + 700), .output_tokens = 30 } }, s);
+        a.functionResult(10, 0, true, body[0 .. 100 + i % 1500]);
     }
     try testing.expect(a.remote.tokens > 100_000);
     a.cfg.limits = .{ .context_window = 8 * 1024, .reserved_output = 1024, .safety_margin = 512, .max_output = 0, .image_tokens = 500 };
@@ -361,11 +381,19 @@ fn runExtended(window: u32, n: usize, seed: u64, grow_unbounded: bool) !struct {
             inc += 1;
             continue;
         }
-        if (roll == 1) { // connection loss mid-action
+        if (roll == 1) { // genuine post-dispatch interruption mid-action
+            if (!grow_unbounded and pending_unc != 0) {
+                a.actionOutcome(t, pending_unc, 0, 1);
+                pending_unc = 0;
+                unc_res += 1;
+            }
             s.batch = .{};
             s.batch.n = 1;
+            provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_ext");
             s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
             a.providerEvent(t, rid, .computer_call, s);
+            a.providerEvent(t, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 12 } }, s);
+            prov_ctx = in_tok + 12;
             var aid: u64 = 0;
             while (a.nextCmd()) |c| if (c == .propose) {
                 aid = c.propose.action_id;
@@ -374,14 +402,14 @@ fn runExtended(window: u32, n: usize, seed: u64, grow_unbounded: bool) !struct {
                 a.actionPosted(aid);
                 pending_unc = aid;
             }
-            a.transportError(t, rid, true, true, "connection reset");
-            prov_ctx = 0;
+            a.takeover(t); // post-dispatch interruption records uncertain outcome
+            a.resumeTask(t + 1, gen);
             continue;
         }
         setCall(s, i);
         a.providerEvent(t, rid, .function_call, s);
-        a.functionResult(t, 0, true, "ok");
         a.providerEvent(t, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 12 } }, s);
+        a.functionResult(t, 0, true, "ok");
         prov_ctx = in_tok + 12;
     }
     return .{ .reqs = reqs, .incomplete = inc, .fallbacks = fb, .unc_res = unc_res, .faults = faults, .hash = hash };

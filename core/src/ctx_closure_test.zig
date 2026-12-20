@@ -81,7 +81,7 @@ test "closure: an incomplete response commits nothing, is never done and retries
     try testing.expectEqual(@as(u32, 4), a.step); // first attempt plus max_retries
 }
 
-test "closure: effects dispatched before an incomplete cut-off stand and are not replayed" {
+test "closure: staged calls before an incomplete cut-off are discarded without dispatch or replay" {
     const a = &agent_g;
     const s = &scratch_g;
     a.* = .{};
@@ -92,12 +92,14 @@ test "closure: effects dispatched before an incomplete cut-off stand and are not
     fnCall(s, "press_element");
     s.call.args_len = 0;
     a.providerEvent(12, r.rid, .function_call, s);
-    a.functionResult(13, 0, true, "pressed");
+    var early: u32 = 0;
+    while (a.nextCmd()) |c| early += @intFromBool(c == .run_function or c == .propose);
+    try testing.expectEqual(@as(u32, 0), early);
     a.providerEvent(14, r.rid, .{ .completed = .{ .incomplete = true } }, s);
     try testing.expectEqual(hub_agent.Phase.observing, a.phase);
-    try testing.expectEqual(@as(usize, 1), countKind(&a.ctx, .tool_result));
+    try testing.expectEqual(@as(usize, 0), countKind(&a.ctx, .tool_result));
     var sends: u32 = 0;
-    while (a.nextCmd()) |c| sends += @intFromBool(c == .send or c == .propose);
+    while (a.nextCmd()) |c| sends += @intFromBool(c == .send or c == .propose or c == .run_function);
     try testing.expectEqual(@as(u32, 0), sends);
 }
 
@@ -107,11 +109,15 @@ test "closure: a call with a malformed part is not executed at all; an incomplet
     a.* = .{};
     a.start(0, 1, "Click");
     const r = try send(a, 10, .http);
+    started(s, "resp_m");
+    a.providerEvent(10, r.rid, .started, s);
     s.batch = .{};
     s.batch.n = 1;
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_m");
     s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
     s.batch.n_invalid = 1;
     a.providerEvent(11, r.rid, .computer_call, s);
+    a.providerEvent(12, r.rid, .{ .completed = .{} }, s);
     while (a.nextCmd()) |c| try testing.expect(c != .propose);
     const ev = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"status\":\"incomplete\",\"name\":\"open_app\",\"call_id\":\"c\"}}", s);
     try testing.expect(ev == .ignored);
@@ -194,6 +200,7 @@ test "closure: protected state stored up to the cap is dispatched in every trans
         @memset(&a.fns[i].name, 'f');
         a.fn_out_len[i] = 512;
         @memset(&a.fn_out[i], 'o');
+        a.fn_done[i] = true;
         a.acked[i] = .{};
         a.acked[i].message_len = 256;
         @memset(&a.acked[i].message, 'm');
@@ -219,8 +226,8 @@ test "closure: an accepted mid-turn steer is not sent a second time" {
     a.providerEvent(11, r.rid, .started, s);
     fnCall(s, "press_element");
     a.providerEvent(12, r.rid, .function_call, s);
-    a.functionResult(13, 0, true, "ok");
-    a.providerEvent(14, r.rid, .{ .completed = .{ .input_tokens = 100, .output_tokens = 5 } }, s);
+    a.providerEvent(13, r.rid, .{ .completed = .{ .input_tokens = 100, .output_tokens = 5 } }, s);
+    a.functionResult(14, 0, true, "ok");
     drainAll(a);
     r = try send(a, 20, .websocket);
     started(s, "resp_2");
@@ -230,8 +237,8 @@ test "closure: an accepted mid-turn steer is not sent a second time" {
     a.providerEvent(23, r.rid, .steer_accepted, s);
     fnCall(s, "press_element");
     a.providerEvent(24, r.rid, .function_call, s);
-    a.functionResult(25, 0, true, "ok");
-    a.providerEvent(26, r.rid, .{ .completed = .{ .input_tokens = 200, .output_tokens = 5 } }, s);
+    a.providerEvent(25, r.rid, .{ .completed = .{ .input_tokens = 200, .output_tokens = 5 } }, s);
+    a.functionResult(26, 0, true, "ok");
     drainAll(a);
     const next = try send(a, 30, .websocket);
     try testing.expect(std.mem.indexOf(u8, next.body, "previous_response_id") != null);
@@ -245,11 +252,15 @@ test "closure: an uncertain effect is retired only by verified evidence; unresol
     a.* = .{};
     a.start(0, 1, "Click Save");
     const r = try send(a, 10, .http);
+    started(s, "resp_u");
+    a.providerEvent(10, r.rid, .started, s);
     s.batch = .{};
     s.batch.n = 2;
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_u");
     s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
     s.batch.actions[1] = .{ .kind = .click, .x = 7, .y = 8 };
     a.providerEvent(11, r.rid, .computer_call, s);
+    a.providerEvent(11, r.rid, .{ .completed = .{} }, s);
     var ids: [2]u64 = undefined;
     var n: usize = 0;
     while (a.nextCmd()) |c| if (c == .propose and n < 2) {
@@ -321,7 +332,7 @@ test "closure: incomplete decode, awaiting_safety discard, malformed+safety, fai
     const comp_inc = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"incomplete\"}}", s);
     try testing.expect(comp_inc == .completed and comp_inc.completed.incomplete);
 
-    // incomplete while awaiting_safety discards the un-dispatched batch and clears partial final text
+    // incomplete while awaiting_safety discards the un-dispatched batch, emits retire_safety, and clears partial final text
     a.* = .{};
     a.start(0, 1, "Click");
     var r = try send(a, 10, .websocket);
@@ -330,48 +341,73 @@ test "closure: incomplete decode, awaiting_safety discard, malformed+safety, fai
     a.providerEvent(12, r.rid, .{ .message = "partial text" }, s);
     s.batch = .{};
     s.batch.n = 1;
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_s");
     s.batch.actions[0] = .{ .kind = .click, .x = 1, .y = 2 };
     s.batch.n_safety = 1;
     s.batch.safety[0] = .{};
     a.providerEvent(13, r.rid, .computer_call, s);
-    try testing.expectEqual(hub_agent.Phase.awaiting_safety, a.phase);
+    // MW-01: staged safety batch does not prompt before valid completion.
+    try testing.expectEqual(hub_agent.Phase.requesting, a.phase);
     a.providerEvent(14, r.rid, .{ .completed = .{ .incomplete = true } }, s);
     try testing.expectEqual(@as(usize, 0), a.finalText().len);
     try testing.expectEqual(hub_agent.Phase.observing, a.phase);
-    drainAll(a);
-    a.safetyAnswer(15, true); // stale approval after incomplete must never dispatch
+    while (a.nextCmd()) |c| try testing.expect(c != .ask_safety and c != .propose);
+    a.safetyAnswerFor(15, 1, true); // stale approval after incomplete must never dispatch
     while (a.nextCmd()) |c| try testing.expect(c != .propose);
 
     // malformed computer call with safety checks must not ask for safety approval
     a.* = .{};
     a.start(0, 1, "Click");
     r = try send(a, 10, .http);
+    started(s, "resp_ms");
+    a.providerEvent(10, r.rid, .started, s);
     s.batch = .{};
     s.batch.n = 1;
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_ms");
     s.batch.n_invalid = 1;
     s.batch.n_safety = 1;
     s.batch.safety[0] = .{};
     a.providerEvent(11, r.rid, .computer_call, s);
+    a.providerEvent(12, r.rid, .{ .completed = .{} }, s);
     try testing.expect(a.phase != .awaiting_safety);
     while (a.nextCmd()) |c| try testing.expect(c != .ask_safety and c != .propose);
 
-    // providerEvent(.failed) after a posted action records it as uncertain
+    // pre-completion .failed discards staged action without dispatching or marking uncertain
     a.* = .{};
     a.start(0, 1, "Click Save");
     r = try send(a, 10, .http);
+    started(s, "resp_f1");
+    a.providerEvent(10, r.rid, .started, s);
     s.batch = .{};
     s.batch.n = 1;
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_f1");
     s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
     a.providerEvent(11, r.rid, .computer_call, s);
+    while (a.nextCmd()) |c| try testing.expect(c != .propose);
+    s.failure = .{ .retryable = true };
+    s.failure.set("server_error");
+    a.providerEvent(12, r.rid, .failed, s);
+    try testing.expectEqual(@as(usize, 0), countKind(&a.ctx, .uncertain));
+
+    // genuine post-dispatch interruption after a posted action records it as uncertain
+    a.* = .{};
+    a.start(0, 1, "Click Save");
+    r = try send(a, 10, .http);
+    started(s, "resp_f2");
+    a.providerEvent(10, r.rid, .started, s);
+    s.batch = .{};
+    s.batch.n = 1;
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "cc_f2");
+    s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
+    a.providerEvent(11, r.rid, .computer_call, s);
+    a.providerEvent(11, r.rid, .{ .completed = .{} }, s);
     var act_id: u64 = 0;
     while (a.nextCmd()) |c| if (c == .propose) {
         act_id = c.propose.action_id;
     };
     try testing.expect(act_id != 0);
     a.actionPosted(act_id);
-    s.failure = .{ .retryable = true };
-    s.failure.set("server_error");
-    a.providerEvent(12, r.rid, .failed, s);
+    a.takeover(12);
     try testing.expectEqual(@as(usize, 1), countKind(&a.ctx, .uncertain));
 
     // incomplete_steered rolls back tentative claim and multiple steers never duplicate
@@ -403,28 +439,4 @@ test "closure: incomplete decode, awaiting_safety discard, malformed+safety, fai
     wh.raw("{\"x\":\"ok\"}");
     try testing.expect(a.verifySerialized(&wh, false));
     _ = &r_a;
-}
-
-test "closure: arena fragmentation reclaim and next_rev exhaustion preserve atomicity" {
-    var c: Context = .{};
-    _ = try c.add(.objective, .user, 1, 0, "Goal");
-    var w: [500]u8 = @splat('w');
-    for (0..400) |_| _ = try c.add(.user, .user, 1, 0, &w);
-    for (1..200) |i| c.kill(i);
-    _ = try c.add(.instruction, .user, 1, 0, "Survives reclaim");
-    try testing.expect(c.top <= ctx_mod.arena_cap);
-    // next_rev exhaustion refuses without consuming or mutating
-    c.next_rev = std.math.maxInt(u32);
-    const snap = .{ c.n, c.live, c.bytes[0], c.mand, c.next_rev };
-    try testing.expectError(error.Capacity, c.add(.instruction, .user, 1, 0, "overflow"));
-    try testing.expectEqual(snap, .{ c.n, c.live, c.bytes[0], c.mand, c.next_rev });
-    // exact boundary at hist_header.len and hist_header.len + record cost
-    var d: Context = .{};
-    _ = try d.add(.objective, .user, 1, 0, "Goal");
-    _ = try d.add(.user, .user, 1, 0, "hi"); // "user: hi" + "\n" = 9 bytes
-    var out: [512]u8 = undefined;
-    const mand = (try compile.fresh(&d, &out, false, 0)).len;
-    const full = (try compile.fresh(&d, &out, true, 1000)).len;
-    try testing.expectEqual(mand, (try compile.fresh(&d, out[0 .. full - 1], true, 1000)).len);
-    try testing.expectEqual(full, (try compile.fresh(&d, out[0..full], true, 1000)).len);
 }

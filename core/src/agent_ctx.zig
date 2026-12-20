@@ -84,7 +84,10 @@ pub fn admit(a: *Agent, o: Admit) Verdict {
     for (a.acked[0..a.n_acked]) |*c| {
         raw_tr +|= budget.estimate(c.idSlice()) +| budget.estimate(c.codeSlice()) +| budget.estimate(c.messageSlice()) +| 16;
     }
-    for (0..a.n_fn) |i| raw_tr +|= budget.estimate(a.fn_out[i][0..a.fn_out_len[i]]) + 16;
+    for (0..a.n_fn) |i| {
+        if (!a.fn_done[i]) continue;
+        raw_tr +|= budget.estimate(a.fn_out[i][0..a.fn_out_len[i]]) + 16;
+    }
     const raw_fixed = budget.estimate(o.instructions) +| (if (o.local_tools) tools_tokens else 0) +| map_est;
     const img: u32 = if (o.image_bytes > 0) l.image_tokens else 0;
     const over = l.request_overhead +| l.caps.replay_tokens;

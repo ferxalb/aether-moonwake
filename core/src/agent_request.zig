@@ -46,6 +46,7 @@ const FreshCtx = struct {
             return;
         };
         for (0..a.n_fn) |i| {
+            if (!a.fn_done[i]) continue;
             w.strBody("\n\nResult of ");
             w.strBody(a.fns[i].nameSlice());
             w.strBody(": ");
@@ -110,6 +111,7 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
             n += 1;
         }
         for (0..a.n_fn) |i| {
+            if (!a.fn_done[i]) continue;
             inputs[n] = .{ .function_output = .{ .call_id = a.fns[i].callId(), .output = a.fn_out[i][0..a.fn_out_len[i]] } };
             n += 1;
         }
@@ -163,7 +165,33 @@ pub fn requestSent(a: *Agent, now: u64) void {
     a.sent_acked = a.n_acked > 0;
 }
 
+pub fn clearStaged(a: *Agent) void {
+    a.have_batch = false;
+    a.batch.n = 0;
+    a.batch.n_invalid = 0;
+    a.batch.n_safety = 0;
+    a.batch.call_id_len = 0;
+    a.n_fn_next = 0;
+    a.proposal_extra_batch = false;
+    a.proposal_extra_fn = false;
+}
+
+pub fn retireSafety(a: *Agent) void {
+    if (a.safety_proposal_id != 0) {
+        a.push(.{ .retire_safety = a.safety_proposal_id });
+        a.safety_proposal_id = 0;
+    }
+}
+
+pub fn hasPendingFn(a: *const Agent) bool {
+    for (0..a.n_fn) |i| {
+        if (a.fn_dispatched[i] and !a.fn_done[i]) return true;
+    }
+    return false;
+}
+
 pub fn resetTask(a: *Agent) void {
+    a.retireSafety();
     a.req_id +%= 1;
     a.phase = .idle;
     a.outcome = .none;
@@ -173,10 +201,10 @@ pub fn resetTask(a: *Agent) void {
     a.retries = 0;
     a.malformed = 0;
     a.step = 0;
-    a.have_batch = false;
+    a.clearStaged();
     a.batch_started = false;
     a.n_exec = 0;
-    a.n_fn = 0;
+    a.clearDispatchedFns();
     a.notes_len = 0;
     a.sent_notes = 0;
     a.notes_dropped = 0;
@@ -215,10 +243,9 @@ pub fn sendRequest(a: *Agent) void {
     a.resp_state = .none;
     a.tentative_len = 0;
     a.final_len = 0;
-    a.have_batch = false;
+    a.clearStaged();
     a.batch_started = false;
     a.n_exec = 0;
-    a.n_fn_next = 0;
     a.wait_requested = false;
     a.phase = .requesting;
     a.first_event_deadline = a.now +| a.cfg.first_event_timeout_ns;
@@ -227,73 +254,65 @@ pub fn sendRequest(a: *Agent) void {
 }
 
 pub fn abandonRequest(a: *Agent) void {
+    a.retireSafety();
     if (a.phase == .requesting or a.phase == .executing or a.phase == .awaiting_safety) {
         if (a.resp_state != .completed) {
             a.ctx.rollback();
             a.final_len = 0;
+            a.clearStaged();
             a.push(.{ .abandon = a.req_id });
             a.lane +%= 1;
         }
+        if (a.steer_active or a.ctx.hasSteered()) a.dropRemote();
     }
+    a.steer_active = false;
+    a.steer_rev = 0;
+    a.steer_text_len = 0;
+    a.steer_target_len = 0;
     a.req_id +%= 1;
     a.first_event_deadline = std.math.maxInt(u64);
     a.deadline = std.math.maxInt(u64);
 }
 
 pub fn dropExecution(a: *Agent) void {
-    const keep_batch = a.have_batch and a.resp_state == .completed;
+    a.retireSafety();
+    const keep_batch = a.have_batch and a.resp_state == .completed and a.batch_started;
     a.n_exec = 0;
     a.have_batch = keep_batch;
+    if (!keep_batch) {
+        a.batch.n = 0;
+        a.batch.n_invalid = 0;
+        a.batch.n_safety = 0;
+    }
+    a.n_fn_next = 0;
+    a.proposal_extra_batch = false;
+    a.proposal_extra_fn = false;
+    if (a.n_fn > 0 and !a.fn_dispatched[0]) a.clearDispatchedFns();
 }
 
+/// Stage a computer call without side effects; committed only on valid terminal completion (MW-01).
 pub fn onComputerCall(a: *Agent, b: *const provider.Batch) void {
     if (a.have_batch) {
-        a.addNote("", "Only one computer call per turn is executed; the extra call was ignored.");
+        a.proposal_extra_batch = true;
         return;
     }
     a.batch = b.*;
     a.have_batch = true;
-    if (a.batch.n_invalid > 0) {
-        // Later actions of a plan depend on the earlier ones: a call with a malformed part is not actionable at all.
-        var tmp: [160]u8 = undefined;
-        a.addNote("", std.fmt.bufPrint(&tmp, "{d} action(s) in your last call were malformed or unsupported; none of that call was executed.", .{a.batch.n_invalid}) catch "");
-        a.batch.n = 0;
-        a.batch.n_safety = 0;
-    }
-    a.summarizeBatch();
-    if (a.batch.n == 0) {
-        a.phase = .executing;
-        return;
-    }
-    if (a.batch.n_safety > 0) {
-        a.phase = .awaiting_safety;
-        a.push(.ask_safety);
-        return;
-    }
-    a.phase = .executing;
-    a.executeBatch();
 }
 
+/// Stage a function call without side effects; committed only on valid terminal completion (MW-01).
 pub fn onFunctionCall(a: *Agent, f: *const provider.FunctionCall) void {
     if (a.n_fn_next == max_fn) {
-        a.addNote("", "Too many function calls in one turn; extra calls were ignored.");
+        a.proposal_extra_fn = true;
         return;
     }
-    const i = a.n_fn_next;
-    if (i == 0) a.n_fn = 0;
-    a.fns[i] = f.*;
-    a.fn_done[i] = false;
-    a.fn_out_len[i] = 0;
+    a.staged_fns[a.n_fn_next] = f.*;
     a.n_fn_next += 1;
-    a.n_fn = a.n_fn_next;
-    a.fn_rev[i] = a.recordCall(f);
-    a.phase = .executing;
-    a.push(.{ .run_function = i });
 }
 
 /// A response that stopped before it finished (output limit, provider cut-off). Claims and un-dispatched proposals
-/// (including `awaiting_safety` batches) are discarded and remote state is dropped. Already-dispatched effects stand
-/// and resolve through their own outcomes without replay.
+/// (including `awaiting_safety` batches) are discarded, host confirmations retired, and remote state dropped.
+/// Already-dispatched effects stand and resolve through their own outcomes without replay.
 fn onIncomplete(a: *Agent, u: provider.Usage) void {
     a.ctx.rollback();
     a.final_len = 0;
@@ -302,23 +321,32 @@ fn onIncomplete(a: *Agent, u: provider.Usage) void {
     a.usage_out += u.output_tokens;
     a.usage_cached += u.cached_tokens;
     a.dropRemote();
+    a.steer_active = false;
+    a.steer_rev = 0;
+    a.steer_text_len = 0;
+    a.steer_target_len = 0;
     a.sent_notes = 0;
     a.sent_acked = false;
     a.pushNote(.warning, "The response ended incomplete (output limit or provider cut-off); its claims were discarded.");
+    a.retireSafety();
+    const pending_fn = a.hasPendingFn();
     if (a.phase == .awaiting_safety) {
-        // Nothing was dispatched yet: never allow approval to execute an incomplete proposal.
-        a.have_batch = false;
-        a.batch.n = 0;
-        a.batch.n_safety = 0;
-    } else if (a.n_exec > 0 or a.n_fn_next > 0) {
+        a.clearStaged();
+        if (pending_fn or a.n_exec > 0) {
+            a.phase = .executing;
+            return a.maybeBatchDone();
+        }
+    } else if (a.n_exec > 0 or pending_fn) {
+        a.clearStaged();
         return a.maybeBatchDone();
+    } else {
+        a.clearStaged();
     }
     if (a.retries >= a.cfg.max_retries) {
         a.pushNote(.warning, "Stopped: the model response kept ending incomplete.");
         return a.finish(.failed);
     }
     a.retries += 1;
-    a.have_batch = false;
     a.phase = .observing;
     a.push(.capture);
 }
@@ -326,8 +354,18 @@ fn onIncomplete(a: *Agent, u: provider.Usage) void {
 pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) void {
     if (a.resp_state != .none) return; // only one terminal event per request
     if (u.incomplete) {
+        if (a.tentative_len > 0 and s.response_id_len > 0 and !std.mem.eql(u8, s.responseId(), a.tentative[0..a.tentative_len])) {
+            var f: provider.Failure = .{ .retryable = true };
+            f.set("mismatched response id on incomplete event");
+            return onFailure(a, &f);
+        }
         a.resp_state = .incomplete;
         return onIncomplete(a, u);
+    }
+    if (a.tentative_len == 0 or s.response_id_len == 0 or !std.mem.eql(u8, s.responseId(), a.tentative[0..a.tentative_len])) {
+        var f: provider.Failure = .{ .retryable = true };
+        f.set("malformed completion: missing or mismatched response id");
+        return onFailure(a, &f);
     }
     a.resp_state = .completed;
     a.ctx.commit();
@@ -337,11 +375,13 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
     a.usage_cached += u.cached_tokens;
     var tmp: [128]u8 = undefined;
     a.pushNote(.usage, std.fmt.bufPrint(&tmp, "tokens in={d} (cached {d}) out={d}", .{ u.input_tokens, u.cached_tokens, u.output_tokens }) catch "");
-    const id = if (s.response_id_len > 0) s.responseId() else a.tentative[0..a.tentative_len];
-    provider.copyId(&a.head, &a.head_len, id);
-    if (a.n_fn_next == 0) a.n_fn = 0;
+    provider.copyId(&a.head, &a.head_len, s.responseId());
     if (a.sent_acked) a.n_acked = 0;
     a.sent_acked = false;
+    a.steer_active = false;
+    a.steer_rev = 0;
+    a.steer_text_len = 0;
+    a.steer_target_len = 0;
     a.notes_dropped = 0;
     const keep = a.notes_len - @min(a.sent_notes, a.notes_len);
     std.mem.copyForwards(u8, a.notes[0..keep], a.notes[a.notes_len - keep .. a.notes_len]);
@@ -352,31 +392,25 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
     }
     a.sent_notes = 0;
     a.retries = 0;
-    if (a.have_batch) {
-        provider.copyId(&a.pending_call, &a.pending_call_len, a.batch.callId());
-    } else {
-        a.pending_call_len = 0;
-    }
-    if (!a.have_batch and a.n_fn == 0) return a.finish(.done);
-    if (a.have_batch and a.batch.n == 0) {
-        a.malformed += 1;
-        if (a.malformed > a.cfg.max_malformed) {
-            a.pushNote(.warning, "Stopped: the model repeatedly produced malformed actions.");
-            return a.finish(.failed);
-        }
-    }
-    a.maybeBatchDone();
+    a.commitProposals();
 }
 
 pub fn onFailure(a: *Agent, f: *const provider.Failure) void {
+    if (a.resp_state != .none) return;
     a.resp_state = .failed;
     a.final_len = 0;
     a.pushNote(.warning, f.messageSlice());
     a.ctx.rollback();
+    a.retireSafety();
     if (f.lost_state or (a.have_batch and a.batch_started) or a.steer_active or a.ctx.hasSteered()) {
         a.dropRemote();
         if (f.lost_state) a.addNote("", "(The conversation was restarted after the provider lost its state.)");
     }
+    a.steer_active = false;
+    a.steer_rev = 0;
+    a.steer_text_len = 0;
+    a.steer_target_len = 0;
+    a.clearStaged();
     a.dropExecution();
     if (!(f.retryable or f.lost_state) or a.retries >= a.cfg.max_retries) {
         a.req_id +%= 1;

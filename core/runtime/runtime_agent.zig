@@ -52,17 +52,8 @@ pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
         },
         .propose => |p| rt.queueProposal(p),
         .run_function => |i| rt.runFunction(i),
-        .ask_safety => {
-            var w = json.Writer.init(&rt.confirm_text);
-            w.raw("The model's provider flagged this step:\n");
-            for (rt.agent.safetyChecks()) |*s| {
-                w.raw("• ");
-                w.raw(if (s.message_len > 0) s.messageSlice() else s.codeSlice());
-                w.raw("\n");
-            }
-            w.raw("Allow AETHER Moonwake to continue?");
-            rt.askConfirm(.safety, 0, w.slice());
-        },
+        .ask_safety => |proposal_id| @import("runtime_engine.zig").askSafety(rt, proposal_id),
+        .retire_safety => |proposal_id| @import("runtime_engine.zig").retireSafetyConfirm(rt, proposal_id),
         .note => |n| {
             const kind: EventKind = switch (n.kind) {
                 .status => .status,

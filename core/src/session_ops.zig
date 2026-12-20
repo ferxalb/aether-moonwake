@@ -100,14 +100,23 @@ pub fn reclaim(c: *Context) void {
     c.stats.reclaims += 1;
 }
 
-pub fn markSteered(c: *Context, rev: u32) void {
-    if (rev == 0 or rev <= c.remote_rev) return;
-    for (c.steered) |x| if (x == rev) return;
+pub fn canMarkSteered(c: *const Context) bool {
+    for (c.steered) |x| if (x == 0) return true;
+    return false;
+}
+
+pub fn tryMarkSteered(c: *Context, rev: u32) bool {
+    if (rev == 0 or rev <= c.remote_rev) return true;
+    for (c.steered) |x| if (x == rev) return true;
     for (&c.steered) |*x| if (x.* == 0) {
         x.* = rev;
-        return;
+        return true;
     };
-    c.steered[0] = rev; // bounded fallback (unreachable with single-steer-per-turn policy)
+    return false;
+}
+
+pub fn markSteered(c: *Context, rev: u32) void {
+    _ = tryMarkSteered(c, rev);
 }
 
 pub fn unmarkSteered(c: *Context, rev: u32) void {
