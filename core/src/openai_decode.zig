@@ -25,10 +25,22 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
     if (std.mem.eql(u8, ty, "response.completed")) {
         const resp = json.get(data, "response") orelse return .{ .completed = .{} };
         if (json.rawStr(resp, "id")) |id| provider.copyId(&s.response_id, &s.response_id_len, id);
+        if (json.rawStr(resp, "status")) |st| {
+            if (std.mem.eql(u8, st, "failed")) {
+                s.failure = .{};
+                fillFailure(&s.failure, json.get(resp, "error"));
+                return .failed;
+            }
+            if (std.mem.eql(u8, st, "incomplete")) {
+                var u = decodeUsage(resp);
+                u.incomplete = true;
+                return .{ .completed = u };
+            }
+        }
         return .{ .completed = decodeUsage(resp) };
     }
     if (std.mem.eql(u8, ty, "response.incomplete")) {
-        const resp = json.get(data, "response") orelse return .{ .completed = .{} };
+        const resp = json.get(data, "response") orelse return .{ .completed = .{ .incomplete = true } };
         if (json.rawStr(resp, "id")) |id| provider.copyId(&s.response_id, &s.response_id_len, id);
         if (json.path(resp, &.{ "incomplete_details", "reason" })) |r| {
             var rb: [32]u8 = undefined;
@@ -107,9 +119,9 @@ pub fn fillFailure(f: *provider.Failure, err_obj: ?[]const u8) void {
 
 pub fn decodeItem(item: []const u8, s: *provider.Scratch) provider.Event {
     const ity = json.rawStr(item, "type") orelse return .ignored;
-    // A call item that did not finish (status other than "completed") is a truncated proposal: never actionable.
+    // Items that did not finish (status other than "completed") are truncated proposals or partial claims.
     if (json.rawStr(item, "status")) |st| {
-        if (!std.mem.eql(u8, st, "completed") and (std.mem.eql(u8, ity, "computer_call") or std.mem.eql(u8, ity, "function_call"))) return .ignored;
+        if (!std.mem.eql(u8, st, "completed") and (std.mem.eql(u8, ity, "computer_call") or std.mem.eql(u8, ity, "function_call") or std.mem.eql(u8, ity, "message"))) return .ignored;
     }
     if (std.mem.eql(u8, ity, "computer_call")) {
         decodeComputerCall(item, &s.batch);

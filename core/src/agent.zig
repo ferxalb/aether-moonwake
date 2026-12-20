@@ -47,6 +47,7 @@ pub const Phase = enum(u8) {
 };
 
 pub const Outcome = enum(u8) { none, done, failed, stopped };
+pub const RespState = enum(u8) { none, completed, incomplete, failed };
 
 pub const NoteKind = enum(u8) { status, assistant, assistant_delta, action, warning, usage };
 
@@ -149,7 +150,7 @@ pub const Agent = struct {
     req_id: u32 = 0,
     lane: u32 = 0,
     got_event: bool = false,
-    completed: bool = false,
+    resp_state: RespState = .none,
     retries: u8 = 0,
     malformed: u8 = 0,
     step: u32 = 0,

@@ -1,4 +1,4 @@
-//! Provider requests and response handling: request writing, sending, calls, completion, failure.
+//! Provider requests and response handling: direct streaming request writing, calls, completion, incomplete, failure.
 const std = @import("std");
 const abi = @import("abi.zig");
 const provider = @import("provider.zig");
@@ -13,13 +13,6 @@ const max_fn = hub_agent.max_fn;
 const notes_cap = hub_agent.notes_cap;
 const goal_cap = hub_agent.goal_cap;
 const Agent = hub_agent.Agent;
-const executeBatch = hub_agent.Agent.executeBatch;
-const maybeBatchDone = hub_agent.Agent.maybeBatchDone;
-const summarizeBatch = hub_agent.Agent.summarizeBatch;
-const addNote = hub_agent.Agent.addNote;
-const finish = hub_agent.Agent.finish;
-const push = hub_agent.Agent.push;
-const pushNote = hub_agent.Agent.pushNote;
 
 pub const RequestOptions = struct {
     transport: openai.Transport,
@@ -34,17 +27,58 @@ pub const RequestOptions = struct {
     context: []const u8 = "",
 };
 
-/// Bytes of the stack buffer holding the rebuilt (or delta) context plus the transient tail.
-const intro_cap = 40 * 1024;
-const tail_cap = notes_cap + max_fn * (512 + 96) + provider.max_safety * 300 + 512;
+/// Rebuilt context + transient tail budget (matches the former 40 KiB stack buffer without allocating it).
+pub const tail_cap = notes_cap + max_fn * (512 + 96) + provider.max_safety * 300 + 512;
+pub const fresh_cap = 40 * 1024 - tail_cap;
 comptime {
-    // The rebuilt mandatory text (protected quota including per-record rendering) plus its fixed headers must fit the
-    // compile part of the buffer, so protected state that is stored can always be dispatched.
-    std.debug.assert(context.mandatory_cap + 1024 <= intro_cap - tail_cap);
+    // Protected state stored within mandatory_cap (including per-record rendering) plus fixed headers always fits.
+    std.debug.assert(context.mandatory_cap + 1024 <= fresh_cap);
 }
 
-/// Writes the request for the current `send` command into `w`. Admission runs here when the host did not run it
-/// before building the desktop map. A capacity fault marks the writer failed: nothing is dispatched.
+const FreshCtx = struct {
+    a: *Agent,
+    err: bool = false,
+    fn write(raw: *anyopaque, w: *json.Writer) void {
+        const self: *FreshCtx = @ptrCast(@alignCast(raw));
+        const a = self.a;
+        _ = compile.freshJson(&a.ctx, w, fresh_cap, a.step > 1, a.plan.hist_tokens) catch {
+            self.err = true;
+            return;
+        };
+        for (0..a.n_fn) |i| {
+            w.strBody("\n\nResult of ");
+            w.strBody(a.fns[i].nameSlice());
+            w.strBody(": ");
+            w.strBody(a.fn_out[i][0..a.fn_out_len[i]]);
+        }
+        if (a.n_acked > 0) {
+            w.strBody("\n\nThe user approved these safety checks for the next step:");
+            for (a.acked[0..a.n_acked]) |*c| {
+                w.strBody(" ");
+                w.strBody(c.message[0..c.message_len]);
+            }
+        }
+        if (a.step > 1) w.strBody("\n\nThe screenshot shows the screen now, after the steps above. If the task is done, reply with a short final answer instead of acting again.");
+        if (a.notes_len > 0) {
+            w.strBody("\n\n");
+            w.strBody(a.notes[0..a.notes_len]);
+        }
+        if (a.notes_dropped > 0) {
+            var tmp: [80]u8 = undefined;
+            if (std.fmt.bufPrint(&tmp, "\n({d} status notes were omitted for lack of space.)", .{a.notes_dropped})) |s| {
+                w.strBody(s);
+            } else |_| {}
+        }
+    }
+};
+
+fn writeDeltaStream(raw: *anyopaque, w: *json.Writer) void {
+    const a: *Agent = @ptrCast(@alignCast(raw));
+    _ = compile.deltaJson(&a.ctx, w);
+}
+
+/// Writes the request for the current `send` command directly into `w` with zero intermediate stack buffer.
+/// Admission runs here when the host did not run it before building the desktop map.
 pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
     if (!a.plan.admitted) {
         const v = a.admit(.{ .transport = o.transport, .instructions = o.instructions, .image_bytes = o.screenshot.bytes.len, .map_bytes = o.context.len, .local_tools = o.local_tools });
@@ -57,46 +91,11 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
     var n: usize = 0;
     var lane_buf: [16]u8 = undefined;
     const lane: ?[]const u8 = if (a.lane == 0) null else std.fmt.bufPrint(&lane_buf, "l{d}", .{a.lane % 30}) catch null;
-    var intro: [intro_cap]u8 = undefined;
-    // HTTP requests run with store=false, so the provider keeps no response to chain from: every HTTP turn is a
-    // fresh, self-contained chain. WebSocket mode chains through the connection-local cache.
+    // HTTP requests run with store=false: every HTTP turn is a fresh, self-contained chain.
     const chained = a.head_len > 0 and o.transport == .websocket;
+    var fresh_ctx: FreshCtx = .{ .a = a };
     if (!chained) {
-        // Fresh chain (first turn, HTTP, rotation, or the provider lost the conversation): rebuilt from the
-        // session store (task, exact user instructions, unresolved effects, history within budget) + screen.
-        const r = compile.fresh(&a.ctx, intro[0 .. intro_cap - tail_cap], a.step > 1, a.plan.hist_tokens) catch {
-            a.cap_fault = true;
-            w.overflow = true;
-            return;
-        };
-        var iw = json.Writer.init(&intro);
-        iw.len = r.len;
-        for (0..a.n_fn) |i| {
-            iw.raw("\n\nResult of ");
-            iw.raw(a.fns[i].nameSlice());
-            iw.raw(": ");
-            iw.raw(a.fn_out[i][0..a.fn_out_len[i]]);
-        }
-        if (a.n_acked > 0) {
-            // No computer call to acknowledge on a fresh chain: tell the model what the user approved.
-            iw.raw("\n\nThe user approved these safety checks for the next step:");
-            for (a.acked[0..a.n_acked]) |*c| {
-                iw.raw(" ");
-                iw.raw(c.message[0..c.message_len]);
-            }
-        }
-        if (a.step > 1) iw.raw("\n\nThe screenshot shows the screen now, after the steps above. If the task is done, reply with a short final answer instead of acting again.");
-        if (a.notes_len > 0) {
-            iw.raw("\n\n");
-            iw.raw(a.notes[0..a.notes_len]);
-        }
-        if (a.notes_dropped > 0) iw.print("\n({d} status notes were omitted for lack of space.)", .{a.notes_dropped});
-        if (!iw.ok()) {
-            a.cap_fault = true;
-            w.overflow = true;
-            return;
-        }
-        inputs[n] = .{ .user_text = iw.slice() };
+        inputs[n] = .{ .user_text_stream = .{ .ctx = &fresh_ctx, .write = FreshCtx.write } };
         n += 1;
         if (o.context.len > 0) {
             inputs[n] = .{ .user_text = o.context };
@@ -114,14 +113,11 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
             inputs[n] = .{ .function_output = .{ .call_id = a.fns[i].callId(), .output = a.fn_out[i][0..a.fn_out_len[i]] } };
             n += 1;
         }
-        const dn = compile.delta(&a.ctx, &intro) catch {
-            a.cap_fault = true;
-            w.overflow = true;
-            return;
-        };
-        if (dn > 0) {
-            inputs[n] = .{ .user_text = intro[0..dn] };
+        if (compile.hasDelta(&a.ctx)) {
+            inputs[n] = .{ .user_text_stream = .{ .ctx = a, .write = writeDeltaStream } };
             n += 1;
+        } else {
+            a.ctx.inflight_rev = a.ctx.next_rev - 1;
         }
         if (a.notes_len > 0) {
             inputs[n] = .{ .user_text = a.notes[0..a.notes_len] };
@@ -132,8 +128,6 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
             n += 1;
         }
         if (!has_call) {
-            // A chained request may carry a screenshot only inside a computer_call_output: the provider rejects
-            // a user image with previous_response_id. Point the model at the screenshot action instead.
             inputs[n] = .{ .user_text = "No screenshot is attached to function results. Any desktop map in this turn is current; take a screenshot action if you need to see the screen." };
             n += 1;
         }
@@ -150,7 +144,12 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
         .max_output_tokens = a.cfg.limits.reserved_output,
         .inputs = inputs[0..n],
     });
-    if (w.ok() and !a.verifySerialized(w)) {
+    if (fresh_ctx.err) {
+        a.cap_fault = true;
+        w.overflow = true;
+        return;
+    }
+    if (w.ok() and !a.verifySerialized(w, chained)) {
         a.cap_fault = true;
         a.pushNote(.warning, "Stopped: the serialized request exceeds the model's input capacity.");
         w.overflow = true;
@@ -160,18 +159,15 @@ pub fn writeRequest(a: *Agent, w: *json.Writer, o: RequestOptions) void {
 /// Called by the host once the request for `send` has been handed to the transport.
 pub fn requestSent(a: *Agent, now: u64) void {
     a.now = now;
-    // The notes of this turn now live in the request. They are dropped when it completes, not now, so a
-    // retry of the same turn resends them.
     a.sent_notes = a.notes_len;
     a.sent_acked = a.n_acked > 0;
 }
-
-// -------------------------------------------------------------------------------------------- internals
 
 pub fn resetTask(a: *Agent) void {
     a.req_id +%= 1;
     a.phase = .idle;
     a.outcome = .none;
+    a.resp_state = .none;
     a.deadline = std.math.maxInt(u64);
     a.first_event_deadline = std.math.maxInt(u64);
     a.retries = 0;
@@ -216,8 +212,9 @@ pub fn sendRequest(a: *Agent) void {
     a.step += 1;
     a.req_id +%= 1;
     a.got_event = false;
-    a.completed = false;
+    a.resp_state = .none;
     a.tentative_len = 0;
+    a.final_len = 0;
     a.have_batch = false;
     a.batch_started = false;
     a.n_exec = 0;
@@ -231,29 +228,26 @@ pub fn sendRequest(a: *Agent) void {
 
 pub fn abandonRequest(a: *Agent) void {
     if (a.phase == .requesting or a.phase == .executing or a.phase == .awaiting_safety) {
-        if (!a.completed) {
+        if (a.resp_state != .completed) {
             a.ctx.rollback();
+            a.final_len = 0;
             a.push(.{ .abandon = a.req_id });
-            a.lane +%= 1; // continue on a fresh lane so the abandoned response never blocks the next one
+            a.lane +%= 1;
         }
     }
     a.req_id +%= 1;
     a.first_event_deadline = std.math.maxInt(u64);
     a.deadline = std.math.maxInt(u64);
-    if (a.completed and a.have_batch) {
-        // The response committed: its call still needs an output in the next request.
-    }
 }
 
 pub fn dropExecution(a: *Agent) void {
-    // Engine-side flushing is the generation bump the host performs; here only bookkeeping.
+    const keep_batch = a.have_batch and a.resp_state == .completed;
     a.n_exec = 0;
-    a.have_batch = a.have_batch and a.completed;
+    a.have_batch = keep_batch;
 }
 
 pub fn onComputerCall(a: *Agent, b: *const provider.Batch) void {
     if (a.have_batch) {
-        // Two computer calls in one response: execute the first, report the second as not executed.
         a.addNote("", "Only one computer call per turn is executed; the extra call was ignored.");
         return;
     }
@@ -264,8 +258,13 @@ pub fn onComputerCall(a: *Agent, b: *const provider.Batch) void {
         var tmp: [160]u8 = undefined;
         a.addNote("", std.fmt.bufPrint(&tmp, "{d} action(s) in your last call were malformed or unsupported; none of that call was executed.", .{a.batch.n_invalid}) catch "");
         a.batch.n = 0;
+        a.batch.n_safety = 0;
     }
     a.summarizeBatch();
+    if (a.batch.n == 0) {
+        a.phase = .executing;
+        return;
+    }
     if (a.batch.n_safety > 0) {
         a.phase = .awaiting_safety;
         a.push(.ask_safety);
@@ -281,7 +280,6 @@ pub fn onFunctionCall(a: *Agent, f: *const provider.FunctionCall) void {
         return;
     }
     const i = a.n_fn_next;
-    // The previous turn's outputs were already written into the sent request; reuse the slots.
     if (i == 0) a.n_fn = 0;
     a.fns[i] = f.*;
     a.fn_done[i] = false;
@@ -293,20 +291,28 @@ pub fn onFunctionCall(a: *Agent, f: *const provider.FunctionCall) void {
     a.push(.{ .run_function = i });
 }
 
-/// A response that stopped before it finished (output limit, provider cut-off). Its claims are not facts and the
-/// provider-side chain is in an unknown state, so nothing is committed and the next request is a rebuild from the
-/// session store. Effects it already dispatched stand: they resolve through their own outcomes and are never
-/// replayed. A response with no dispatched effects is retried from a fresh observation, bounded by `max_retries`.
+/// A response that stopped before it finished (output limit, provider cut-off). Claims and un-dispatched proposals
+/// (including `awaiting_safety` batches) are discarded and remote state is dropped. Already-dispatched effects stand
+/// and resolve through their own outcomes without replay.
 fn onIncomplete(a: *Agent, u: provider.Usage) void {
     a.ctx.rollback();
-    a.reconcile(u); // exact usage still calibrates the estimator; the remote it describes is dropped next
+    a.final_len = 0;
+    a.reconcile(u); // exact usage still calibrates the estimator; remote state is dropped next
     a.usage_in += u.input_tokens;
     a.usage_out += u.output_tokens;
     a.usage_cached += u.cached_tokens;
     a.dropRemote();
-    a.sent_notes = 0; // the rebuilt request carries them again
+    a.sent_notes = 0;
+    a.sent_acked = false;
     a.pushNote(.warning, "The response ended incomplete (output limit or provider cut-off); its claims were discarded.");
-    if (a.n_exec > 0 or a.n_fn_next > 0 or a.phase == .awaiting_safety) return a.maybeBatchDone();
+    if (a.phase == .awaiting_safety) {
+        // Nothing was dispatched yet: never allow approval to execute an incomplete proposal.
+        a.have_batch = false;
+        a.batch.n = 0;
+        a.batch.n_safety = 0;
+    } else if (a.n_exec > 0 or a.n_fn_next > 0) {
+        return a.maybeBatchDone();
+    }
     if (a.retries >= a.cfg.max_retries) {
         a.pushNote(.warning, "Stopped: the model response kept ending incomplete.");
         return a.finish(.failed);
@@ -318,9 +324,12 @@ fn onIncomplete(a: *Agent, u: provider.Usage) void {
 }
 
 pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) void {
-    if (a.completed) return; // a duplicate completion is applied exactly once
-    a.completed = true;
-    if (u.incomplete) return onIncomplete(a, u);
+    if (a.resp_state != .none) return; // only one terminal event per request
+    if (u.incomplete) {
+        a.resp_state = .incomplete;
+        return onIncomplete(a, u);
+    }
+    a.resp_state = .completed;
     a.ctx.commit();
     a.reconcile(u);
     a.usage_in += u.input_tokens;
@@ -328,13 +337,11 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
     a.usage_cached += u.cached_tokens;
     var tmp: [128]u8 = undefined;
     a.pushNote(.usage, std.fmt.bufPrint(&tmp, "tokens in={d} (cached {d}) out={d}", .{ u.input_tokens, u.cached_tokens, u.output_tokens }) catch "");
-    // Commit the conversation head.
     const id = if (s.response_id_len > 0) s.responseId() else a.tentative[0..a.tentative_len];
     provider.copyId(&a.head, &a.head_len, id);
     if (a.n_fn_next == 0) a.n_fn = 0;
     if (a.sent_acked) a.n_acked = 0;
     a.sent_acked = false;
-    // Drop the notes the completed request carried; keep notes added since (e.g. rejections during streaming).
     a.notes_dropped = 0;
     const keep = a.notes_len - @min(a.sent_notes, a.notes_len);
     std.mem.copyForwards(u8, a.notes[0..keep], a.notes[a.notes_len - keep .. a.notes_len]);
@@ -350,10 +357,7 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
     } else {
         a.pending_call_len = 0;
     }
-    if (!a.have_batch and a.n_fn == 0) {
-        // A plain answer: the task is complete (or the model needs the user).
-        return a.finish(.done);
-    }
+    if (!a.have_batch and a.n_fn == 0) return a.finish(.done);
     if (a.have_batch and a.batch.n == 0) {
         a.malformed += 1;
         if (a.malformed > a.cfg.max_malformed) {
@@ -365,10 +369,11 @@ pub fn onCompleted(a: *Agent, u: provider.Usage, s: *const provider.Scratch) voi
 }
 
 pub fn onFailure(a: *Agent, f: *const provider.Failure) void {
+    a.resp_state = .failed;
+    a.final_len = 0;
     a.pushNote(.warning, f.messageSlice());
     a.ctx.rollback();
-    if (f.lost_state or (a.have_batch and a.batch_started)) {
-        // The provider no longer has (or never committed) the conversation we were extending.
+    if (f.lost_state or (a.have_batch and a.batch_started) or a.steer_active or a.ctx.hasSteered()) {
         a.dropRemote();
         if (f.lost_state) a.addNote("", "(The conversation was restarted after the provider lost its state.)");
     }

@@ -110,13 +110,21 @@ pub fn estimate(s: []const u8) u32 {
     const V = @Vector(32, u8);
     var non: u64 = 0; // bytes that cost three thirds
     var i: usize = 0;
-    while (i + 32 <= s.len) : (i += 32) {
-        const v: V = s[i..][0..32].*;
-        const lower = v | @as(V, @splat(0x20));
-        const alpha = (lower >= @as(V, @splat('a'))) & (lower <= @as(V, @splat('z')));
-        const digit = (v >= @as(V, @splat('0'))) & (v <= @as(V, @splat('9')));
-        const cheap = alpha | digit | (v == @as(V, @splat(' ')));
-        non += @reduce(.Add, @select(u8, cheap, @as(V, @splat(0)), @as(V, @splat(1))));
+    while (i + 32 <= s.len) {
+        var acc: V = @splat(0);
+        var j: usize = 0;
+        while (j < 255 and i + 32 <= s.len) : ({
+            j += 1;
+            i += 32;
+        }) {
+            const v: V = s[i..][0..32].*;
+            const lower = v | @as(V, @splat(0x20));
+            const alpha = (lower >= @as(V, @splat('a'))) & (lower <= @as(V, @splat('z')));
+            const digit = (v >= @as(V, @splat('0'))) & (v <= @as(V, @splat('9')));
+            const cheap = alpha | digit | (v == @as(V, @splat(' ')));
+            acc += @select(u8, cheap, @as(V, @splat(0)), @as(V, @splat(1)));
+        }
+        non += @reduce(.Add, @as(@Vector(32, u16), acc));
     }
     var thirds: u64 = 0;
     for (s[i..]) |c| thirds += weight[c];

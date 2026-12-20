@@ -36,8 +36,6 @@ const LocalCmd = Runtime.LocalCmd;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-// ---------------------------------------------------------------------------------------- agent commands
-
 pub fn agentCmd(rt: *Runtime, c: moonwake.agent.Cmd) void {
     switch (c) {
         .capture => {

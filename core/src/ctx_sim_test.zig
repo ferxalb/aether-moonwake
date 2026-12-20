@@ -261,3 +261,142 @@ test "a user instruction beyond the protected capacity stops the task before dis
     try testing.expectEqual(hub_agent.Phase.idle, a.phase);
     try testing.expectEqual(hub_agent.Outcome.failed, a.outcome);
 }
+
+fn runExtended(window: u32, n: usize, seed: u64, grow_unbounded: bool) !struct { reqs: u32, incomplete: u32, fallbacks: u32, unc_res: u32, faults: u32, hash: u64 } {
+    const a = &agent_g;
+    a.* = .{};
+    const s = &scratch_g;
+    a.cfg.max_steps = std.math.maxInt(u32);
+    a.cfg.limits = budget.forWindow(window, 0, 0);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var gen: u32 = 1;
+    var t: u64 = 1;
+    var prov_ctx: u32 = 0;
+    var reqs: u32 = 0;
+    var inc: u32 = 0;
+    var fb: u32 = 0;
+    var unc_res: u32 = 0;
+    var faults: u32 = 0;
+    var hash: u64 = 0;
+    var ws = true;
+    var pending_unc: u64 = 0;
+    a.start(t, gen, "Stress test protected growth and recovery.");
+    for (0..n) |i| {
+        t += 1000;
+        _ = drain(a);
+        if (!grow_unbounded and pending_unc != 0 and i % 19 == 0) {
+            a.actionOutcome(t, pending_unc, 0, 1);
+            pending_unc = 0;
+            unc_res += 1;
+        }
+        var rid: u32 = 0;
+        switch (a.phase) {
+            .paused => a.resumeTask(t, gen),
+            .backoff => {
+                _ = a.tick(a.deadline);
+                rid = drain(a);
+            },
+            .idle => a.instruct(t, gen, "Continue."),
+            else => {},
+        }
+        const stride: usize = if (grow_unbounded) 11 else 41;
+        if (i % stride == stride - 1) {
+            gen += 1;
+            const ctext = corrections[i % corrections.len];
+            a.instruct(t, gen, ctext);
+            if (!grow_unbounded and a.ctx.mand > hub_agent.context.mandatory_cap / 2) {
+                if (a.ctx.latest(.correction)) |rev| _ = a.ctx.supersede(rev);
+            }
+            if (a.cap_fault) {
+                faults += 1;
+                break;
+            }
+        }
+        if (i % 257 == 256) {
+            ws = !ws;
+            fb += 1;
+        }
+        _ = drain(a);
+        if (a.phase == .observing) {
+            a.observed(t, i + 1);
+            rid = drain(a);
+        } else if (a.phase != .requesting or rid == 0) continue;
+        if (rid == 0) {
+            if (a.cap_fault) faults += 1;
+            break;
+        }
+        const transport: @import("openai.zig").Transport = if (ws) .websocket else .http;
+        const v = a.admit(.{ .transport = transport, .instructions = "i", .image_bytes = 1, .map_bytes = 256 });
+        if (v == .capacity) {
+            faults += 1;
+            break;
+        }
+        var w = json.Writer.init(&req_buf);
+        a.writeRequest(&w, .{ .transport = transport, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/jpeg", .bytes = "J" } });
+        if (!w.ok()) {
+            faults += 1;
+            break;
+        }
+        const body = w.slice();
+        hash = std.hash.Wyhash.hash(hash, body);
+        try testing.expect(std.unicode.utf8ValidateSlice(body));
+        try testing.expect(a.ctx.mand <= hub_agent.context.mandatory_cap);
+        try testing.expect(a.ctx.n <= hub_agent.context.max_recs);
+        a.requestSent(t);
+        const chained = json.get(body, "previous_response_id") != null;
+        const in_tok: u32 = @intCast((if (chained) prov_ctx else 0) + body.len / 3);
+        const roll = rnd.uintLessThan(u32, 80);
+        provider.copyId(&s.response_id, &s.response_id_len, "resp_ext");
+        a.providerEvent(t, rid, .started, s);
+        a.providerEvent(t, rid, .{ .message = claims[i % claims.len] }, s);
+        reqs += 1;
+        if (roll == 0) { // incomplete response: no commit, remote dropped
+            const before_rev = a.ctx.remote_rev;
+            a.providerEvent(t, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 20, .incomplete = true } }, s);
+            try testing.expect(a.outcome != .done);
+            try testing.expectEqual(@as(u8, 0), a.head_len);
+            try testing.expect(a.ctx.remote_rev <= before_rev);
+            prov_ctx = 0;
+            inc += 1;
+            continue;
+        }
+        if (roll == 1) { // connection loss mid-action
+            s.batch = .{};
+            s.batch.n = 1;
+            s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
+            a.providerEvent(t, rid, .computer_call, s);
+            var aid: u64 = 0;
+            while (a.nextCmd()) |c| if (c == .propose) {
+                aid = c.propose.action_id;
+            };
+            if (aid != 0) {
+                a.actionPosted(aid);
+                pending_unc = aid;
+            }
+            a.transportError(t, rid, true, true, "connection reset");
+            prov_ctx = 0;
+            continue;
+        }
+        setCall(s, i);
+        a.providerEvent(t, rid, .function_call, s);
+        a.functionResult(t, 0, true, "ok");
+        a.providerEvent(t, rid, .{ .completed = .{ .input_tokens = in_tok, .output_tokens = 12 } }, s);
+        prov_ctx = in_tok + 12;
+    }
+    return .{ .reqs = reqs, .incomplete = inc, .fallbacks = fb, .unc_res = unc_res, .faults = faults, .hash = hash };
+}
+
+test "sim: extended 10k interactions cover unbounded growth, fallback, incomplete and connection loss" {
+    for ([_]u32{ 8 * 1024, 32 * 1024, 128 * 1024, 1024 * 1024 }) |win| {
+        const r1 = try runExtended(win, 10_000, 91, false);
+        const r2 = try runExtended(win, 10_000, 91, false);
+        try testing.expectEqual(r1.hash, r2.hash);
+        try testing.expect(r1.incomplete > 0 and r1.fallbacks > 0);
+        if (win >= 32 * 1024) try testing.expectEqual(@as(u32, 0), r1.faults);
+    }
+    // Unbounded protected growth hits capacity cleanly with zero partial records or reused revisions
+    const g = try runExtended(128 * 1024, 10_000, 13, true);
+    try testing.expect(g.faults > 0);
+    try testing.expect(agent_g.ctx.mand <= hub_agent.context.mandatory_cap);
+}

@@ -110,11 +110,12 @@ fn callText(a: *const Agent, buf: []u8, index: u8) []const u8 {
 
 pub fn maybeBatchDone(a: *Agent) void {
     if (a.phase != .executing) return;
-    if (!a.completed) return;
+    if (a.resp_state != .completed and a.resp_state != .incomplete) return;
     for (a.exec[0..a.n_exec]) |e| if (!e.resolved) return;
     for (a.fn_done[0..a.n_fn]) |d| if (!d) return;
-    // Every proposal is resolved and the head is committed: observe the result and report it.
+    // Every proposal is resolved: observe the result and continue (incomplete responses already dropped remote state).
     a.n_exec = 0;
+    if (a.resp_state == .incomplete) a.have_batch = false;
     a.phase = .observing;
     a.push(.capture);
 }

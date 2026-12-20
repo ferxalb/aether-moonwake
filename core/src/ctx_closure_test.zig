@@ -288,7 +288,7 @@ test "closure: admission states an undeclared window, verifies the serialized re
     while (b.nextCmd()) |c| try testing.expect(!(c == .note and std.mem.indexOf(u8, c.note.text, "not configured") != null));
     // a window too small for the serialized request is refused before dispatch
     var t: Agent = .{};
-    t.cfg.limits = .{ .context_window = 3000, .reserved_output = 300, .safety_margin = 100, .max_output = 0, .image_tokens = 100, .declared = true };
+    t.cfg.limits = .{ .context_window = 1_500, .reserved_output = 300, .safety_margin = 100, .max_output = 0, .image_tokens = 100, .declared = true };
     t.start(0, 1, "Open Notes");
     t.observed(1, 1);
     drainAll(&t);
@@ -296,4 +296,135 @@ test "closure: admission states an undeclared window, verifies the serialized re
     t.writeRequest(&w, .{ .transport = .http, .model = "m", .instructions = "i", .screenshot = .{ .mime = "image/jpeg", .bytes = "J" } });
     try testing.expect(!w.ok());
     try testing.expect(t.cap_fault);
+    // 6x JSON escaping passes admit's raw estimate yet is caught by verifySerialized on the real serialized bytes
+    var t2: Agent = .{};
+    t2.cfg.limits = .{ .context_window = 3_000, .reserved_output = 300, .safety_margin = 100, .max_output = 0, .image_tokens = 100, .declared = true };
+    t2.start(0, 1, "Open Notes");
+    t2.observed(1, 1);
+    drainAll(&t2);
+    const ctrl: [600]u8 = @splat(0x01);
+    try testing.expectEqual(Agent.Verdict.ok, t2.admit(.{ .transport = .http, .instructions = "i", .image_bytes = 1, .map_bytes = ctrl.len }));
+    var w2 = json.Writer.init(&buf);
+    t2.writeRequest(&w2, .{ .transport = .http, .model = "m", .instructions = "i", .context = &ctrl, .screenshot = .{ .mime = "image/jpeg", .bytes = "J" } });
+    try testing.expect(!w2.ok());
+    try testing.expect(t2.cap_fault);
+}
+
+test "closure: incomplete decode, awaiting_safety discard, malformed+safety, failure uncertainty and multi-steer" {
+    const a = &agent_g;
+    const s = &scratch_g;
+    // response.incomplete without a response object must still be incomplete; incomplete message items ignored
+    const inc_no_resp = openai.decodeResponsesEvent("{\"type\":\"response.incomplete\"}", s);
+    try testing.expect(inc_no_resp == .completed and inc_no_resp.completed.incomplete);
+    const inc_msg = openai.decodeResponsesEvent("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"half\"}]}}", s);
+    try testing.expect(inc_msg == .ignored);
+    const comp_inc = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"incomplete\"}}", s);
+    try testing.expect(comp_inc == .completed and comp_inc.completed.incomplete);
+
+    // incomplete while awaiting_safety discards the un-dispatched batch and clears partial final text
+    a.* = .{};
+    a.start(0, 1, "Click");
+    var r = try send(a, 10, .websocket);
+    started(s, "resp_s");
+    a.providerEvent(11, r.rid, .started, s);
+    a.providerEvent(12, r.rid, .{ .message = "partial text" }, s);
+    s.batch = .{};
+    s.batch.n = 1;
+    s.batch.actions[0] = .{ .kind = .click, .x = 1, .y = 2 };
+    s.batch.n_safety = 1;
+    s.batch.safety[0] = .{};
+    a.providerEvent(13, r.rid, .computer_call, s);
+    try testing.expectEqual(hub_agent.Phase.awaiting_safety, a.phase);
+    a.providerEvent(14, r.rid, .{ .completed = .{ .incomplete = true } }, s);
+    try testing.expectEqual(@as(usize, 0), a.finalText().len);
+    try testing.expectEqual(hub_agent.Phase.observing, a.phase);
+    drainAll(a);
+    a.safetyAnswer(15, true); // stale approval after incomplete must never dispatch
+    while (a.nextCmd()) |c| try testing.expect(c != .propose);
+
+    // malformed computer call with safety checks must not ask for safety approval
+    a.* = .{};
+    a.start(0, 1, "Click");
+    r = try send(a, 10, .http);
+    s.batch = .{};
+    s.batch.n = 1;
+    s.batch.n_invalid = 1;
+    s.batch.n_safety = 1;
+    s.batch.safety[0] = .{};
+    a.providerEvent(11, r.rid, .computer_call, s);
+    try testing.expect(a.phase != .awaiting_safety);
+    while (a.nextCmd()) |c| try testing.expect(c != .ask_safety and c != .propose);
+
+    // providerEvent(.failed) after a posted action records it as uncertain
+    a.* = .{};
+    a.start(0, 1, "Click Save");
+    r = try send(a, 10, .http);
+    s.batch = .{};
+    s.batch.n = 1;
+    s.batch.actions[0] = .{ .kind = .click, .x = 5, .y = 6 };
+    a.providerEvent(11, r.rid, .computer_call, s);
+    var act_id: u64 = 0;
+    while (a.nextCmd()) |c| if (c == .propose) {
+        act_id = c.propose.action_id;
+    };
+    try testing.expect(act_id != 0);
+    a.actionPosted(act_id);
+    s.failure = .{ .retryable = true };
+    s.failure.set("server_error");
+    a.providerEvent(12, r.rid, .failed, s);
+    try testing.expectEqual(@as(usize, 1), countKind(&a.ctx, .uncertain));
+
+    // incomplete_steered rolls back tentative claim and multiple steers never duplicate
+    a.* = .{};
+    a.start(0, 1, "Report");
+    r = try send(a, 10, .websocket);
+    started(s, "resp_1");
+    a.providerEvent(11, r.rid, .started, s);
+    a.providerEvent(12, r.rid, .{ .message = "tentative claim" }, s);
+    a.instruct(13, 2, "Steer A");
+    a.providerEvent(14, r.rid, .steer_pending, s);
+    a.instruct(15, 3, "Steer B");
+    a.providerEvent(16, r.rid, .steer_accepted, s);
+    a.providerEvent(17, r.rid, .{ .incomplete_steered = .{} }, s);
+    try testing.expectEqual(@as(usize, 0), countKind(&a.ctx, .assistant));
+    try testing.expectEqual(@as(usize, 0), a.finalText().len);
+    // steer_failed for a later steer must not unmark earlier accepted steers
+    a.ctx.markSteered(99);
+    a.ctx.unmarkSteered(100);
+    var r_a = a.ctx.latest(.correction).?;
+    try testing.expect(a.ctx.held(&a.ctx.recs[a.ctx.slotAtRev(r_a)]));
+    // HTTP fallback after WS with head_len > 0 must not add WS remote base to HTTP verifySerialized
+    a.head_len = 4;
+    @memcpy(a.head[0..4], "resp");
+    a.remote = .{ .tokens = 100_000, .kind = .exact };
+    a.plan.base = 100_000;
+    a.cfg.limits = .{ .context_window = 8_000, .reserved_output = 500, .safety_margin = 200, .max_output = 0, .image_tokens = 200, .declared = true };
+    var wh = json.Writer.init(&buf);
+    wh.raw("{\"x\":\"ok\"}");
+    try testing.expect(a.verifySerialized(&wh, false));
+    _ = &r_a;
+}
+
+test "closure: arena fragmentation reclaim and next_rev exhaustion preserve atomicity" {
+    var c: Context = .{};
+    _ = try c.add(.objective, .user, 1, 0, "Goal");
+    var w: [500]u8 = @splat('w');
+    for (0..400) |_| _ = try c.add(.user, .user, 1, 0, &w);
+    for (1..200) |i| c.kill(i);
+    _ = try c.add(.instruction, .user, 1, 0, "Survives reclaim");
+    try testing.expect(c.top <= ctx_mod.arena_cap);
+    // next_rev exhaustion refuses without consuming or mutating
+    c.next_rev = std.math.maxInt(u32);
+    const snap = .{ c.n, c.live, c.bytes[0], c.mand, c.next_rev };
+    try testing.expectError(error.Capacity, c.add(.instruction, .user, 1, 0, "overflow"));
+    try testing.expectEqual(snap, .{ c.n, c.live, c.bytes[0], c.mand, c.next_rev });
+    // exact boundary at hist_header.len and hist_header.len + record cost
+    var d: Context = .{};
+    _ = try d.add(.objective, .user, 1, 0, "Goal");
+    _ = try d.add(.user, .user, 1, 0, "hi"); // "user: hi" + "\n" = 9 bytes
+    var out: [512]u8 = undefined;
+    const mand = (try compile.fresh(&d, &out, false, 0)).len;
+    const full = (try compile.fresh(&d, &out, true, 1000)).len;
+    try testing.expectEqual(mand, (try compile.fresh(&d, out[0 .. full - 1], true, 1000)).len);
+    try testing.expectEqual(full, (try compile.fresh(&d, out[0..full], true, 1000)).len);
 }

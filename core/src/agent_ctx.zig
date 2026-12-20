@@ -80,7 +80,10 @@ pub fn admit(a: *Agent, o: Admit) Verdict {
     const target = budget.targetTokens(ref, th);
     const cal = a.calib;
     const map_est: u32 = @intCast(@min((o.map_bytes +| 1) / 2, std.math.maxInt(u32)));
-    var raw_tr = budget.estimate(a.notes[0..a.notes_len]) +| @as(u32, a.n_acked) * 64;
+    var raw_tr = budget.estimate(a.notes[0..a.notes_len]);
+    for (a.acked[0..a.n_acked]) |*c| {
+        raw_tr +|= budget.estimate(c.idSlice()) +| budget.estimate(c.codeSlice()) +| budget.estimate(c.messageSlice()) +| 16;
+    }
     for (0..a.n_fn) |i| raw_tr +|= budget.estimate(a.fn_out[i][0..a.fn_out_len[i]]) + 16;
     const raw_fixed = budget.estimate(o.instructions) +| (if (o.local_tools) tools_tokens else 0) +| map_est;
     const img: u32 = if (o.image_bytes > 0) l.image_tokens else 0;
@@ -187,17 +190,20 @@ pub fn recordCall(a: *Agent, f: *const provider.FunctionCall) u32 {
 /// size included) against the input capacity. Returns false when it does not fit; the caller must not send it.
 /// Two bounds, kept apart: the calibrated estimate decides, and `plan.guaranteed` records whether even the byte
 /// bound (hypothesis: at most one token per serialized byte, exact usage for the remote) fits.
-pub fn verifySerialized(a: *Agent, w: *const json.Writer) bool {
+pub fn verifySerialized(a: *Agent, w: *const json.Writer, chained: bool) bool {
     const l = a.cfg.limits;
     const cap = budget.capacity(l) catch return false;
     const over = l.request_overhead +| l.caps.replay_tokens;
-    const text_end = if (w.opaque_len > 0) w.opaque_start else w.len;
-    const tail = w.buf[text_end + w.opaque_len .. w.len];
-    const text = w.buf[0..text_end];
-    const base = if (a.head_len > 0) a.plan.base else 0;
-    const exact_base = a.remote.kind == .exact or base == 0;
-    const est = base +| a.calib.apply(budget.estimate(text) +| budget.estimate(tail)) +| a.plan.img +| over;
-    const bound = base +| @as(u32, @intCast(@min(text.len + tail.len, std.math.maxInt(u32)))) +| a.plan.img +| over;
+    const base_raw = if (chained) a.plan.base else 0;
+    const base_est = if (chained and a.remote.kind == .estimated) a.calib.apply(base_raw) else base_raw;
+    const exact_base = !chained or a.remote.kind == .exact;
+    const est_text: u32, const bound_text: usize = if (w.opaque_len > 0 and w.opaque_ok) blk: {
+        const text = w.buf[0..w.opaque_start];
+        const tail = w.buf[w.opaque_start + w.opaque_len .. w.len];
+        break :blk .{ budget.estimate(text) +| budget.estimate(tail), text.len + tail.len };
+    } else .{ budget.estimate(w.buf[0..w.len]), w.len };
+    const est = base_est +| a.calib.apply(est_text) +| a.plan.img +| over;
+    const bound = base_est +| @as(u32, @intCast(@min(bound_text, std.math.maxInt(u32)))) +| a.plan.img +| over;
     a.plan.guaranteed = exact_base and bound <= cap;
     return est <= cap;
 }
