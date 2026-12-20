@@ -4,6 +4,8 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+## [0.0.1.rc-05] — Preview
+
 ### Added
 
 - Deterministic context engine for the OpenAI agent path (`core/src/session.zig`, `ctx_budget.zig`, `ctx_compact.zig`, `ctx_compile.zig`, `agent_ctx.zig`): bounded protected, working, episodic and observation memory with provenance and revisions; per-model token limits with exact, estimated and unknown accounting; admission before dispatch; deterministic incremental compaction with hysteresis; rotation of a chained conversation near capacity; a typed capacity error when mandatory context cannot fit. `zig build bench-context` measures it.
@@ -206,7 +208,8 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-04...HEAD
+[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-05...HEAD
+[0.0.1.rc-05]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-04...v0.0.1.rc-05
 [0.0.1.rc-04]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-03...v0.0.1.rc-04
 [0.0.1.rc-03]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-02...v0.0.1.rc-03
 [0.0.1.rc-02]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...v0.0.1.rc-02
