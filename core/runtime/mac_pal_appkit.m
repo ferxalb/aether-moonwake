@@ -200,7 +200,7 @@ bool mw_glass_make(double x, double y, double w, double h, double radius, void *
     if (out_root == NULL || out_content == NULL) {
         return false;
     }
-#if defined(__MAC_26_0)
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         Class glass_cls = objc_getClass("NSGlassEffectView");
         Class view_cls = objc_getClass("NSView");
@@ -239,7 +239,7 @@ void mw_glass_style_button(void *button, bool prominent) {
         return;
     }
     NSButton *btn = (__bridge NSButton *)button;
-#if defined(__MAC_26_0)
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         if (mw_glass_class_available() && [btn respondsToSelector:@selector(setBorderShape:)]) {
             btn.bezelStyle = NSBezelStyleGlass;
@@ -369,7 +369,7 @@ const char *mw_encode_do_command(void) {
 }
 
 intptr_t mw_const_ns_bezel_glass(void) {
-#if defined(__MAC_26_0)
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         return (intptr_t)NSBezelStyleGlass;
     }
@@ -378,7 +378,7 @@ intptr_t mw_const_ns_bezel_glass(void) {
 }
 
 intptr_t mw_const_ns_border_capsule(void) {
-#if defined(__MAC_26_0)
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         return (intptr_t)NSControlBorderShapeCapsule;
     }
@@ -387,7 +387,7 @@ intptr_t mw_const_ns_border_capsule(void) {
 }
 
 intptr_t mw_const_ns_glass_style_regular(void) {
-#if defined(__MAC_26_0)
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         return (intptr_t)NSGlassEffectViewStyleRegular;
     }
