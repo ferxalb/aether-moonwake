@@ -230,13 +230,17 @@ pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
     // The engine's `Done` means it saw a change at the target. For a typed value, compare what the field now holds with
     // the requested text exactly: a different, truncated or normalized value is unverified, not done.
     var mismatch = false;
+    var refresh_failed = false;
     if (outcome == .done and kind == .set_value and id != 0) {
-        _ = rt.deskRefresh(1500);
-        rt.desk_mu.lock();
-        defer rt.desk_mu.unlock();
-        if (rt.desk_s.desk.store.get(id)) |e| mismatch = !moonwake.procedure.verify.exactValue(e, value);
+        if (!rt.deskRefresh(1500)) {
+            refresh_failed = true;
+        } else {
+            rt.desk_mu.lock();
+            defer rt.desk_mu.unlock();
+            mismatch = !verifySetValueElem(rt.desk_s.desk.store.get(id), value);
+        }
     }
-    const ok = outcome == .done and !mismatch;
+    const ok = outcome == .done and !refresh_failed and !mismatch;
     const recording = blk: {
         rt.desk_mu.lock();
         defer rt.desk_mu.unlock();
@@ -248,6 +252,7 @@ pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
         defer rt.desk_mu.unlock();
         rt.desk_s.rec.endStep(rt.desk_s.desk, ok);
     }
+    if (refresh_failed) return "Unverified: accessibility refresh failed; could not confirm the requested text (not counted as done).";
     if (mismatch) return "Unverified: the field does not hold exactly the requested text, or its value cannot be read in full (not counted as done).";
     return switch (outcome) {
         .done => "Done.",
@@ -256,4 +261,10 @@ pub fn deskActRun(rt: *Runtime, args: []const u8) []const u8 {
         .retryable => "Not executed (the target changed before the action ran; nothing happened, resolve it again).",
         .declined => "Not executed (declined by the human).",
     };
+}
+
+/// Exact verification requires a present element whose readable value matches `value` verbatim.
+pub fn verifySetValueElem(e: ?*const moonwake.elements.Element, value: []const u8) bool {
+    const el = e orelse return false;
+    return moonwake.procedure.verify.exactValue(el, value);
 }

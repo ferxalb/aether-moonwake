@@ -111,7 +111,12 @@ pub const Runner = struct {
     cur_gen: u32 = 0,
     token: u32 = 0,
     exec_state: recovery.ExecState = .not_dispatched,
-    keep_pre: bool = false,
+    /// True once any dispatch of the current step may have executed (preserved across later `.retryable` results).
+    maybe_ran: bool = false,
+    repeat_bound: bool = false,
+    repeat_gen: u16 = 0,
+    repeat_id: u64 = 0,
+    repeat_win_id: u64 = 0,
     rec: recovery.Tracker = .{},
     base_ids: [base_cap]u64 = @splat(0),
     n_base: u8 = 0,
@@ -132,10 +137,12 @@ pub const Runner = struct {
     pub fn start(r: *Runner, d: *Desk, store: *Store, idx: usize, now: u64, allow_untrusted: bool) Fail {
         _ = now;
         const p = &store.procs[idx];
-        r.* = .{};
-        if (!p.used) return .unknown_procedure;
-        r.proc = p.*;
-        r.allow_untrusted = allow_untrusted;
+        if (!p.used) {
+            r.active = false;
+            return .unknown_procedure;
+        }
+        // Avoid zeroing the large `proc` and `values` buffers (`proc` is overwritten here; `values` entries require `have[i]`).
+        r.* = .{ .proc = p.*, .values = undefined, .allow_untrusted = allow_untrusted };
         if (p.state == .invalidated or p.fail_streak >= max_fail_streak) return .invalidated;
         if (!p.trusted and !allow_untrusted) return .not_trusted;
         if (!appPresent(d, p.app_hash)) return .app_absent;
@@ -164,7 +171,8 @@ pub const Runner = struct {
         if (r.outcome == .running) r.outcome = .stopped;
         r.active = false;
         r.awaiting = .none;
-        r.keep_pre = false;
+        r.maybe_ran = false;
+        r.repeat_bound = false;
     }
 
     fn cancelled(r: *Runner) bool {
@@ -189,9 +197,14 @@ pub const Runner = struct {
         const st = &r.proc.steps[r.step];
         var act: Act = .{ .kind = st.kind, .key = st.key, .scroll_dy = st.scroll_dy, .force_confirm = st.consequential, .step = r.step };
         var win_slot: u16 = d.focus_win;
+        var win_id: u64 = 0;
+        var elem_id: u64 = 0;
+        var node_gen: u16 = 0;
+        var target_res: ?resolve.Resolution = null;
         if (st.kind != .key) {
             const res = resolve.resolveAnchor(d, &st.anchor, now, frame);
             r.last_res = res;
+            target_res = res;
             switch (res.status) {
                 .missing => return r.recoverResolve(d, now, .anchor_missing),
                 .ambiguous => return r.recoverResolve(d, now, .anchor_ambiguous),
@@ -205,17 +218,36 @@ pub const Runner = struct {
             act.win = d.nodes[res.slot].win;
             act.rect = e.frame;
             act.status = res.status;
+            win_slot = act.win;
+            elem_id = e.id;
+            node_gen = d.nodes[res.slot].gen;
+            if (d.win(win_slot)) |w| win_id = w.id;
             // Policy re-evaluated on the live label: a cached step can only raise, never lower, the risk.
             if (policy.classifyRisk(e.label[0..e.label_len], abi.ActionKind.click, e.flags & abi.AxFlag.secure != 0) >= 2) act.force_confirm = true;
             if (e.flags & abi.AxFlag.secure != 0) return r.fail(.anchor_suspect);
-            win_slot = act.win;
+        } else if (d.win(win_slot)) |w| {
+            win_id = w.id;
+        }
+        // Never repeat a possibly executed step against a replacement control, recreated node or different window.
+        if (r.maybe_ran and r.repeat_bound) {
+            if (elem_id != r.repeat_id or node_gen != r.repeat_gen or win_id != r.repeat_win_id) {
+                _ = r.unverifiedStep(.identity_changed);
+                return .{ .fail = .aborted };
+            }
         }
         if (st.kind == .set_value) {
             if (st.param == 0 or st.param > r.proc.n_params) return r.fail(.bad_param);
             act.text = r.values[st.param - 1][0..r.value_len[st.param - 1]];
         }
-        if (!r.keep_pre) r.pre = verify.capture(d, st, win_slot);
-        r.keep_pre = false;
+        if (!r.maybe_ran) {
+            // Reuse the target resolution when it already matches `exp_anchor` (same query, no vision frame).
+            const known_exp: ?resolve.Resolution = if (frame == null and target_res != null and verify.sameAnchor(&st.anchor, &st.exp_anchor)) target_res else null;
+            r.pre = verify.captureWithKnown(d, st, win_slot, known_exp);
+            r.repeat_bound = st.kind != .key;
+            r.repeat_id = elem_id;
+            r.repeat_gen = node_gen;
+            r.repeat_win_id = win_id;
+        }
         r.token +%= 1;
         act.token = r.token;
         r.exec_state = .not_dispatched;
@@ -273,15 +305,16 @@ pub const Runner = struct {
         switch (res) {
             .done, .unverified => {
                 r.exec_state = if (res == .done) .executed else .maybe_executed;
+                if (res == .unverified) r.maybe_ran = true;
                 r.awaiting = .verify;
                 r.verify_deadline = now + verify_timeout_ns;
                 return null;
             },
             .retryable => {
-                if (r.rec.mayRepeat(st.kind, st.consequential, .confirmed_not_executed)) {
+                const exec: recovery.ExecState = if (r.maybe_ran) .maybe_executed else .confirmed_not_executed;
+                if (r.rec.mayRepeat(st.kind, st.consequential, exec)) {
                     r.rec.noteRepeat();
                     r.awaiting = .none;
-                    r.keep_pre = false; // it never ran: the next dispatch captures a fresh pre-action state
                     return null;
                 }
                 _ = r.fail(.aborted);
@@ -313,6 +346,8 @@ pub const Runner = struct {
             .met => {
                 if (st.expect == .window_changed) r.weak_steps +|= 1 else r.strong_steps +|= 1;
                 r.awaiting = .none;
+                r.maybe_ran = false;
+                r.repeat_bound = false;
                 r.step += 1;
                 r.rec.beginStep();
                 r.captureBaseline(d);
@@ -332,7 +367,6 @@ pub const Runner = struct {
             if (r.rec.mayRepeat(st.kind, st.consequential, .maybe_executed)) {
                 r.rec.noteRepeat();
                 r.awaiting = .none;
-                r.keep_pre = true; // keep the original pre-action state: the first dispatch may already have worked
                 return .retry;
             }
             return r.unverifiedStep(if (r.unexpectedWindow(d)) .unexpected_window else .repeat_unsafe);

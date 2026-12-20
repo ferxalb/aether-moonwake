@@ -105,9 +105,31 @@ pub fn valueHash(value: []const u8) u64 {
     return std.hash.Wyhash.hash(1, value);
 }
 
-/// Capture the pre-action evidence for `st`. `win_slot` is the window of the step's target (or the focused window for
-/// a key step); `no_win` binds nothing.
-pub fn capture(d: *Desk, st: *const Step, win_slot: u16) Pre {
+/// True when two anchors describe the exact same resolution query (no padding read).
+pub fn sameAnchor(a: *const resolve.Anchor, b: *const resolve.Anchor) bool {
+    return a.role == b.role and
+        a.label_hash == b.label_hash and
+        a.label_len == b.label_len and
+        std.mem.eql(u8, a.label[0..a.label_len], b.label[0..b.label_len]) and
+        a.app_hash == b.app_hash and
+        a.title_class == b.title_class and
+        std.mem.eql(u64, &a.anc, &b.anc) and
+        a.sib_ord == b.sib_ord and
+        a.dup_n == b.dup_n and
+        std.mem.eql(u16, &a.rel, &b.rel) and
+        a.in_scroll == b.in_scroll and
+        a.nbr_text == b.nbr_text and
+        std.mem.eql(u64, &a.nbr, &b.nbr) and
+        a.fp.valid == b.fp.valid and
+        (a.fp.valid == 0 or (a.fp.dhash == b.fp.dhash and a.fp.w == b.fp.w and a.fp.h == b.fp.h and a.fp.contrast == b.fp.contrast and
+            std.mem.eql(u8, &a.fp.grid, &b.fp.grid) and std.mem.eql(u8, &a.fp.edge, &b.fp.edge))) and
+        a.has_patch == b.has_patch and
+        (!a.has_patch or std.mem.eql(u8, &a.patch, &b.patch));
+}
+
+/// Capture the pre-action evidence for `st`, reusing `known_exp` when the caller already resolved the identical
+/// expectation anchor without a vision frame (bit-for-bit identical to resolving again).
+pub fn captureWithKnown(d: *Desk, st: *const Step, win_slot: u16, known_exp: ?resolve.Resolution) Pre {
     var p: Pre = .{ .since_seq = d.seq };
     if (d.win(win_slot)) |w| {
         p.win_id = w.id;
@@ -115,7 +137,7 @@ pub fn capture(d: *Desk, st: *const Step, win_slot: u16) Pre {
         p.win_nodes = w.n_nodes;
     }
     if (!usesExpAnchor(st.expect)) return p;
-    const res = resolve.resolveAnchor(d, &st.exp_anchor, 0, null);
+    const res = known_exp orelse resolve.resolveAnchor(d, &st.exp_anchor, 0, null);
     switch (res.status) {
         .exact, .likely => {
             const e = d.elem(res.slot).?;
@@ -130,6 +152,12 @@ pub fn capture(d: *Desk, st: *const Step, win_slot: u16) Pre {
         .suspect => p.exp_presence = .unknown,
     }
     return p;
+}
+
+/// Capture the pre-action evidence for `st`. `win_slot` is the window of the step's target (or the focused window for
+/// a key step); `no_win` binds nothing.
+pub fn capture(d: *Desk, st: *const Step, win_slot: u16) Pre {
+    return captureWithKnown(d, st, win_slot, null);
 }
 
 const Found = union(enum) { slot: u32, verdict: Verdict };
@@ -182,13 +210,16 @@ pub fn evaluate(d: *Desk, st: *const Step, p: *const Pre, want: []const u8) Verd
                 .verdict => |v| return v,
             };
             const e = d.elem(slot).?;
-            switch (matchValue(e, want)) {
+            const want_hash = valueHash(want);
+            switch (matchValueWithHash(e, want, want_hash)) {
                 .differs => return .not_yet,
                 .incomplete => return .incomplete,
                 .exact => {},
             }
             // Already showing the wanted value before the action: the action is not what produced it.
-            return if (p.exp_value_hash == valueHash(want)) .preexisting else .met;
+            // Platform-truncated pre-action evidence hashes only a prefix, so it cannot prove prior equality.
+            if (p.exp_flags & abi.AxFlag.value_truncated == 0 and p.exp_value_hash == want_hash) return .preexisting;
+            return .met;
         },
         .appears => {
             if (p.exp_presence == .present) return .preexisting;
@@ -224,15 +255,19 @@ pub const ValueMatch = enum { exact, differs, incomplete };
 /// clamped a longer value, a matching stored prefix plus equality of the hash of the full raw value. A platform that
 /// delivered only a prefix (`value_truncated`) cannot prove equality: the hash then covers the prefix alone, so a wanted
 /// text that continues that prefix is `incomplete`, never exact, and anything else differs.
-pub fn matchValue(e: *const @import("elements.zig").Element, want: []const u8) ValueMatch {
+fn matchValueWithHash(e: *const @import("elements.zig").Element, want: []const u8, want_hash: u64) ValueMatch {
     if (e.flags & abi.AxFlag.secure != 0) return .differs;
     const have = e.value[0..e.value_len];
     if (e.flags & abi.AxFlag.value_truncated != 0) {
         return if (want.len >= have.len and std.mem.eql(u8, want[0..have.len], have)) .incomplete else .differs;
     }
-    if (e.value_hash != valueHash(want)) return .differs;
+    if (e.value_hash != want_hash) return .differs;
     if (!e.truncated) return if (std.mem.eql(u8, have, want)) .exact else .differs;
     return if (have.len <= want.len and std.mem.eql(u8, want[0..have.len], have)) .exact else .differs;
+}
+
+pub fn matchValue(e: *const @import("elements.zig").Element, want: []const u8) ValueMatch {
+    return matchValueWithHash(e, want, valueHash(want));
 }
 
 pub fn exactValue(e: *const @import("elements.zig").Element, want: []const u8) bool {

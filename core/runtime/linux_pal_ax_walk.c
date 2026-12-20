@@ -118,7 +118,7 @@ static void read_value(AtspiAccessible *node, odl_ax_node *nd) {
         if (val) {
             /* Only a prefix reaches the core when the text is longer than the field capacity: say so, so that a hash of
              * the prefix is never mistaken for proof of the whole value. */
-            if (cc > ODL_AX_VALUE_CHARS || strlen(val) >= sizeof(nd->value) - 1) nd->flags |= ODL_AX_VALUE_TRUNC;
+            if (cc > ODL_AX_VALUE_CHARS || strlen(val) > sizeof(nd->value)) nd->flags |= ODL_AX_VALUE_TRUNC;
             odl_copy_trunc(nd->value, &nd->value_len, sizeof(nd->value), val);
             g_free(val);
         }

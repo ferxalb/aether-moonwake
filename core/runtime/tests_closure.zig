@@ -360,3 +360,67 @@ test "closure: decision-thread AX reads use the held slot; the target reaches th
     workers.doAxSnapshot(rt); // the worker adopts the requested target before snapshotting
     try testing.expectEqualStrings("Calculator", std.mem.sliceTo(&rt.ax.target_title, 0));
 }
+
+test "closure: post-dispatch timeout reports unverified, confirmation denial reports declined" {
+    const race = @import("lifecycle_race_test.zig");
+    const jobs = @import("runtime_jobs.zig");
+    const rt = try race.manual(null, .ui);
+    defer rt.destroy();
+    const abi = moonwake.abi;
+
+    // 1. RejectReason.timeout comes from .awaiting_result (post-dispatch): must report .unverified, not .declined.
+    rt.agent_ids_from = 100;
+    rt.local = .{ .active = true, .desk_internal = true, .desk_req = 41, .action_id = 150, .gen = 0 };
+    rt.routeOutcome(150, abi.RejectReason.timeout, abi.EffectDetail.none);
+    const r_to = rt.desk_result.load(.acquire);
+    try testing.expectEqual(@as(u64, 41), r_to >> 3);
+    try testing.expectEqual(jobs.DeskOutcome.unverified, @as(jobs.DeskOutcome, @fromBackingInt(@intCast(@as(u3, @truncate(r_to))))));
+
+    // 2. RejectReason.denied comes from confirmation denial/expiry: must stay .declined.
+    rt.local = .{ .active = true, .desk_internal = true, .desk_req = 42, .action_id = 151, .gen = 0 };
+    rt.routeOutcome(151, abi.RejectReason.denied, abi.EffectDetail.none);
+    const r_dn = rt.desk_result.load(.acquire);
+    try testing.expectEqual(@as(u64, 42), r_dn >> 3);
+    try testing.expectEqual(jobs.DeskOutcome.declined, @as(jobs.DeskOutcome, @fromBackingInt(@intCast(@as(u3, @truncate(r_dn))))));
+}
+
+test "closure: set_value verification requires present element with exact value" {
+    const desk_run = @import("runtime_desk_run.zig");
+    const elements = moonwake.elements;
+    // Missing element must never verify.
+    try testing.expect(!desk_run.verifySetValueElem(null, "hello"));
+    var e = std.mem.zeroes(elements.Element);
+    const want = "hello";
+    @memcpy(e.value[0..want.len], want);
+    e.value_len = want.len;
+    e.value_hash = moonwake.procedure.verify.valueHash(want);
+    try testing.expect(desk_run.verifySetValueElem(&e, "hello"));
+    try testing.expect(!desk_run.verifySetValueElem(&e, "hello!"));
+}
+
+test "closure: end-to-end replay waitUntil cancellation stops promptly" {
+    const race = @import("lifecycle_race_test.zig");
+    const replay = @import("runtime_desk_replay.zig");
+    const rt = try race.manual(null, .ui);
+    defer rt.destroy();
+    const gen = moonwake.moonwake_current_gen(rt.engine);
+    const until = sync.now() + 2 * std.time.ns_per_s;
+    const Stopper = struct {
+        fn run(r: *rtm.Runtime, t_fired: *std.atomic.Value(u64)) void {
+            sync.sleepNs(3 * std.time.ns_per_ms);
+            t_fired.store(sync.now(), .release);
+            _ = moonwake.moonwake_cancel(r.engine);
+        }
+    };
+    var t_fired = std.atomic.Value(u64).init(0);
+    const th = try std.Thread.spawn(.{}, Stopper.run, .{ rt, &t_fired });
+    const ok = replay.waitUntil(rt, until, gen);
+    const t_done = sync.now();
+    th.join();
+    const stop_t = t_fired.load(.acquire);
+    const elapsed_ns = if (stop_t != 0) t_done -| stop_t else 0;
+    try testing.expect(!ok);
+    // Sleep slices are <= 5 ms; cancellation must wake and exit within one slice plus scheduling margin.
+    try testing.expect(elapsed_ns < 50 * std.time.ns_per_ms);
+    std.debug.print("e2e_cancel_waitUntil_ns={d}\n", .{elapsed_ns});
+}

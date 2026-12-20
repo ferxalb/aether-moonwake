@@ -21,13 +21,14 @@ const World = struct {
     field_len: usize = 0,
     status: [32]u8 = undefined,
     status_len: usize = 1,
+    include_apply: bool = true,
 
     fn snap(wd: *World, t: u64) void {
         const d = wd.d;
         d.beginSnapshot(wd.w);
         _ = d.upsert(t, wd.w, testUp(1, 0, 1, abi.AxFlag.enabled, .{ .x = 0, .y = 0, .w = 1440, .h = 900 }, "Bench", ""));
         _ = d.upsert(t, wd.w, testUp(2, 1, 3, abi.AxFlag.enabled | abi.AxFlag.editable, .{ .x = 10, .y = 10, .w = 300, .h = 24 }, "Name", wd.field[0..wd.field_len]));
-        _ = d.upsert(t, wd.w, testUp(3, 1, 2, abi.AxFlag.enabled, .{ .x = 10, .y = 50, .w = 80, .h = 30 }, "Apply", ""));
+        if (wd.include_apply) _ = d.upsert(t, wd.w, testUp(3, 1, 2, abi.AxFlag.enabled, .{ .x = 10, .y = 50, .w = 80, .h = 30 }, "Apply", ""));
         _ = d.upsert(t, wd.w, testUp(4, 1, 5, abi.AxFlag.enabled, .{ .x = 10, .y = 100, .w = 200, .h = 24 }, "Status", wd.status[0..wd.status_len]));
         for (0..n_rows) |i| {
             const y: i32 = 150 + @as(i32, @intCast(i % 30)) * 20;
@@ -58,7 +59,7 @@ fn find(d: *moonwake.desk.Desk, label: []const u8) !u32 {
 }
 
 pub fn benchReplay(b: *Bench, gpa: std.mem.Allocator, iters_in: usize) !void {
-    const reps = @min(iters_in / 50, 4000);
+    const reps: usize = @min(iters_in / 50, 4000);
     const cfg: moonwake.deskapi.Config = .{ .desk = .{ .display_w = 1440, .display_h = 900, .tile_px = 32 } };
     const lay = moonwake.deskapi.Session.layout(cfg).?;
     const mem = try gpa.alignedAlloc(u8, .@"64", lay.total);
@@ -121,29 +122,34 @@ pub fn benchReplay(b: *Bench, gpa: std.mem.Allocator, iters_in: usize) !void {
     if (comptime @hasDecl(P.Runner, "setGen")) {
         // Recovery: the target is missing for two observations, then appears; the run resolves again, never acts early.
         var waits: usize = 0;
+        var recovered: usize = 0;
         for (0..reps) |i| {
             wd.setField("");
             wd.setStatus(0);
+            wd.include_apply = true;
             wd.snap(10 + i * 4);
-            _ = s.run.start(d, &s.store, press_idx, 1, false);
+            try std.testing.expectEqual(P.Fail.none, s.run.start(d, &s.store, press_idx, 1, false));
+            wd.include_apply = false;
+            wd.snap(11 + i * 4);
             const t0 = now();
-            var t: u64 = 100;
-            var seen: usize = 0;
-            while (true) {
-                const nx = s.run.next(d, t, null);
-                switch (nx) {
-                    .wait => |until| {
-                        seen += 1;
-                        t = until;
-                    },
-                    else => break,
-                }
-                if (seen >= 2) break;
-            }
-            b.samples.add(now() - t0);
-            waits += seen;
+            const n1 = s.run.next(d, 100, null);
+            try std.testing.expect(n1 == .wait);
+            const n2 = s.run.next(d, n1.wait, null);
+            try std.testing.expect(n2 == .wait);
+            const d_wait = now() - t0;
+            wd.include_apply = true;
+            wd.snap(12 + i * 4);
+            const t1 = now();
+            const n3 = s.run.next(d, n2.wait, null);
+            const d_act = now() - t1;
+            try std.testing.expect(n3 == .act);
+            b.samples.add(d_wait + d_act);
+            waits += 2;
+            recovered += 1;
         }
-        try b.emit("P8_recovery_resolve_cycle", try std.fmt.bufPrint(&ex, ",\"runs\":{d}", .{reps}));
+        try std.testing.expectEqual(reps * 2, waits);
+        try std.testing.expectEqual(reps, recovered);
+        try b.emit("P8_recovery_resolve_cycle", try std.fmt.bufPrint(&ex, ",\"runs\":{d},\"waits\":{d},\"recovered\":{d}", .{ reps, waits, recovered }));
         // Cancellation: generation bump to the runner refusing further work.
         for (0..reps) |i| {
             wd.setStatus(0);

@@ -19,7 +19,6 @@ const boolAttr = attr.boolAttr;
 const boolOf = attr.boolOf;
 const pointOf = attr.pointOf;
 const sizeOf = attr.sizeOf;
-const valueText = attr.valueText;
 const batchArray = attr.batchArray;
 const roleCode = attr.roleCode;
 const frameOf = attr.frameOf;
@@ -339,8 +338,9 @@ pub const Ax = struct {
         if (!secure) switch (nd.role) {
             Role.text_field, Role.text_area, Role.slider, Role.spin_button => if (copyAttr(e, "AXValue")) |v| {
                 defer cf.CFRelease(v);
-                nd.value_len = @intCast(valueText(v, &nd.value).len);
-                if (nd.value_len + 1 >= nd.value.len) nd.flags |= AxFlag.value_truncated; // a prefix at most: never proof of the whole value
+                const vr = attr.valueTextChecked(v, &nd.value);
+                nd.value_len = @intCast(vr.bytes.len);
+                if (vr.truncated) nd.flags |= AxFlag.value_truncated;
             },
             Role.checkbox, Role.radio => if (copyAttr(e, "AXValue")) |v| {
                 defer cf.CFRelease(v);

@@ -119,18 +119,30 @@ pub fn sizeOf(v: ?cf.CFTypeRef) ?cf.CGSize {
     return if (cf.AXValueGetValue(x, cf.kAXValueCGSizeType, &s) != 0) s else null;
 }
 
-/// AXValue as text: strings verbatim, numbers as integers or with three decimals, booleans as 1/0.
-pub fn valueText(v: cf.CFTypeRef, out: []u8) []const u8 {
+/// AXValue as text, reporting whether conversion dropped part of the source value.
+pub fn valueTextChecked(v: cf.CFTypeRef, out: []u8) cf.Utf8Result {
     const t = cf.CFGetTypeID(v);
-    if (t == cf.CFStringGetTypeID()) return cf.toUtf8(v, out);
-    if (t == cf.CFBooleanGetTypeID()) return std.fmt.bufPrint(out, "{d}", .{@intFromBool(cf.CFBooleanGetValue(v) != 0)}) catch out[0..0];
+    if (t == cf.CFStringGetTypeID()) return cf.toUtf8Checked(v, out);
+    if (t == cf.CFBooleanGetTypeID()) {
+        const s = std.fmt.bufPrint(out, "{d}", .{@intFromBool(cf.CFBooleanGetValue(v) != 0)}) catch return .{ .bytes = out[0..0], .truncated = true };
+        return .{ .bytes = s, .truncated = false };
+    }
     if (t == cf.CFNumberGetTypeID()) {
         var d: f64 = 0;
-        if (cf.CFNumberGetValue(v, cf.kCFNumberDoubleType, &d) == 0 or !std.math.isFinite(d)) return out[0..0];
-        if (@abs(d) < 1e15 and d == @trunc(d)) return std.fmt.bufPrint(out, "{d}", .{@as(i64, @intFromFloat(d))}) catch out[0..0];
-        return std.fmt.bufPrint(out, "{d:.3}", .{d}) catch out[0..0];
+        if (cf.CFNumberGetValue(v, cf.kCFNumberDoubleType, &d) == 0 or !std.math.isFinite(d)) return .{ .bytes = out[0..0], .truncated = false };
+        if (@abs(d) < 1e15 and d == @trunc(d)) {
+            const s = std.fmt.bufPrint(out, "{d}", .{@as(i64, @intFromFloat(d))}) catch return .{ .bytes = out[0..0], .truncated = true };
+            return .{ .bytes = s, .truncated = false };
+        }
+        const s = std.fmt.bufPrint(out, "{d:.3}", .{d}) catch return .{ .bytes = out[0..0], .truncated = true };
+        return .{ .bytes = s, .truncated = false };
     }
-    return out[0..0];
+    return .{ .bytes = out[0..0], .truncated = false };
+}
+
+/// AXValue as text: strings verbatim, numbers as integers or with three decimals, booleans as 1/0.
+pub fn valueText(v: cf.CFTypeRef, out: []u8) []const u8 {
+    return valueTextChecked(v, out).bytes;
 }
 
 /// The attribute-name array for the batch read, created once for the process.
@@ -242,4 +254,32 @@ test "showing requires a non-empty frame inside the window" {
     try std.testing.expect(!visible(150, 450, 20, 20, wp, ws)); // scrolled below the window
     try std.testing.expect(!visible(150, 150, 0, 20, wp, ws));
     try std.testing.expect(visible(150, 150, 20, 20, wp, .{ .width = 0, .height = 0 }));
+}
+
+test "toUtf8Checked and valueTextChecked track CFString conversion completeness" {
+    if (@import("builtin").os.tag != .macos) return;
+    var buf: [96]u8 = undefined;
+    const a94: [94]u8 = @splat('a');
+    const a95: [95]u8 = @splat('a');
+    const a96: [96]u8 = @splat('a');
+    const a97: [97]u8 = @splat('a');
+    const a94_emoji = a94 ++ "\u{1f600}".*;
+    const a94_e_acute = a94 ++ "\u{00e9}".*;
+    const cases = [_]struct { text: []const u8, truncated: bool, out_len: usize }{
+        .{ .text = &a95, .truncated = false, .out_len = 95 },
+        .{ .text = &a96, .truncated = false, .out_len = 96 },
+        .{ .text = &a97, .truncated = true, .out_len = 96 },
+        .{ .text = &a94_emoji, .truncated = true, .out_len = 94 },
+        .{ .text = &a94_e_acute, .truncated = false, .out_len = 96 },
+    };
+    for (cases) |c| {
+        const s = cf.str(c.text) orelse return error.OutOfMemory;
+        defer cf.CFRelease(s);
+        const r1 = cf.toUtf8Checked(s, &buf);
+        try std.testing.expectEqual(c.truncated, r1.truncated);
+        try std.testing.expectEqual(c.out_len, r1.bytes.len);
+        const r2 = valueTextChecked(s, &buf);
+        try std.testing.expectEqual(c.truncated, r2.truncated);
+        try std.testing.expectEqual(c.out_len, r2.bytes.len);
+    }
 }

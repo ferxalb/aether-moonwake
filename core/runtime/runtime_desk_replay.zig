@@ -20,7 +20,7 @@ fn live(rt: *Runtime, gen: u32) bool {
 }
 
 /// Sleep toward the monotonic time `until` in short slices. False when the generation changed meanwhile.
-fn waitUntil(rt: *Runtime, until: u64, gen: u32) bool {
+pub fn waitUntil(rt: *Runtime, until: u64, gen: u32) bool {
     while (true) {
         if (!live(rt, gen)) return false;
         const now = sync.now();

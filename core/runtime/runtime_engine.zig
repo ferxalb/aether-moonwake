@@ -166,10 +166,14 @@ pub fn routeOutcome(rt: *Runtime, id: u64, reason: u32, detail: u32) void {
         if (rt.local.active and id == rt.local.action_id) {
             if (reason == abi.RejectReason.cancelled or reason == abi.RejectReason.takeover) {
                 rt.finishLocalOutcome(.stopped, "Stopped.");
+            } else if (reason == abi.RejectReason.timeout) {
+                // Action-result timeout occurs post-dispatch (after post_input): the action may have executed.
+                rt.local.unverified = true;
+                rt.finishLocalOutcome(.unverified, "Unverified: action result timed out; it may have executed.");
             } else if (reason != 0) {
                 var b: [128]u8 = undefined;
                 // Classify for desk replay: a refusal by the human is never retried; a stale or busy engine did not run it.
-                rt.local.declined = reason == abi.RejectReason.denied or reason == abi.RejectReason.timeout or reason == abi.RejectReason.conflict;
+                rt.local.declined = reason == abi.RejectReason.denied or reason == abi.RejectReason.conflict;
                 rt.local.transient = reason == abi.RejectReason.stale or reason == abi.RejectReason.focus_changed or reason == abi.RejectReason.full;
                 rt.finishLocalOutcome(.failed, std.fmt.bufPrint(&b, "Not executed: {s}.", .{rejectName(reason)}) catch "rejected");
             } else if (detail == abi.EffectDetail.none) {

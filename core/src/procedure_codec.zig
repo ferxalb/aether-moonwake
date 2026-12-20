@@ -94,7 +94,7 @@ pub fn serialize(store: *const Store, buf: []u8) ?usize {
             if (i > 0) w.raw(",");
             w.raw(p.paramName(i));
         }
-        w.print(" ok={d} fail={d}\n", .{ p.successes, p.failures });
+        w.print(" ok={d} fail={d} unverified={d}\n", .{ p.successes, p.failures, p.unverified });
         w.raw(" sig");
         for (p.sig[0..p.n_sig]) |h| {
             w.raw(" ");
@@ -264,6 +264,8 @@ pub fn load(store: *Store, text: []const u8) LoadResult {
                     cur.successes = std.fmt.parseInt(u32, v, 10) catch 0;
                 } else if (kv(t, "fail")) |v| {
                     cur.failures = std.fmt.parseInt(u32, v, 10) catch 0;
+                } else if (kv(t, "unverified")) |v| {
+                    cur.unverified = std.fmt.parseInt(u32, v, 10) catch 0;
                 } else ok = false;
             }
             continue;
