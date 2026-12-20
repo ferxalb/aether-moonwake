@@ -24,6 +24,9 @@ pub const Options = struct {
     max_width: u32 = 1280,
     jpeg_quality: f32 = 0.8,
     api_key: ?[]const u8 = null,
+    /// Local-only admission: nothing is ever sent to a model provider. A task that needs one is refused with an
+    /// explanation instead of escalating, whatever key is available. Changing it means creating a new runtime.
+    local_only: bool = false,
     responses_ws_url: []const u8 = "wss://api.openai.com/v1/responses",
     responses_http_url: []const u8 = "https://api.openai.com/v1/responses",
     realtime_url: []const u8 = "wss://api.openai.com/v1/realtime?intent=transcription",

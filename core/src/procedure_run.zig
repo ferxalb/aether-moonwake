@@ -262,14 +262,31 @@ pub const Runner = struct {
         return r.fail(f);
     }
 
+    /// Refuse or abandon the run. When an earlier dispatch of this step may have run, nothing is proven either way:
+    /// the run ends `unverified` and the procedure's counters and trust are left alone. Only `expectation_failed`
+    /// (the engine confirmed the action ran and the expectation stayed unmet) is a failure of the procedure then.
     pub fn fail(r: *Runner, f: Fail) Next {
         if (r.outcome == .stopped) return .{ .fail = .aborted };
+        if (r.maybe_ran and f != .expectation_failed) {
+            _ = r.unverifiedStep(uncertainReason(f));
+            r.last_fail = f;
+            return .{ .fail = f };
+        }
         r.active = false;
         r.awaiting = .none;
         r.outcome = .failed;
         r.last_fail = f;
         r.failed_step = r.step;
         return .{ .fail = f };
+    }
+
+    fn uncertainReason(f: Fail) verify.Reason {
+        return switch (f) {
+            .observation_failed => .observation_unavailable,
+            .unexpected_window => .unexpected_window,
+            .anchor_missing, .anchor_ambiguous, .anchor_suspect, .target_disabled, .target_occluded, .bad_param, .missing_param => .identity_changed,
+            else => .repeat_unsafe,
+        };
     }
 
     fn unverifiedStep(r: *Runner, why: verify.Reason) Verify {

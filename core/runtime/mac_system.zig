@@ -67,6 +67,20 @@ pub fn keychainLoad(account: []const u8, out: []u8) ?[]const u8 {
     return out[0..n];
 }
 
+/// Whether the item exists, without reading the secret: no access prompt, however the item was created.
+pub fn keychainExists(account: []const u8) bool {
+    const svc = cf.str(keychain_service) orelse return false;
+    defer cf.CFRelease(svc);
+    const acc = cf.str(account) orelse return false;
+    defer cf.CFRelease(acc);
+    const q = cf.dict(
+        &.{ cf.kSecClass, cf.kSecAttrService, cf.kSecAttrAccount, cf.kSecMatchLimit },
+        &.{ cf.kSecClassGenericPassword, svc, acc, cf.kSecMatchLimitOne },
+    ) orelse return false;
+    defer cf.CFRelease(q);
+    return cf.SecItemCopyMatching(q, null) == cf.errSecSuccess;
+}
+
 pub fn keychainSave(account: []const u8, secret: []const u8) bool {
     const svc = cf.str(keychain_service) orelse return false;
     defer cf.CFRelease(svc);

@@ -22,6 +22,15 @@ moonwake permissions status   # check without prompting (exit 0 when both are gr
 moonwake doctor
 ```
 
+## macOS app
+
+Moonwake.app is the macOS product: one process that owns the AppKit run loop, the runtime and every window. Finder and LaunchServices start it with no arguments (bundle `dev.moonwake.agent`, menu bar only, macOS 15 or later); no terminal, shell script or subprocess is involved. The `moonwake` command is the same executable in a headless role.
+
+- **Settings** is a native window with a non-customizable toolbar: General, Permissions, Intelligence and Voice. Every control is backed by behavior: the login item uses `SMAppService`, the shortcut is registered with the system (a combination another app owns is refused and the previous one kept), the language applies to every window, the mode gates model access, and dictation is a permission to start the microphone, never a trigger.
+- **Materials** are `NSVisualEffectView` on macOS 15 and `NSGlassEffectView` on macOS 26 and later, chosen at run time. Appearance, Reduce Motion, Reduce Transparency and Increase Contrast follow the system, and the six languages are English, Spanish, Portuguese, French, German and Italian.
+- **Preferences** live in the `dev.moonwake.agent` domain. A profile without a `Schema` value is migrated once: an existing OpenAI key keeps AI-assisted mode, anything else starts local, and a fresh install sees the welcome window. `moonwake app --prefs-domain dev.moonwake.<name>` (inside the bundle) selects a separate domain for fixture runs; there is no environment variable for it, and migration consults the shared Keychain only for the real domain.
+- **Build and verify:** `sh packaging/macos/build_app.sh [--arch universal|arm64|x86_64]` builds ReleaseSafe, stripped, signs and runs `packaging/macos/verify_app.sh` (identity, minimum system, architectures, system-only dependencies, no build paths, signature). `sh packaging/macos/launch_app.sh [--typed] [--prefs-domain dev.moonwake.<name>]` opens the built app through LaunchServices. Set `MOONWAKE_SIGN_IDENTITY` (see `packaging/macos/signing.sh`) so permissions survive rebuilds; without it the signature is ad hoc and macOS asks again after each build. The build does not notarize.
+
 ## Installation
 
 ### From the release archive (Linux x86_64)

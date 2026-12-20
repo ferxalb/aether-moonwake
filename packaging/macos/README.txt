@@ -1,5 +1,6 @@
 AETHER Moonwake — macOS Preview Release
 
+  Moonwake.app                       the application: open it from Finder; no terminal needed (welcome, Settings, menu bar)
   ./install.sh                       installs into ~/.local, and Moonwake.app into ~/Applications (Spotlight, Launchpad)
                                      --app-dir <dir> picks another folder; --prefix /usr/local with sudo for system-wide
   moonwake permissions               grant Accessibility and Screen Recording to AETHER Moonwake (guided, waits for you)

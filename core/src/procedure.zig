@@ -267,6 +267,7 @@ test {
     _ = verify;
     _ = @import("procedure_verify_test.zig");
     _ = @import("procedure_recover_test.zig");
+    _ = @import("procedure_uncertain_test.zig");
     _ = @import("procedure_closure_test.zig");
     _ = recovery;
 }

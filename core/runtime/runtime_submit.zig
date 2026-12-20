@@ -74,9 +74,21 @@ pub fn onSubmit(rt: *Runtime, text_in: []const u8, mode: SubmitMode, reserved_ta
     rt.startModel(text, mode, reserved_task_id, false);
 }
 
+/// Shown when a local-only session meets an instruction it cannot run locally. Nothing was sent anywhere.
+pub const local_only_notice = "This needs an AI model, and Moonwake is set to run locally. Nothing was sent. Switch to AI-assisted in Settings to allow it, or try a local command (type help).";
+
 /// The model path of onSubmit: a new task, a follow-up, an escalation, or a correction of the running task.
 pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_task_id: u64, escalated: bool) void {
     const now = sync.now();
+    if (rt.opts.local_only) {
+        const tid = if (escalated) rt.tracker.task_id else (rt.beginTracked(reserved_task_id, .model, text) orelse return).task_id;
+        rt.emit(.error_, 0, local_only_notice);
+        if (rt.finishTracked(tid, .failed, "local only")) {
+            rt.last_finish = .failed;
+            rt.last_finish_ns = now;
+        }
+        return;
+    }
     if (!rt.hasApiKey()) {
         const msg = if (@import("builtin").os.tag == .linux) "This task needs a model and no API key is configured (set OPENAI_API_KEY). Nothing was sent. Local commands still work; type help." else "This task needs a model and no API key is configured (set OPENAI_API_KEY or run: moonwake key set). Nothing was sent. Local commands still work; type help.";
         const tid = if (escalated) rt.tracker.task_id else (rt.beginTracked(reserved_task_id, .model, text) orelse return).task_id;

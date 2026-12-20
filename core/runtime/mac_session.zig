@@ -13,7 +13,9 @@ const model = @import("mac_hud_model.zig");
 const strings = @import("mac_hud_strings.zig");
 const a11y = @import("mac_a11y.zig");
 const events = @import("mac_session_events.zig");
-const settings = @import("mac_settings_panel.zig");
+const app = @import("mac_app.zig");
+const key = @import("mac_openai_key.zig");
+const settings_win = @import("mac_settings_window.zig");
 const Voice = @import("voice.zig").Voice;
 
 const Id = objc.Id;
@@ -29,7 +31,6 @@ const Session = struct {
     timer_target: Id = null,
     timer: Id = null,
     on_ui_sync: ?OnUiSync = null,
-    pending_launch: bool = false,
     /// Settings changed while a task or an accepted submission was running: recreate the runtime (with the saved
     /// model and reasoning options) as soon as it is idle, never by interrupting that work.
     settings_dirty: bool = false,
@@ -87,21 +88,16 @@ pub fn toggleFloating() void {
 
 pub fn startFloating(forced_mode: ?hud.Mode) void {
     if (!sess.initialized) return;
-    if (!settings.hasKeyConfigured()) {
-        stopVoice();
-        hud.hide();
-        if (!tracking()) stopTimer();
-        sess.pending_launch = true;
-        settings.show(onSettingsChanged);
-        return;
-    }
     if (!ensureRuntime()) {
         hud.show(.prompt, false);
         hud.setNotice(strings.tr(hud.language(), .notice_runtime));
         return;
     }
-    sess.has_mic = !sess.typed_only and mac_mic.hasInputDevice(); // typed mode never probes or opens the microphone
-    const want_voice = !sess.typed_only and (if (forced_mode) |m| m == .voice else true);
+    // Typed input is the default: the microphone opens only for an explicit request (the dictation button or menu
+    // item) and only where dictation is allowed. Typed mode never even probes the device.
+    const may_dictate = app.dictationAllowed(sess.typed_only);
+    sess.has_mic = may_dictate and mac_mic.hasInputDevice();
+    const want_voice = may_dictate and (if (forced_mode) |m| m == .voice else false);
     if (want_voice and sess.has_mic and startVoice()) {
         hud.show(.voice, true);
     } else {
@@ -116,12 +112,7 @@ pub fn startFloating(forced_mode: ?hud.Mode) void {
 }
 
 pub fn openSettings() void {
-    settings.show(onSettingsChanged);
-}
-
-pub fn applyChoice(choice: prefs.Choice) void {
-    _ = prefs.save(choice.normalized());
-    onSettingsChanged();
+    settings_win.show(null);
 }
 
 /// Hide is visibility-only: the running task keeps running (it is never cancelled here). The microphone stops so
@@ -162,6 +153,36 @@ pub fn isVoiceActive() bool {
     return sess.voice_on;
 }
 
+/// The runtime, for read-only status in the menu.
+pub fn runtime() ?*rtm.Runtime {
+    return sess.rt;
+}
+
+/// Menu: pause or resume the running task.
+pub fn pauseResume() void {
+    onPauseResume();
+}
+
+/// Menu: stop the running task (never hides the bar).
+pub fn stopTask() void {
+    const rt = sess.rt orelse return;
+    if (rt.snapshot().caps.can_stop) _ = rt.stopWithResult();
+    syncFromRuntime();
+}
+
+/// Menu: start or stop dictation. Always an explicit user action; refused unless dictation is allowed.
+pub fn toggleDictation() void {
+    if (sess.voice_on) return onToggleMic();
+    if (!app.dictationAllowed(sess.typed_only)) return events.notify(strings.tr(hud.language(), .notice_dictation_off), 4);
+    startFloating(.voice);
+}
+
+/// Welcome window: run the read-only local `help` command in the bar.
+pub fn runDemo() void {
+    startFloating(.prompt);
+    onSubmit("help");
+}
+
 // ------------------------------------------------------------------------------------------------ runtime & voice
 
 fn ensureRuntime() bool {
@@ -170,11 +191,14 @@ fn ensureRuntime() bool {
     const choice = prefs.load().normalized();
     var key_buf: [256]u8 = undefined;
     defer std.crypto.secureZero(u8, &key_buf);
-    const key = loadKey(&key_buf);
+    // Local mode never loads a key: nothing can leave the Mac, whatever the environment or Keychain holds.
+    const local = app.localOnly();
+    const api_key = if (local) null else key.load(&key_buf);
     const rt = rtm.Runtime.create(gpa, .{
         .model = prefs.models[choice.model],
         .reasoning_effort = choice.effortOption(),
-        .api_key = key,
+        .api_key = api_key,
+        .local_only = local,
         .transcribe_model = prefs.voice_model,
         .confirm = .ui, // confirmations are answered inside the bar
         .takeover = true,
@@ -199,14 +223,6 @@ fn destroyRuntime() void {
     }
     sess.last_rev = 0;
     sess.pending_id = 0; // the identity belonged to the destroyed runtime
-}
-
-fn loadKey(buf: *[256]u8) ?[]const u8 {
-    if (std.c.getenv("OPENAI_API_KEY")) |p| {
-        const s = std.mem.span(p);
-        if (s.len > 0) return s;
-    }
-    return mac.keychainLoad("openai_api_key", buf);
 }
 
 fn startVoice() bool {
@@ -286,16 +302,15 @@ fn recreateRuntime() void {
     const was_visible = hud.isVisible();
     const prev_mode = hud.currentMode();
     destroyRuntime();
-    if (was_visible and settings.hasKeyConfigured()) startFloating(prev_mode) else if (!was_visible) stopTimer();
+    if (was_visible) startFloating(prev_mode) else stopTimer();
 }
 
-fn onSettingsChanged() void {
+/// A setting that a new runtime reads changed (mode, key, model, effort). A running task is never interrupted: the
+/// idle runtime is replaced now, a busy one as soon as the ticker sees it idle.
+pub fn settingsChanged() void {
     hud.refreshBadge();
     if (sess.rt != null) {
-        if (!tracking()) recreateRuntime() else sess.settings_dirty = true; // applied by the ticker once idle
-    } else if (sess.pending_launch and settings.hasKeyConfigured()) {
-        sess.pending_launch = false;
-        startFloating(null);
+        if (!tracking()) recreateRuntime() else sess.settings_dirty = true;
     }
     notifyUiSync();
 }
@@ -315,8 +330,9 @@ fn onSubmit(text: []const u8) void {
 }
 
 fn onToggleMic() void {
-    if (sess.typed_only) {
-        events.notify(strings.tr(hud.language(), .notice_no_mic), 4);
+    // Stopping dictation is always allowed; starting it needs the setting and an explicit click.
+    if (!sess.voice_on and !app.dictationAllowed(sess.typed_only)) {
+        events.notify(strings.tr(hud.language(), .notice_dictation_off), 4);
         return;
     }
     if (sess.voice_on) {
@@ -336,7 +352,7 @@ fn onToggleMic() void {
 }
 
 fn onOpenSettings() void {
-    settings.show(onSettingsChanged);
+    settings_win.show(null);
 }
 
 fn onStop() void {

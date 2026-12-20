@@ -30,6 +30,7 @@ pub const App = struct {
     extra: bool = false,
     dup_status: bool = false,
     hide_apply: bool = false,
+    hide_field: bool = false,
     main_open: bool = true,
     dup_apply: bool = false,
     dialog: bool = false,
@@ -84,7 +85,7 @@ pub const App = struct {
         const cap = a.platform_cap orelse a.field_len;
         const shown = a.field[0..@min(cap, a.field_len)];
         const nflags: u32 = abi.AxFlag.enabled | abi.AxFlag.editable | (if (a.field_len > cap) abi.AxFlag.value_truncated else 0);
-        _ = d.upsert(now, a.w, testUp(2, 1, 3, nflags, .{ .x = ox + 10, .y = 60, .w = 200, .h = 24 }, "Name", shown));
+        if (!a.hide_field) _ = d.upsert(now, a.w, testUp(2, 1, 3, nflags, .{ .x = ox + 10, .y = 60, .w = 200, .h = 24 }, "Name", shown));
         if (!a.hide_apply) {
             const f: u32 = if (a.apply_enabled) abi.AxFlag.enabled else 0;
             _ = d.upsert(now, a.w, testUp(3, 1, 2, f, .{ .x = ox + 10, .y = 100, .w = 80, .h = 30 }, "Apply", ""));

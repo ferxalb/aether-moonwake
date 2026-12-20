@@ -1,6 +1,7 @@
 //! Non-secret defaults shared by the menu and newly launched CLI processes.
 const std = @import("std");
 const cf = @import("cf.zig");
+const prefs_domain = @import("prefs_domain.zig");
 const Ref = cf.CFStringRef;
 
 pub const models = [_][:0]const u8{ "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna" };
@@ -69,11 +70,10 @@ fn parse(value: []const u8) Choice {
     return .{};
 }
 
-const domain_name = "dev.moonwake.agent";
 const setting = "OpenAIModelAndEffort";
 
 pub fn load() Choice {
-    const domain = cf.str(domain_name) orelse return .{};
+    const domain = cf.str(prefs_domain.name()) orelse return .{};
     defer cf.CFRelease(domain);
     const key = cf.str(setting) orelse return .{};
     defer cf.CFRelease(key);
@@ -85,7 +85,7 @@ pub fn load() Choice {
 
 pub fn save(choice: Choice) bool {
     if (!choice.valid()) return false;
-    const domain = cf.str(domain_name) orelse return false;
+    const domain = cf.str(prefs_domain.name()) orelse return false;
     defer cf.CFRelease(domain);
     const key = cf.str(setting) orelse return false;
     defer cf.CFRelease(key);

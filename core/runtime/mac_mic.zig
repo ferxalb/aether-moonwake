@@ -41,6 +41,13 @@ pub fn hasInputDevice() bool {
 
 // ------------------------------------------------------------------------------------------------ microphone
 
+extern "c" fn AudioQueueSetProperty(q: cf.AudioQueueRef, id: u32, data: *const cf.CFStringRef, size: u32) i32;
+const k_queue_current_device: u32 = 0x61716364; // 'aqcd'
+
+/// Unique id of the input device chosen in Settings; empty follows the system default. Set on the main thread before
+/// `Mic.start`. A device that is gone falls back to the system default.
+pub var preferred_uid: [96]u8 = @splat(0);
+
 /// AudioQueue capture at 24 kHz mono PCM16 into an SPSC byte ring (the AudioQueue thread only copies bytes).
 pub const Mic = struct {
     queue: ?cf.AudioQueueRef = null,
@@ -75,6 +82,12 @@ pub const Mic = struct {
         if (cf.AudioQueueNewInput(&fmt, callback, m, null, null, 0, &q) != 0) return error.AudioQueue;
         m.queue = q;
         errdefer m.stop();
+        if (preferred_uid[0] != 0) {
+            if (cf.str(std.mem.sliceTo(&preferred_uid, 0))) |uid| {
+                defer cf.CFRelease(uid);
+                _ = AudioQueueSetProperty(q.?, k_queue_current_device, &uid, @sizeOf(cf.CFStringRef));
+            }
+        }
         for (0..4) |_| {
             var b: ?cf.AudioQueueBufferRef = null;
             if (cf.AudioQueueAllocateBuffer(q.?, 2400, &b) != 0) return error.AudioQueue; // 50 ms

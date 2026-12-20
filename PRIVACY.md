@@ -38,7 +38,7 @@ Nothing from the screen, accessibility tree, microphone or typed text is written
 
 ## Model escalation
 
-A model request happens only when all of the following are true: an API key is configured, you started a model-assisted command (`run`, `chat` or MCP `moonwake_task`), and the request could not be resolved locally. The request goes to `api.openai.com` by default, or to the endpoint in `MOONWAKE_RESPONSES_WS_URL` or `MOONWAKE_RESPONSES_URL`. Each request can contain:
+A model request happens only when all of the following are true: on macOS the app is set to AI-assisted mode (local mode, the default, never sends a task and does not load the key), an API key is configured, you started a model-assisted command (`run`, `chat` or MCP `moonwake_task`), and the request could not be resolved locally. The request goes to `api.openai.com` by default, or to the endpoint in `MOONWAKE_RESPONSES_WS_URL` or `MOONWAKE_RESPONSES_URL`. Each request can contain:
 
 1. Your task text and corrections.
 2. Fixed operating instructions.

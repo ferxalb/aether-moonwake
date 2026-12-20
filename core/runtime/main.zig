@@ -102,6 +102,8 @@ pub fn main(init: std.process.Init) u8 {
         return 3;
     }
     const cmd = args[1];
+    // Inside the bundle the app runs in this process (no re-exec); the only option picks a fixture preferences domain.
+    if (builtin.os.tag == .macos and eq(cmd, "app") and identity.bundleOf(args[0]) != null) return @import("mac_menu.zig").runWithArgs(args[2..]);
     // macOS: run as our own responsible process so permissions belong to AETHER Moonwake, not to the launching app.
     const info = eq(cmd, "version") or eq(cmd, "--version") or eq(cmd, "help") or eq(cmd, "-h") or eq(cmd, "--help");
     if (builtin.os.tag == .macos and !info) {
@@ -411,5 +413,5 @@ fn keyCmd(f: *const Flags) u8 {
 test {
     if (@import("builtin").os.tag == .linux) _ = @import("linux.zig");
     if (@import("builtin").os.tag == .macos) _ = .{ @import("mac.zig"), @import("mac_float_place.zig"), @import("mac_float_history.zig"), @import("mac_hotkey.zig"), @import("mac_hud_test.zig"), @import("mac_session_events.zig") };
-    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("mac_hud_strings.zig"), @import("mac_hud_activity.zig"), @import("mac_hud_layout.zig"), @import("mac_hud_wave.zig"), @import("mac_hud_moon.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig"), @import("lifecycle_linearize_test.zig") };
+    _ = .{ rtm, identity, permissions, diag, @import("net_tunnel.zig"), @import("press_seq.zig"), @import("model_preferences.zig"), @import("app_launch.zig"), @import("mac_hud_model.zig"), @import("mac_hud_strings.zig"), @import("mac_hud_activity.zig"), @import("mac_hud_layout.zig"), @import("mac_hud_wave.zig"), @import("mac_hud_moon.zig"), @import("lifecycle_regression_test.zig"), @import("voice_slot.zig"), @import("lifecycle_race_test.zig"), @import("lifecycle_confirm_test.zig"), @import("lifecycle_admission_test.zig"), @import("lifecycle_linearize_test.zig"), @import("lifecycle_local_only_test.zig"), @import("app_settings.zig"), @import("mac_app_strings.zig"), @import("prefs_domain.zig"), @import("mac_login_item.zig"), @import("mac_permission_status.zig"), @import("mac_audio_devices.zig") };
 }

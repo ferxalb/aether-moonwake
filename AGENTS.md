@@ -4,8 +4,14 @@ Read README.md before editing. Review the affected interfaces and tests first.
 
 ## Repository rules
 
+- **English is the default and source language.** Every repository artifact defaults strictly to English: source code, identifiers, comments, error/log/CLI output, tests, documentation, `CHANGELOG.md`, commit messages, and pull requests. Non-English text is allowed ONLY inside explicit localization tables translated *from* English (for example `core/runtime/mac_hud_strings.zig` and `core/runtime/mac_app_strings.zig`), never as hardcoded UI strings, fallback text, or default output. When a task involves localizing UI, update the English source string first and ensure all supported locales stay in sync.
+- **No environment-variable configuration or test hooks.** AETHER Moonwake is a native desktop application, not a web service or env-var-driven script. Do NOT add new `MOONWAKE_*` (or similar) environment variables to configure app behavior, redirect native OS stores (e.g., `MOONWAKE_PREFS_DOMAIN` or other `CFPreferences`/Keychain/socket overrides), switch UI modes, override language or appearance, or wire debug/test/screenshot hooks.
+  - Store user settings in native OS storage (`CFPreferences` / Keychain on macOS, XDG config on Linux) and expose them through the app's real Settings UI and typed option structs.
+  - Isolate tests and fixtures by passing explicit parameters/domain arguments/typed structs into functions—never via `getenv` or mutating process environment variables.
+  - Never add environment-based backdoors or experiment switches to production runtime paths. When touching modules that already read ad-hoc `MOONWAKE_*` variables, replace them with explicit parameters or native settings instead of extending them.
+  - Keep existing environment variables strictly frozen to genuinely necessary external/OS contracts (e.g., standard `HTTPS_PROXY`, `OPENAI_API_KEY` CLI override, or internal re-exec markers such as `MOONWAKE_RESPONSIBLE`); never invent new ones.
 - Never record session notes, prompts, research references, competitor comparisons or private sources anywhere in the repository, including comments, tests, metadata and commit messages. Preserve licenses and required attribution.
-- Use Zig for implementation, C for interoperability and POSIX shell for automation. No Python, including build and test helpers.
+- Use Zig for implementation, C for interoperability, thin SDK-compiled Objective-C (`.m`) adapters where required on macOS, and POSIX shell for automation. No Python, including build and test helpers. Do not introduce Swift unless a concrete required capability is strictly Swift-only.
 - Keep changes small and maintainable. Name units explicitly, check conversions and overflow, bound resource use as workloads grow, and test limits and failure paths.
 
 ## Prime directives
@@ -34,11 +40,18 @@ Read README.md before editing. Review the affected interfaces and tests first.
   IOSurface or a platform object in the core.
 - **One writer.** Only the engine thread mutates engine state. Cross-thread communication uses SPSC rings with fixed capacity.
 - Write SIMD explicitly with `@Vector`; LLVM loop vectorization is disabled in Zig 0.16/0.17.
-- **Pin and verify the Zig version (currently 0.17.1).** Zig changes syntax, builtins, and stdlib APIs across every minor release—never
-  assume idioms from older or unreleased versions. Always verify against the pinned compiler and existing `core/` patterns. In 0.17.1:
-  no `@cImport` (removed) and no `translate-c`; use `@splat` instead of removed array `**`; do not `@bitCast` `extern struct`/`extern union`
-  (use `@ptrCast`/`@alignCast` or `std.mem.bytesToValue`/`bytesAsSlice`); use `callconv(.c)` and explicit type builtins (`@Struct`, `@Int`,
-  etc.) instead of removed `@Type`; keep `.strip` uniform across modules in one executable and set `use_llvm = true` for stack protection.
+- **Pin and verify Zig 0.17.1 — zero legacy idioms from model memory.** Zig breaks syntax, builtins, build APIs, and `std` APIs across every minor release. Never rely on model memory of older Zig versions (0.11–0.16) or unreleased `master` features. Before using any unfamiliar syntax, builtin, `build.zig` API, or `std` function, check the official Zig 0.17.1 documentation, the installed compiler's `lib/std/`, and existing `core/` patterns. Known mandatory 0.17.1 rules:
+  - No `@cImport` (removed) and no `translate-c`; write minimal `extern "c"` declarations or thin C/Objective-C adapters.
+  - Use `@splat` instead of removed array `**`.
+  - Do not `@bitCast` `extern struct`/`extern union` (use `@ptrCast`/`@alignCast` or `std.mem.bytesToValue`/`bytesAsSlice`).
+  - Use `callconv(.c)` and explicit type builtins (`@Struct`, `@Int`, etc.) instead of removed `@Type`.
+  - Keep `.strip` uniform across all modules in one executable and set `use_llvm = true` for stack protection.
+  - Prefer pure Zig (comptime invariants, `@Vector`, explicit allocators, zero hidden allocations) over wrappers or legacy helpers; verify compilation directly with the pinned `zig` 0.17.1 binary.
+- **Official Zig 0.17.1 references (mandatory when verifying APIs or language rules):**
+  - Language reference & stdlib docs: <https://ziglang.org/documentation/0.17.1/>
+  - 0.17.0 breaking changes & release notes: <https://ziglang.org/download/0.17.0/release-notes.html>
+  - 0.17.1 release announcement: <https://ziglang.org/news/0.17.1-released/>
+  - Pinned release portal: <https://ziglang.org/download/>
 
 ## Code rules (Zig / C boundary)
 
@@ -55,8 +68,24 @@ Read README.md before editing. Review the affected interfaces and tests first.
   and field offsets on both sides (`_Static_assert`/`offsetof` in C and `@sizeOf`/`@offsetOf` in Zig) for every public and internal
   Zig/C struct, and keep `libmoonwake_core.a` free of unintended libc/compiler-rt symbols (`scripts/check_symbols.sh`).
 
-## Code rules (host / PAL, Zig)
+## Code rules (host / PAL, Zig & macOS Objective-C adapters)
 
+- **Mandatory Apple documentation & Human Interface Guidelines compliance — never invent.** Before designing, modifying, or reviewing ANY macOS UI, window, control, material, animation, accessibility behavior, permission flow, selector, constant, enum, struct layout, callback signature, block, or availability guard:
+  1. Read the relevant official Apple documentation and Human Interface Guidelines.
+  2. Verify every exact symbol, selector arity, parameter type, return type, enum value, and `API_AVAILABLE` version against the real local Apple SDK headers (`xcrun --show-sdk-path`).
+  3. **Never invent, guess, or copy from memory** selectors, Objective-C type encodings, enum integers, struct offsets, deprecation statuses, or UI patterns. If an API cannot be verified in the docs or SDK headers, stop and verify first.
+- **Official Apple references (mandatory for macOS work):**
+  - Human Interface Guidelines (macOS): <https://developer.apple.com/design/human-interface-guidelines/macos>
+  - Designing for macOS (HIG platform guide): <https://developer.apple.com/design/human-interface-guidelines/platforms/designing-for-macos>
+  - AppKit documentation: <https://developer.apple.com/documentation/appkit>
+  - AppKit Views and Controls: <https://developer.apple.com/documentation/appkit/views-and-controls>
+  - ScreenCaptureKit documentation: <https://developer.apple.com/documentation/screencapturekit>
+  - Objective-C Runtime documentation: <https://developer.apple.com/documentation/objectivec>
+- **Thin, SDK-compiled Objective-C adapters (`.m` / `.h`).** Keep all core logic, runtime, orchestration, state machines, locking, wait pools, verification, and policies in Zig. Keep public ABIs in C11. Use thin ARC-enabled Objective-C adapters (`core/runtime/mac_pal_*.m`, compiled with `-fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=15.0`) behind narrow C11 headers for fragile AppKit/Foundation messaging, `ScreenCaptureKit`, compiler-generated blocks, struct-returning methods (`NSRect`/`CGSize`/`CGPoint` — never hand-written `objc_msgSend_stret` branches), `BOOL` overrides/delegates (never hardcode `"c"` vs `"B"`: on arm64 macOS `BOOL` is `_Bool` / `"B"`, on x86_64 it is `signed char` / `"c"`), and ownership-sensitive APIs. Preserve direct Zig `extern "c"` declarations for small, stable plain-C APIs (`CoreFoundation`, `CoreGraphics`, `ApplicationServices`/AX, `Security`, `AudioToolbox`).
+- **Explicit cross-language ownership (ARC ↔ C/Zig).** Every `.h` header for an Objective-C adapter must document ownership of every parameter and return value. Never mix ARC and manual `retain`/`release`/`autorelease` on the same reference without an explicit documented transfer (`__bridge` borrowed, `__bridge_retained` caller-owned released via the adapter's `*_release`, explicit `__autoreleasing` local for autoreleased returns). Never leave failed `objc_allocateClassPair` pairs undisposed (`objc_disposeClassPair`).
+- **Zero manual blocks & zero unverified selectors.** Do not hand-roll `_NSConcreteStackBlock` structs or string-encoded method signatures for new code; let Clang generate blocks (with real copy/dispose descriptors) and check selector signatures and arities against the SDK. Always guard versioned APIs with `@available(...)` (e.g., macOS 14+ `activate`/`NSSymbolBounceEffect`, macOS 26+ `NSGlassEffectView`/`NSBezelStyleGlass`/`NSControlBorderShapeCapsule`). Modernize deprecated APIs only when a supported replacement preserves required behavior; never remove working fallbacks indiscriminately.
+- **No eager framework bloat in headless CLI.** Do not eagerly link `AppKit`, `Foundation`, `QuartzCore`, `ServiceManagement`, or `AVFoundation` into headless CLI binaries; look up classes lazily (`objc_getClass` / `dlopen`) and verify `otool -L` remains free of unintended eager frameworks.
+- **SDK-backed conformance & honest validation labels.** Maintain `core/tests/macos_abi_test.m` covering struct sizes/alignments/offsets (mirrored in Zig tests in `cf.zig` and `mac_sck.zig`), SDK constants, callback signatures, selector arity, `@encode(BOOL)` per architecture, ARC block copy/dispose, and ARC autorelease lifetimes. Validate ARM64 and x86_64 independently (`zig build test-macos-abi`, `check-macos-abi-arm64`, `check-macos-abi-x86_64`), and always distinguish **Zig-only cross-target checks** (`check-linux`, `check-macos-arm64`, `check-macos-x86_64`, no Apple SDK) from **real Apple SDK compilation** and **native execution**.
 - Apple frameworks are called only from the PAL. Keep framework types out of the ABI.
 - SCK callbacks return fast; hold ≤ 1 surface; never change the output size live.
 - Real-time audio threads never lock, allocate or log.

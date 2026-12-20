@@ -1,20 +1,47 @@
-//! Main-thread AppKit entry point for the macOS menu bar & floating voice assistant.
+//! Main-thread AppKit entry point of Moonwake.app: the status item and its menu, the global shortcut, the first-run
+//! welcome and the floating bar. The menu is deliberately short: status, Open Moonwake, dictation, the controls of a
+//! running task, Settings, About and Quit. It is refreshed when it opens, never by a timer.
 const std = @import("std");
+const builtin = @import("builtin");
 const objc = @import("mac_objc.zig");
-const prefs = @import("model_preferences.zig");
 const session = @import("mac_session.zig");
+const prefs_domain = @import("prefs_domain.zig");
 const hotkey = @import("mac_hotkey.zig");
+const app = @import("mac_app.zig");
+const kit = @import("mac_ui_kit.zig");
+const welcome = @import("mac_welcome.zig");
+const settings_win = @import("mac_settings_window.zig");
+const voice_pane = @import("mac_settings_voice.zig");
 
 const Id = objc.Id;
 const Z = objc.Z;
 
 const MenuState = struct {
-    toggle_item: Id = null,
-    model_items: [prefs.models.len]Id = @splat(null),
-    effort_items: [prefs.efforts.len]Id = @splat(null),
+    status: Id = null,
+    open: Id = null,
+    dictate: Id = null,
+    pause: Id = null,
+    stop: Id = null,
+    task_sep: Id = null,
+    settings: Id = null,
+    about: Id = null,
+    quit: Id = null,
 };
 
 var ui: MenuState = .{};
+
+/// `moonwake app [--prefs-domain dev.moonwake.<name>]` inside the bundle: the only option selects a separate
+/// preferences domain for a fixture run. Anything else is rejected rather than ignored.
+pub fn runWithArgs(args: []const [:0]const u8) u8 {
+    var i: usize = 0;
+    while (i < args.len) : (i += 2) {
+        if (!std.mem.eql(u8, args[i], "--prefs-domain") or i + 1 >= args.len or !prefs_domain.select(args[i + 1])) {
+            std.debug.print("usage: moonwake app [--prefs-domain dev.moonwake.<name>]\n", .{});
+            return 2;
+        }
+    }
+    return run();
+}
 
 pub fn run() u8 {
     // Keep AppKit out of headless startup. The framework stays loaded until exit.
@@ -22,11 +49,11 @@ pub fn run() u8 {
     const pool = objc.objc_autoreleasePoolPush();
     defer objc.objc_autoreleasePoolPop(pool);
 
-    const app = objc.get(objc.cls("NSApplication"), "sharedApplication") orelse return 3;
+    const nsapp = objc.get(objc.cls("NSApplication"), "sharedApplication") orelse return 3;
     // A menu bar app without a Dock icon, as LSUIElement declares for the bundle. A bare binary has no Info.plist,
     // and without an explicit policy macOS never gives its windows keyboard focus.
     const accessory_policy: isize = 1; // NSApplicationActivationPolicyAccessory
-    objc.setInt(app, "setActivationPolicy:", accessory_policy);
+    objc.setInt(nsapp, "setActivationPolicy:", accessory_policy);
     const bar = objc.get(objc.cls("NSStatusBar"), "systemStatusBar");
     const create: *const fn (Id, Id, f64) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     const square_length: f64 = -2.0;
@@ -43,94 +70,82 @@ pub fn run() u8 {
         objc.set(btn, "setTitle:", objc.str("☾"));
     }
     objc.set(btn, "setToolTip:", objc.str("AETHER Moonwake"));
+    kit.a11y(btn, "Moonwake");
 
-    if (comptime @import("builtin").mode == .debug) {
+    if (comptime builtin.mode == .debug) {
         // Development-only preview of the floating bar with synthetic state; absent from release builds.
         if (@import("mac_hud_preview.zig").start()) {
-            objc.invoke(app, "run");
+            objc.invoke(nsapp, "run");
             return 0;
         }
     }
+    app.init(session.settingsChanged);
     if (!session.init(syncMenuState)) return 3;
-    // MOONWAKE_INPUT=typed keeps the microphone closed for the whole run (launch, Option-Space and the menu).
-    if (std.c.getenv("MOONWAKE_INPUT")) |m| session.setTypedOnly(std.mem.eql(u8, std.mem.span(m), "typed"));
-    if (comptime @import("builtin").mode == .debug) _ = @import("mac_hud_shot.zig").startLive();
-    // Option-Space summons the bar from any app; without it the menu bar item still works.
-    const has_hotkey = hotkey.register(session.toggleFloating);
+    app.applyLanguage();
+    // MOONWAKE_INPUT=typed keeps the microphone closed for the whole run (launch, the shortcut and the menu).
+    session.setTypedOnly(voice_pane.typedOnly());
+    if (comptime builtin.mode == .debug) _ = @import("mac_hud_shot.zig").startLive();
+    // The global shortcut summons the bar from any app; without it the menu bar item still works.
+    const sc = app.get().sc();
+    const has_hotkey = hotkey.register(session.toggleFloating, sc.key, sc.mods);
 
     const menu = objc.get(objc.cls("NSMenu"), "new") orelse return 3;
-    if (!buildMenus(app, menu, has_hotkey)) return 3;
+    if (!buildMenus(nsapp, menu, has_hotkey)) return 3;
     objc.set(item, "setMenu:", menu);
     syncMenuState();
 
-    // Launch floating voice-first HUD (or auto-fallback to floating prompt cursor / key setup).
-    session.startFloating(null);
+    if (app.get().welcome_seen) {
+        session.startFloating(null);
+    } else {
+        welcome.show(.{ .demo = session.runDemo });
+    }
 
-    objc.invoke(app, "run");
+    objc.invoke(nsapp, "run");
     session.shutdown();
     return 0;
 }
 
-fn buildMenus(app: Id, menu: Id, has_hotkey: bool) bool {
-    const cls_id = objc.objc_allocateClassPair(objc.cls("NSObject"), "MoonwakeMenuTarget", 0) orelse return false;
-    const methods = [_]struct { name: Z, func: objc.Action }{
-        .{ .name = "toggleFloating:", .func = onToggleFloating },
-        .{ .name = "openPrompt:", .func = onOpenPrompt },
-        .{ .name = "showSettings:", .func = onShowSettings },
-        .{ .name = "pickModel:", .func = onPickModel },
-        .{ .name = "pickEffort:", .func = onPickEffort },
+/// Carbon modifier mask to the `NSEventModifierFlags` the menu shows next to the item.
+fn menuMask(carbon: u16) usize {
+    var m: usize = 0;
+    if (carbon & 0x0100 != 0) m |= 1 << 20; // command
+    if (carbon & 0x0200 != 0) m |= 1 << 17; // shift
+    if (carbon & 0x0800 != 0) m |= 1 << 19; // option
+    if (carbon & 0x1000 != 0) m |= 1 << 18; // control
+    return m;
+}
+
+fn buildMenus(nsapp: Id, menu: Id, has_hotkey: bool) bool {
+    const target = kit.makeTarget("MoonwakeMenuTarget", &.{
+        .{ .name = "openBar:", .func = onOpen },
+        .{ .name = "toggleDictation:", .func = onDictate },
+        .{ .name = "pauseResume:", .func = onPauseResume },
+        .{ .name = "stopTask:", .func = onStopTask },
+        .{ .name = "showSettings:", .func = onSettings },
+        .{ .name = "showAbout:", .func = onAbout },
         .{ .name = "quitApp:", .func = onQuit },
-    };
-    for (methods) |m| {
-        if (objc.class_addMethod(cls_id, objc.sel(m.name), m.func, "v@:@") == 0) return false;
-    }
-    objc.objc_registerClassPair(cls_id);
-    const target = objc.get(cls_id, "new") orelse return false;
+        .{ .name = "menuNeedsUpdate:", .func = onMenuOpen },
+    }) orelse return false;
+    objc.set(menu, "setDelegate:", target);
+    objc.setBool(menu, "setAutoenablesItems:", false);
 
-    ui.toggle_item = objc.menuItem(menu, "Start Floating Voice", "toggleFloating:", if (has_hotkey) " " else "") orelse return false;
-    const option_mask: usize = 1 << 19; // NSEventModifierFlagOption: the menu shows the global shortcut
-    if (has_hotkey) objc.setUInt(ui.toggle_item, "setKeyEquivalentModifierMask:", option_mask);
-    objc.set(ui.toggle_item, "setTarget:", target);
-
-    const prompt_item = objc.menuItem(menu, "Open Floating Prompt…", "openPrompt:", "k") orelse return false;
-    objc.set(prompt_item, "setTarget:", target);
-
+    ui.status = objc.menuItem(menu, "", "", "") orelse return false;
+    objc.setBool(ui.status, "setEnabled:", false);
+    ui.open = objc.menuItem(menu, "", "openBar:", if (has_hotkey) " " else "") orelse return false;
+    if (has_hotkey) objc.setUInt(ui.open, "setKeyEquivalentModifierMask:", menuMask(app.get().sc().mods));
+    ui.dictate = objc.menuItem(menu, "", "toggleDictation:", "") orelse return false;
     objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
-
-    // Latest OpenAI Models submenu
-    const model_root = objc.menuItem(menu, "Model (OpenAI)", "", "") orelse return false;
-    const model_sub = objc.get(objc.cls("NSMenu"), "new") orelse return false;
-    for (prefs.model_labels, 0..) |lbl, idx| {
-        const mi = objc.menuItem(model_sub, lbl, "pickModel:", "") orelse return false;
-        objc.set(mi, "setTarget:", target);
-        objc.setInt(mi, "setTag:", @intCast(idx));
-        ui.model_items[idx] = mi;
-    }
-    objc.set(model_root, "setSubmenu:", model_sub);
-
-    // Variable Reasoning Effort submenu
-    const effort_root = objc.menuItem(menu, "Reasoning Effort", "", "") orelse return false;
-    const effort_sub = objc.get(objc.cls("NSMenu"), "new") orelse return false;
-    objc.setBool(effort_sub, "setAutoenablesItems:", false);
-    for (prefs.effort_labels, 0..) |lbl, idx| {
-        const ei = objc.menuItem(effort_sub, lbl, "pickEffort:", "") orelse return false;
-        objc.set(ei, "setTarget:", target);
-        objc.setInt(ei, "setTag:", @intCast(idx));
-        ui.effort_items[idx] = ei;
-    }
-    objc.set(effort_root, "setSubmenu:", effort_sub);
-
+    ui.task_sep = objc.get(objc.cls("NSMenuItem"), "separatorItem");
+    ui.pause = objc.menuItem(menu, "", "pauseResume:", "") orelse return false;
+    ui.stop = objc.menuItem(menu, "", "stopTask:", "") orelse return false;
+    objc.set(menu, "addItem:", ui.task_sep);
+    ui.settings = objc.menuItem(menu, "", "showSettings:", ",") orelse return false;
+    ui.about = objc.menuItem(menu, "", "showAbout:", "") orelse return false;
     objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
+    ui.quit = objc.menuItem(menu, "", "quitApp:", "q") orelse return false;
+    for ([_]Id{ ui.open, ui.dictate, ui.pause, ui.stop, ui.settings, ui.about, ui.quit }) |it| objc.set(it, "setTarget:", target);
 
-    const settings_item = objc.menuItem(menu, "OpenAI API Key & Settings…", "showSettings:", ",") orelse return false;
-    objc.set(settings_item, "setTarget:", target);
-
-    objc.set(menu, "addItem:", objc.get(objc.cls("NSMenuItem"), "separatorItem"));
-
-    const quit = objc.menuItem(menu, "Quit Moonwake", "quitApp:", "q") orelse return false;
-    objc.set(quit, "setTarget:", target);
-
-    // Standard Edit menu so Cmd+V / Cmd+C / Cmd+A work in API key and floating prompt fields.
+    // Standard Edit menu so Cmd+V / Cmd+C / Cmd+A work in the key and prompt fields.
     const main = objc.get(objc.cls("NSMenu"), "new");
     const edit = objc.get(objc.cls("NSMenu"), "new");
     const root = objc.get(objc.cls("NSMenuItem"), "new");
@@ -141,58 +156,68 @@ fn buildMenus(app: Id, menu: Id, has_hotkey: bool) bool {
     _ = objc.menuItem(edit, "Copy", "copy:", "c");
     _ = objc.menuItem(edit, "Paste", "paste:", "v");
     _ = objc.menuItem(edit, "Select All", "selectAll:", "a");
-    objc.set(app, "setMainMenu:", main);
+    objc.set(nsapp, "setMainMenu:", main);
     return true;
 }
 
+fn title(item: Id, s: []const u8) void {
+    objc.set(item, "setTitle:", objc.strSlice(s));
+}
+
+/// Titles, visibility and enabled state from the current settings and task state.
 fn syncMenuState() void {
-    const choice = prefs.load().normalized();
-    if (ui.toggle_item != null) {
-        const title: Z = if (session.isActive()) "Hide Floating Assistant" else "Start Floating Voice";
-        objc.set(ui.toggle_item, "setTitle:", objc.str(title));
-    }
-    for (ui.model_items, 0..) |mi, idx| {
-        if (mi != null) objc.setInt(mi, "setState:", if (idx == choice.model) 1 else 0);
-    }
-    const allow_none = prefs.Choice.supportsNone(choice.model);
-    for (ui.effort_items, 0..) |ei, idx| {
-        if (ei == null) continue;
-        objc.setInt(ei, "setState:", if (idx == choice.effort) 1 else 0);
-        const is_none = idx == prefs.efforts.len - 1;
-        objc.setBool(ei, "setEnabled:", !is_none or allow_none);
-    }
+    if (ui.status == null) return;
+    const snap = if (session.runtime()) |rt| rt.snapshot() else null;
+    const caps = if (snap) |s| s.caps else null;
+    const busy = if (caps) |c| c.can_stop or c.can_pause or c.can_resume else false;
+    title(ui.status, if (busy) app.tr(.menu_status_busy) else app.tr(if (app.localOnly()) .menu_status_local else .menu_status_ai));
+    title(ui.open, app.tr(.menu_open));
+    title(ui.dictate, app.tr(if (session.isVoiceActive()) .menu_stop_dictate else .menu_dictate));
+    objc.setBool(ui.dictate, "setEnabled:", session.isVoiceActive() or app.dictationAllowed(voice_pane.typedOnly()));
+    const can_pause = if (caps) |c| c.can_pause else false;
+    const can_resume = if (caps) |c| c.can_resume else false;
+    objc.setBool(ui.pause, "setHidden:", !(can_pause or can_resume));
+    title(ui.pause, app.tr(if (can_resume) .menu_resume else .menu_pause));
+    objc.setBool(ui.stop, "setHidden:", !(if (caps) |c| c.can_stop else false));
+    title(ui.stop, app.tr(.menu_stop));
+    objc.setBool(ui.task_sep, "setHidden:", !busy);
+    title(ui.settings, app.tr(.menu_settings));
+    title(ui.about, app.tr(.menu_about));
+    title(ui.quit, app.tr(.menu_quit));
 }
 
-fn onToggleFloating(_: Id, _: Id, _: Id) callconv(.c) void {
-    session.toggleFloating();
+fn onMenuOpen(_: Id, _: Id, _: Id) callconv(.c) void {
+    syncMenuState();
 }
 
-fn onOpenPrompt(_: Id, _: Id, _: Id) callconv(.c) void {
-    session.startFloating(.prompt);
+fn onOpen(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.startFloating(null);
 }
 
-fn onShowSettings(_: Id, _: Id, _: Id) callconv(.c) void {
-    session.openSettings();
+fn onDictate(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.toggleDictation();
 }
 
-fn onPickModel(_: Id, _: Id, sender: Id) callconv(.c) void {
-    const idx = objc.getInt(sender, "tag");
-    if (idx < 0 or idx >= prefs.models.len) return;
-    var choice = prefs.load().normalized();
-    choice.model = @intCast(idx);
-    session.applyChoice(choice);
+fn onPauseResume(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.pauseResume();
 }
 
-fn onPickEffort(_: Id, _: Id, sender: Id) callconv(.c) void {
-    const idx = objc.getInt(sender, "tag");
-    if (idx < 0 or idx >= prefs.efforts.len) return;
-    var choice = prefs.load().normalized();
-    choice.effort = @intCast(idx);
-    session.applyChoice(choice);
+fn onStopTask(_: Id, _: Id, _: Id) callconv(.c) void {
+    session.stopTask();
+}
+
+fn onSettings(_: Id, _: Id, _: Id) callconv(.c) void {
+    settings_win.show(null);
+}
+
+fn onAbout(_: Id, _: Id, _: Id) callconv(.c) void {
+    const nsapp = objc.get(objc.cls("NSApplication"), "sharedApplication");
+    objc.setBool(nsapp, "activateIgnoringOtherApps:", true);
+    objc.set(nsapp, "orderFrontStandardAboutPanel:", null);
 }
 
 fn onQuit(_: Id, _: Id, _: Id) callconv(.c) void {
     session.shutdown();
-    const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
-    objc.set(app, "terminate:", null);
+    const nsapp = objc.get(objc.cls("NSApplication"), "sharedApplication");
+    objc.set(nsapp, "terminate:", null);
 }
