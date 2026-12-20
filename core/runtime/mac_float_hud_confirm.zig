@@ -13,14 +13,8 @@ const cm = moonwake.confirm_meta;
 
 /// Appends `text` to `out` with a font, a colour and the shared paragraph style.
 fn run(out: Id, para: Id, text: []const u8, size: f64, weight: f64, color: objc.Z) void {
-    var values = [_]Id{ glass.systemColor(color), objc.font(size, weight), para };
-    var keys = [_]Id{ objc.str("NSColor"), objc.str("NSFont"), objc.str("NSParagraphStyle") };
-    const dict_fn: *const fn (Id, Id, [*]Id, [*]Id, usize) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const dict = dict_fn(objc.cls("NSDictionary"), objc.sel("dictionaryWithObjects:forKeys:count:"), &values, &keys, values.len);
-    const init_attr: *const fn (Id, Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const attr = init_attr(objc.get(objc.cls("NSAttributedString"), "alloc"), objc.sel("initWithString:attributes:"), objc.strSlice(text), dict);
+    const attr = objc.mw_attributed_string_create(text.ptr, text.len, glass.systemColor(color), objc.font(size, weight), para) orelse return;
     objc.set(out, "appendAttributedString:", attr);
-    _ = objc.get(attr, "autorelease");
 }
 
 /// One row: a small caption, then its value, then a line break unless it is the last row.

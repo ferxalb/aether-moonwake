@@ -30,7 +30,7 @@ pub fn show(on_changed: ?OnChanged) void {
     }
     syncFromDisk();
     const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
-    objc.setBool(app, "activateIgnoringOtherApps:", true);
+    objc.mw_app_activate(app);
     objc.invoke(state.panel, "center");
     objc.set(state.panel, "makeKeyAndOrderFront:", null);
     if (state.key_field != null) objc.set(state.panel, "makeFirstResponder:", state.key_field);

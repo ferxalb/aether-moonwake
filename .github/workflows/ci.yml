@@ -75,6 +75,11 @@ jobs:
       - name: Check core symbols
         working-directory: core
         run: sh scripts/check_symbols.sh zig .zig-cache/symcheck
+      - name: Zig-only macOS cross-target checks (no Apple SDK)
+        working-directory: core
+        run: |
+          zig build check-macos-arm64
+          zig build check-macos-x86_64
       - name: Full Linux validation suite
         working-directory: core
         run: sh scripts/validate_linux.sh

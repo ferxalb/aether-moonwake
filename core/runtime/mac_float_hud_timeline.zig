@@ -133,9 +133,8 @@ pub fn build(canvas: Id) ?Timeline {
 }
 
 fn textH(label: Id, w: f64, cap: f64) f64 {
-    const cell = objc.get(label, "cell");
-    const send: *const fn (Id, Id, cf.CGRect) callconv(.c) cf.CGSize = @ptrCast(&objc.objc_msgSend);
-    const sz = send(cell, objc.sel("cellSizeForBounds:"), .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = w, .height = 10000 } });
+    const cell = objc.get(label, "cell") orelse return 0;
+    const sz = objc.mw_cell_size_for_bounds(cell, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = w, .height = 10000 } });
     return @min(cap, @ceil(sz.height));
 }
 
@@ -196,8 +195,7 @@ pub fn fill(t: *Timeline, a: *const act.Activity, task: u64, lang: strings.Lang)
     if (show_rail) objc.setFrame(t.rail, .{ .origin = .{ .x = rail_x - 0.5, .y = last_c }, .size = .{ .width = 1, .height = first_c - last_c } });
     objc.setFrame(t.doc, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = doc_w, .height = total } });
     if (task != t.task) { // a new task starts at its newest row (the bottom of the unflipped document)
-        const send: *const fn (Id, Id, cf.CGPoint) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-        send(t.doc, objc.sel("scrollPoint:"), .{ .x = 0, .y = 0 });
+        objc.mw_view_scroll_point(t.doc, .{ .x = 0, .y = 0 });
         t.task = task;
     }
     return .{ .request_h = request_h, .visible_h = @min(total, scroll_max) };

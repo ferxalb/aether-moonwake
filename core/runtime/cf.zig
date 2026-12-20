@@ -332,3 +332,25 @@ pub const Const = struct {
         return c;
     }
 };
+
+test "macOS C struct layouts match Apple SDK declarations" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(CGPoint));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(CGPoint, "x"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(CGPoint, "y"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(CGSize));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(CGRect));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(CGRect, "size"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(CFRange));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(CFDictionaryKeyCallBacks));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(CFDictionaryValueCallBacks));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(AudioStreamBasicDescription));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(AudioStreamBasicDescription, "format_id"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(AudioStreamBasicDescription, "bits_per_channel"));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(AudioQueueBuffer));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(AudioQueueBuffer, "data"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(AudioQueueBuffer, "size"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(AudioQueueBuffer, "user"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(AudioQueueBuffer, "packet_desc_capacity"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(AudioQueueBuffer, "packet_descs"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(AudioQueueBuffer, "packet_desc_count"));
+}

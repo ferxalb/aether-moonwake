@@ -20,8 +20,11 @@ zig build test
 echo "--- 2. Build macOS CLI and libmoonwake.a (ReleaseSafe) ---"
 zig build -Doptimize=ReleaseSafe
 
-echo "--- 3. Core, runtime & WebSocket tests (ReleaseSafe) ---"
+echo "--- 3. Core, runtime, native Apple SDK ABI & WebSocket tests (ReleaseSafe) ---"
 zig build test -Doptimize=ReleaseSafe
+zig build test-macos-abi -Doptimize=ReleaseSafe
+zig build check-macos-abi-arm64 -Doptimize=ReleaseSafe
+zig build check-macos-abi-x86_64 -Doptimize=ReleaseSafe
 zig build test-runtime -Doptimize=ReleaseSafe
 zig build test-ws -Doptimize=ReleaseSafe
 

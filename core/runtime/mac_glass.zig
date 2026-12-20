@@ -18,8 +18,6 @@ pub const Surface = struct {
     liquid: bool,
 };
 
-const autoresize_fill: usize = (1 << 1) | (1 << 4); // NSViewWidthSizable | NSViewHeightSizable
-
 /// Motion durations in seconds: short, interruptible and tied to a real state change.
 pub const move_s: f64 = 0.18;
 pub const fade_s: f64 = 0.15;
@@ -32,7 +30,7 @@ pub fn liquidAvailable() bool {
         var value: bool = false;
     };
     if (!S.resolved) {
-        S.value = objc.cls("NSGlassEffectView") != null;
+        S.value = objc.mw_glass_class_available();
         if (builtin.mode == .debug and std.c.getenv("MOONWAKE_HUD_BLUR") != null) S.value = false;
         S.resolved = true;
     }
@@ -55,13 +53,10 @@ pub fn make(x: f64, y: f64, w: f64, h: f64, radius: f64, fallback_material: isiz
 }
 
 fn makeLiquid(x: f64, y: f64, w: f64, h: f64, radius: f64) ?Surface {
-    const glass = objc.view("NSGlassEffectView", x, y, w, h) orelse return null;
-    const content = objc.view("NSView", 0, 0, w, h) orelse return null;
-    objc.setUInt(content, "setAutoresizingMask:", autoresize_fill);
-    objc.set(glass, "setContentView:", content);
-    objc.setF64(glass, "setCornerRadius:", radius);
-    if (respondsTo(glass, "setStyle:")) objc.setInt(glass, "setStyle:", 0); // NSGlassEffectViewStyleRegular
-    return .{ .root = glass, .content = content, .liquid = true };
+    var root: Id = null;
+    var content: Id = null;
+    if (!objc.mw_glass_make(x, y, w, h, radius, &root, &content)) return null;
+    return .{ .root = root, .content = content, .liquid = true };
 }
 
 /// Squircle ("continuous") corners, matching system controls. Available since macOS 10.15.
@@ -85,14 +80,11 @@ pub fn reduceMotion() bool {
 /// Opens an animation group of `duration_s` seconds (zero under Reduce Motion). Pair with `endGroup`. Changes made
 /// through `animator` proxies in between animate together; a newer group retargets them, so they stay interruptible.
 pub fn beginGroup(duration_s: f64) void {
-    const ctx = objc.cls("NSAnimationContext");
-    objc.invoke(ctx, "beginGrouping");
-    const cur = objc.get(ctx, "currentContext");
-    objc.setF64(cur, "setDuration:", if (reduceMotion()) 0 else duration_s);
+    objc.mw_anim_begin_group(if (reduceMotion()) 0 else duration_s);
 }
 
 pub fn endGroup() void {
-    objc.invoke(objc.cls("NSAnimationContext"), "endGrouping");
+    objc.mw_anim_end_group();
 }
 
 pub fn animator(obj: Id) Id {
@@ -108,7 +100,7 @@ pub fn present(win: Id, frame: cf.CGRect, rise: f64) void {
     if (motion) start.origin.y += rise;
     objc.setWindowFrame(win, start, false);
     objc.setF64(win, "setAlphaValue:", 0.0);
-    objc.set(win, "orderFrontRegardless", null);
+    objc.mw_window_order_front_regardless(win);
     beginGroup(move_s);
     const a = animator(win);
     if (motion) objc.setWindowFrame(a, frame, true);
@@ -129,21 +121,18 @@ pub fn dismiss(win: Id, rise: f64) void {
     }
     objc.setF64(a, "setAlphaValue:", 0.0);
     endGroup();
-    const send: *const fn (Id, Id, Id, Id, f64) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    send(win, objc.sel("performSelector:withObject:afterDelay:"), objc.sel("orderOut:"), null, if (motion) move_s + 0.05 else 0.0);
+    objc.mw_object_perform_after_delay(win, objc.sel("orderOut:"), if (motion) move_s + 0.05 else 0.0);
 }
 
 /// Runs `selector` on `target` after `delay_s` on the main run loop, replacing an earlier pending request.
 pub fn performLater(target: Id, selector: Z, delay_s: f64) void {
     cancelPerform(target, selector);
-    const send: *const fn (Id, Id, Id, Id, f64) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    send(target, objc.sel("performSelector:withObject:afterDelay:"), objc.sel(selector), null, delay_s);
+    objc.mw_object_perform_after_delay(target, objc.sel(selector), delay_s);
 }
 
 /// Cancels a `performSelector:withObject:afterDelay:` request with a nil argument.
 pub fn cancelPerform(target: Id, selector: Z) void {
-    const send: *const fn (Id, Id, Id, Id, Id) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    send(objc.cls("NSObject"), objc.sel("cancelPreviousPerformRequestsWithTarget:selector:object:"), target, objc.sel(selector), null);
+    objc.mw_object_cancel_perform(target, objc.sel(selector));
 }
 
 /// A dynamic system color such as `labelColor` or `controlAccentColor`.
@@ -167,12 +156,6 @@ pub fn symbolButton(x: f64, y: f64, side: f64, img: Id, target: Id, action: Z) I
 pub fn textButton(x: f64, y: f64, h: f64, title: []const u8, target: Id, action: Z, prominent: bool) Id {
     const b = objc.button(x, y, 80, h, "", target, action) orelse return null;
     objc.set(b, "setTitle:", objc.strSlice(title));
-    if (liquidAvailable() and respondsTo(b, "setBorderShape:")) {
-        objc.setUInt(b, "setBezelStyle:", 16); // NSBezelStyleGlass
-        objc.setInt(b, "setBorderShape:", 1); // NSControlBorderShapeCapsule
-    } else {
-        objc.setUInt(b, "setBezelStyle:", 1); // NSBezelStyleRounded
-    }
-    if (prominent) objc.set(b, "setBezelColor:", systemColor("controlAccentColor"));
+    objc.mw_glass_style_button(b, prominent);
     return b;
 }

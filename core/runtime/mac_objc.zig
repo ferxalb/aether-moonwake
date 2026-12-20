@@ -1,6 +1,5 @@
 //! Minimal Objective-C / AppKit / CoreAnimation runtime helpers for macOS UI modules.
 const std = @import("std");
-const builtin = @import("builtin");
 const cf = @import("cf.zig");
 
 pub const Id = ?*anyopaque;
@@ -11,12 +10,38 @@ pub extern "c" fn dlopen(path: Z, flags: c_int) Id;
 pub extern "c" fn objc_getClass(name: Z) Id;
 pub extern "c" fn sel_registerName(name: Z) Id;
 pub extern "c" fn objc_msgSend() void;
-pub extern "c" fn objc_msgSend_stret() void;
 pub extern "c" fn objc_autoreleasePoolPush() Id;
 pub extern "c" fn objc_autoreleasePoolPop(pool: Id) void;
 pub extern "c" fn objc_allocateClassPair(base: Id, name: Z, extra: usize) Id;
 pub extern "c" fn objc_registerClassPair(cls_id: Id) void;
 pub extern "c" fn class_addMethod(cls_id: Id, sel_id: Id, action: Action, types: Z) u8;
+
+// Thin SDK-compiled Objective-C adapter (mac_pal_appkit.m / mac_pal_appkit.h).
+pub extern "c" fn mw_window_order_front_regardless(win: Id) void;
+pub extern "c" fn mw_window_frame(win: Id) cf.CGRect;
+pub extern "c" fn mw_window_set_frame(win: Id, rect: cf.CGRect, display: bool) void;
+pub extern "c" fn mw_view_frame(view: Id) cf.CGRect;
+pub extern "c" fn mw_view_set_frame(view: Id, rect: cf.CGRect) void;
+pub extern "c" fn mw_view_scroll_point(view: Id, point: cf.CGPoint) void;
+pub extern "c" fn mw_screen_frame(screen: Id) cf.CGRect;
+pub extern "c" fn mw_screen_visible_frame(screen: Id) cf.CGRect;
+pub extern "c" fn mw_object_rect(obj: Id, sel_id: Id) cf.CGRect;
+pub extern "c" fn mw_event_mouse_location() cf.CGPoint;
+pub extern "c" fn mw_cell_size_for_bounds(cell: Id, bounds: cf.CGRect) cf.CGSize;
+pub extern "c" fn mw_anim_begin_group(duration_s: f64) void;
+pub extern "c" fn mw_anim_end_group() void;
+pub extern "c" fn mw_object_perform_after_delay(target: Id, sel_id: Id, delay_s: f64) void;
+pub extern "c" fn mw_object_cancel_perform(target: Id, sel_id: Id) void;
+pub extern "c" fn mw_app_activate(app: Id) void;
+pub extern "c" fn mw_glass_class_available() bool;
+pub extern "c" fn mw_glass_make(x: f64, y: f64, w: f64, h: f64, radius: f64, out_root: *Id, out_content: *Id) bool;
+pub extern "c" fn mw_glass_style_button(btn: Id, prominent: bool) void;
+pub extern "c" fn mw_layer_add_fade(layer: Id, duration_s: f64, key: Z) void;
+pub extern "c" fn mw_image_view_add_bounce(image_view: Id) void;
+pub extern "c" fn mw_attributed_string_create(utf8: [*]const u8, len: usize, color: Id, font_obj: Id, paragraph_style: Id) Id;
+pub extern "c" fn mw_register_float_panel_class() Id;
+pub const DoCommandCb = *const fn (control: Id, text_view: Id, cmd_sel: Id) callconv(.c) u8;
+pub extern "c" fn mw_class_add_do_command(cls_id: Id, cb: DoCommandCb) bool;
 
 pub const style_borderless: usize = 0;
 pub const style_titled: usize = 1 << 0;
@@ -101,30 +126,23 @@ pub fn getBool(obj: Id, selector: Z) bool {
 }
 
 pub fn setFrame(obj: Id, rect: cf.CGRect) void {
-    const send: *const fn (Id, Id, cf.CGRect) callconv(.c) void = @ptrCast(&objc_msgSend);
-    send(obj, sel("setFrame:"), rect);
+    mw_view_set_frame(obj, rect);
 }
 
 pub fn setWindowFrame(win: Id, rect: cf.CGRect, display: bool) void {
-    const send: *const fn (Id, Id, cf.CGRect, u8) callconv(.c) void = @ptrCast(&objc_msgSend);
-    send(win, sel("setFrame:display:"), rect, if (display) 1 else 0);
+    mw_window_set_frame(win, rect, display);
 }
 
 pub fn getPoint(obj: Id, selector: Z) cf.CGPoint {
+    if (obj == cls("NSEvent") and std.mem.eql(u8, std.mem.span(selector), "mouseLocation")) {
+        return mw_event_mouse_location();
+    }
     const send: *const fn (Id, Id) callconv(.c) cf.CGPoint = @ptrCast(&objc_msgSend);
     return send(obj, sel(selector));
 }
 
 pub fn getRect(obj: Id, selector: Z) cf.CGRect {
-    if (builtin.cpu.arch == .x86_64) {
-        var out: cf.CGRect = undefined;
-        const send: *const fn (*cf.CGRect, Id, Id) callconv(.c) void = @ptrCast(&objc_msgSend_stret);
-        send(&out, obj, sel(selector));
-        return out;
-    } else {
-        const send: *const fn (Id, Id) callconv(.c) cf.CGRect = @ptrCast(&objc_msgSend);
-        return send(obj, sel(selector));
-    }
+    return mw_object_rect(obj, sel(selector));
 }
 
 pub fn str(value: Z) Id {

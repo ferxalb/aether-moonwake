@@ -195,11 +195,7 @@ pub fn clearNotice() void {
 
 fn focusPrompt() void {
     const app = objc.get(objc.cls("NSApplication"), "sharedApplication");
-    if (glass.respondsTo(app, "activate")) {
-        objc.invoke(app, "activate"); // macOS 14 and later
-    } else {
-        objc.setBool(app, "activateIgnoringOtherApps:", true);
-    }
+    objc.mw_app_activate(app);
     objc.set(hud.v.win, "makeKeyAndOrderFront:", null);
     if (hud.vm.mode == .confirm) {
         objc.set(hud.v.win, "makeFirstResponder:", hud.v.deny);

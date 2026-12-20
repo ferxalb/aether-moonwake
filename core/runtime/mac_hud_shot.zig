@@ -51,7 +51,7 @@ pub fn placeBackdrop() void {
     const f = hud.previewFrame();
     const top = f.origin.y + f.size.height + 40;
     objc.setWindowFrame(backdrop, .{ .origin = .{ .x = f.origin.x - 60, .y = top - backdrop_h }, .size = .{ .width = backdrop_w, .height = backdrop_h } }, false);
-    objc.set(backdrop, "orderFrontRegardless", null);
+    objc.mw_window_order_front_regardless(backdrop);
 }
 
 /// Writes the bar over the stand-in desktop (these two windows only, never the real desktop) as a PNG to `path`.
@@ -66,10 +66,13 @@ pub fn capture(path: [*:0]const u8) bool {
         @ptrFromInt(@as(usize, @intCast(hud.previewWindowNumber()))),
         @ptrFromInt(@as(usize, @intCast(objc.getInt(backdrop, "windowNumber")))),
     };
-    const arr = CFArrayCreate(null, &ids, ids.len, null);
+    const arr = CFArrayCreate(null, &ids, ids.len, null) orelse return false;
+    defer cf.CFRelease(arr);
     const img = create(null_rect, arr, 8) orelse return false; // best resolution, only the listed windows
+    defer cf.CGImageRelease(img);
     const init_img: *const fn (Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     const rep = init_img(objc.get(objc.cls("NSBitmapImageRep"), "alloc"), objc.sel("initWithCGImage:"), img) orelse return false;
+    defer _ = objc.get(rep, "release");
     const to_data: *const fn (Id, Id, usize, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
     const data = to_data(rep, objc.sel("representationUsingType:properties:"), 4, null) orelse return false; // PNG
     const write: *const fn (Id, Id, Id, u8) callconv(.c) u8 = @ptrCast(&objc.objc_msgSend);

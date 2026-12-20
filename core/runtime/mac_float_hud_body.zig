@@ -68,9 +68,8 @@ pub const Cache = struct {
 
 /// Height of a wrapping label laid out `w` points wide, at most `cap`.
 pub fn textHeight(label: Id, w: f64, cap: f64) f64 {
-    const cell = objc.get(label, "cell");
-    const send: *const fn (Id, Id, cf.CGRect) callconv(.c) cf.CGSize = @ptrCast(&objc.objc_msgSend);
-    const sz = send(cell, objc.sel("cellSizeForBounds:"), .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = w, .height = 10000 } });
+    const cell = objc.get(label, "cell") orelse return 0;
+    const sz = objc.mw_cell_size_for_bounds(cell, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = w, .height = 10000 } });
     return @min(cap, @ceil(sz.height));
 }
 

@@ -14,6 +14,38 @@ const linux_c_sources = [_][]const u8{
     "runtime/linux_overlay.c",
 };
 
+/// macOS Objective-C adapters, compiled against the real Apple SDK with ARC (see mac_pal_sck.h / mac_pal_appkit.h).
+const macos_objc_sources = [_][]const u8{
+    "runtime/mac_pal_sck.m",
+    "runtime/mac_pal_appkit.m",
+};
+const macos_objc_flags = [_][]const u8{
+    "-fobjc-arc",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-mmacosx-version-min=15.0",
+};
+const macos_runtime_frameworks = [_][]const u8{
+    "CoreFoundation",
+    "CoreGraphics",
+    "ApplicationServices",
+    "ImageIO",
+    "Security",
+    "AudioToolbox",
+    "CoreAudio",
+    "ScreenCaptureKit",
+    "CoreMedia",
+    "CoreVideo",
+};
+const macos_abi_test_frameworks = macos_runtime_frameworks ++ [_][]const u8{
+    "Foundation",
+    "AppKit",
+    "QuartzCore",
+    "ServiceManagement",
+    "AVFoundation",
+};
+
 // Pinned toolchain: Zig 0.17.1 (see AGENTS.md). Steps:
 //   zig build                 static libmoonwake_core.a + include/moonwake_core.h into zig-out/
 //   zig build test            unit, adversarial and ABI tests
@@ -100,9 +132,9 @@ pub fn build(b: *std.Build) void {
             }) }},
         }),
     });
-    b.step("check-linux", "Type-check the Linux runtime's Zig code from any host").dependOn(&check_linux.step);
-    addMacosCheck(b, "check-macos-arm64", .aarch64, optimize, "Type-check macOS ARM64 executable, library, and tests from any host");
-    addMacosCheck(b, "check-macos-x86_64", .x86_64, optimize, "Type-check macOS x86_64 executable, library, and tests from any host");
+    b.step("check-linux", "Type-check the Linux runtime's Zig code from any host (Zig only, no C headers)").dependOn(&check_linux.step);
+    addMacosCheck(b, "check-macos-arm64", .aarch64, optimize, "Type-check macOS ARM64 Zig code from any host (Zig only, no Apple SDK)");
+    addMacosCheck(b, "check-macos-x86_64", .x86_64, optimize, "Type-check macOS x86_64 Zig code from any host (Zig only, no Apple SDK)");
 
     // runtime (I/O allowed; never part of libmoonwake_core.a): the `moonwake` executable and libmoonwake.a for embedders.
     // Built on macOS (CoreGraphics/Accessibility/ImageIO/Security/AudioToolbox) and Linux (X11/XTest/XDamage/XShape/AT-SPI2).
@@ -126,17 +158,17 @@ pub fn build(b: *std.Build) void {
         });
         if (target.result.os.tag == .macos) {
             const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
-            rt_mod.linkSystemLibrary("objc", .{});
-            capi_mod.linkSystemLibrary("objc", .{});
-            for ([_][]const u8{ "CoreFoundation", "CoreGraphics", "ApplicationServices", "ImageIO", "Security", "AudioToolbox", "CoreAudio", "ScreenCaptureKit", "CoreMedia", "CoreVideo" }) |fw| {
-                rt_mod.linkFramework(fw, .{});
-                capi_mod.linkFramework(fw, .{});
-            }
-            if (sdk) |root| {
-                rt_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
-                rt_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
-                capi_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
-                capi_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+            for ([_]*std.Build.Module{ rt_mod, capi_mod }) |m| {
+                m.linkSystemLibrary("objc", .{});
+                for (macos_objc_sources) |src| {
+                    m.addCSourceFile(.{ .file = b.path(src), .flags = &macos_objc_flags });
+                }
+                for (macos_runtime_frameworks) |fw| m.linkFramework(fw, .{});
+                if (sdk) |root| {
+                    m.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/include" }) });
+                    m.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
+                    m.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+                }
             }
         } else if (target.result.os.tag == .linux) {
             for ([_]*std.Build.Module{ rt_mod, capi_mod }) |m| {
@@ -168,6 +200,24 @@ pub fn build(b: *std.Build) void {
         rt_c_mod.linkLibrary(rt_lib);
         const rt_c_exe = b.addExecutable(.{ .name = "c_runtime_abi_test", .root_module = rt_c_mod, .use_llvm = true });
         rt_step.dependOn(&b.addRunArtifact(rt_c_exe).step);
+
+        // Native Apple SDK ABI conformance test (requires macOS SDK): verifies struct layouts, constants,
+        // callback signatures, selector arity, BOOL encodings and ARC block copy/dispose behavior.
+        if (target.result.os.tag == .macos) {
+            const abi_exe = addMacosAbiTest(b, "macos_abi_test", target, optimize);
+            const abi_step = b.step("test-macos-abi", "Build and run native Apple SDK ABI conformance tests");
+            abi_step.dependOn(&b.addRunArtifact(abi_exe).step);
+            rt_step.dependOn(&b.addRunArtifact(abi_exe).step);
+
+            inline for (.{
+                .{ "check-macos-abi-arm64", std.Target.Cpu.Arch.aarch64, "Compile Apple SDK ABI conformance test for ARM64 (no execution)" },
+                .{ "check-macos-abi-x86_64", std.Target.Cpu.Arch.x86_64, "Compile Apple SDK ABI conformance test for x86_64 (no execution)" },
+            }) |cfg| {
+                const cross = b.resolveTargetQuery(.{ .cpu_arch = cfg[1], .os_tag = .macos });
+                const cross_exe = addMacosAbiTest(b, cfg[0], cross, optimize);
+                b.step(cfg[0], cfg[2]).dependOn(&cross_exe.step);
+            }
+        }
 
         const net_mod = b.createModule(.{
             .root_source_file = b.path("runtime/net.zig"),
@@ -218,6 +268,21 @@ fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.R
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step(name, desc).dependOn(&run.step);
+}
+
+fn addMacosAbiTest(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    mod.addCSourceFile(.{ .file = b.path("tests/macos_abi_test.m"), .flags = &macos_objc_flags });
+    for (macos_objc_sources) |src| {
+        mod.addCSourceFile(.{ .file = b.path(src), .flags = &macos_objc_flags });
+    }
+    for (macos_abi_test_frameworks) |fw| mod.linkFramework(fw, .{});
+    if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)) |root| {
+        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/include" }) });
+        mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
+        mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+    }
+    return b.addExecutable(.{ .name = name, .root_module = mod, .use_llvm = true });
 }
 
 fn addMacosCheck(b: *std.Build, step_name: []const u8, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, desc: []const u8) void {

@@ -65,18 +65,9 @@ pub const Views = struct {
     menu_hide: Id,
 };
 
-fn canBecomeKey(_: Id, _: Id) callconv(.c) u8 {
-    return 1;
-}
-
 /// The borderless panel class that may become key, so the field accepts typing without activating the app.
 pub fn registerPanelClass() bool {
-    if (objc.cls("MoonwakeFloatPanel") != null) return true;
-    const panel_cls = objc.objc_allocateClassPair(objc.cls("NSPanel"), "MoonwakeFloatPanel", 0) orelse return false;
-    const add_bool: *const fn (Id, Id, *const fn (Id, Id) callconv(.c) u8, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
-    _ = add_bool(panel_cls, objc.sel("canBecomeKeyWindow"), canBecomeKey, "c@:");
-    objc.objc_registerClassPair(panel_cls);
-    return true;
+    return objc.mw_register_float_panel_class() != null;
 }
 
 fn createPanel() Id {

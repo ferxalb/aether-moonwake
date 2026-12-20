@@ -1,47 +1,46 @@
 //! macOS display capture over ScreenCaptureKit (SCStream), scaled to model space by the system.
 //!
-//! Why: the stream delivers a new frame only when the screen changed (status Idle otherwise), at the output size we
-//! ask for, so an unchanged screen costs no capture, no CPU scaling and no differencing, and the legacy
-//! CGDisplayCreateImage path is left as a fallback only.
+//! All Objective-C messaging, `<SCStreamOutput>` protocol conformance, compiler-generated blocks and
+//! CoreMedia/CoreVideo pixel-buffer locking live in the thin ARC adapter (`mac_pal_sck.m` / `mac_pal_sck.h`).
+//! This module keeps all policy, locking, bounded wait-slot bookkeeping, frame buffering and tests in Zig.
 //!
 //! Contract (AGENTS.md): the sample callback returns fast and holds no surface after it returns: it copies the
-//! frame's rows into one process-lifetime back buffer under a mutex and releases nothing it did not retain. The
-//! output size is fixed when the stream starts and never changes live. Every wait has a timeout.
-//!
-//! One stream per process (`state` is process-lifetime, so a completion handler that fires after a timeout never
-//! touches freed memory). The stream starts on demand and stops when the capture worker goes idle, so the system's
-//! recording indicator is shown only while Moonwake is actually looking.
+//! frame's rows into one process-lifetime back buffer under a mutex. The output size is fixed when the stream
+//! starts and never changes live. Every wait has a timeout.
 const std = @import("std");
-const cf = @import("cf.zig");
 const sync = @import("sync.zig");
-const blk = @import("mac_block.zig");
-const objc = @import("mac_objc.zig");
 const wait_pool = @import("mac_sck_wait.zig");
 
-const Id = blk.Id;
+const Handle = ?*anyopaque;
 
-// CoreMedia / CoreVideo / ScreenCaptureKit C symbols.
-extern "c" fn CMSampleBufferGetImageBuffer(sbuf: *anyopaque) ?*anyopaque;
-extern "c" fn CMSampleBufferGetSampleAttachmentsArray(sbuf: *anyopaque, create: u8) ?cf.CFArrayRef;
-extern "c" fn CVPixelBufferLockBaseAddress(pb: *anyopaque, flags: u64) i32;
-extern "c" fn CVPixelBufferUnlockBaseAddress(pb: *anyopaque, flags: u64) i32;
-extern "c" fn CVPixelBufferGetBaseAddress(pb: *anyopaque) ?[*]const u8;
-extern "c" fn CVPixelBufferGetBytesPerRow(pb: *anyopaque) usize;
-extern "c" fn CVPixelBufferGetWidth(pb: *anyopaque) usize;
-extern "c" fn CVPixelBufferGetHeight(pb: *anyopaque) usize;
-extern "c" fn CVPixelBufferGetPixelFormatType(pb: *anyopaque) u32;
-extern "c" var SCStreamFrameInfoStatus: ?*const anyopaque;
+/// Mirrors `mw_sck_frame_t` in `mac_pal_sck.h` (verified by `_Static_assert` in C and unit test below).
+pub const Frame = extern struct {
+    base: ?[*]const u8,
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    pixel_format: u32,
+    _pad0: i32 = 0,
+    status: i64,
+};
 
-const kCVPixelBufferLock_ReadOnly: u64 = 1;
+const SampleCb = *const fn (ctx: ?*anyopaque, stream_id: ?*const anyopaque, frame: *const Frame) callconv(.c) void;
+const DisplayCb = *const fn (ctx: ?*anyopaque, display: Handle, failed: c_int) callconv(.c) void;
+const ErrorCb = *const fn (ctx: ?*anyopaque, failed: c_int) callconv(.c) void;
+
+extern "c" fn mw_sck_queue_create(label: [*:0]const u8) Handle;
+extern "c" fn mw_sck_output_create(cb: SampleCb, ctx: ?*anyopaque) Handle;
+extern "c" fn mw_sck_release(obj: Handle) void;
+extern "c" fn mw_sck_find_display(display_id: u32, cb: DisplayCb, ctx: ?*anyopaque) void;
+extern "c" fn mw_sck_stream_create(display: Handle, output: Handle, dispatch_queue: Handle, width: u32, height: u32, queue_depth: u32, min_fps: i32) Handle;
+extern "c" fn mw_sck_stream_start(stream: Handle, cb: ErrorCb, ctx: ?*anyopaque) void;
+extern "c" fn mw_sck_stream_stop_and_release(stream: Handle) void;
+extern "c" fn mw_sck_stream_matches(a: Handle, b: ?*const anyopaque) c_int;
+
 const kCVPixelFormatType_32BGRA: u32 = 0x42475241;
-const kCFNumberSInt64Type: cf.CFIndex = 4;
-const SCStreamOutputTypeScreen: isize = 0;
 
-/// SCFrameStatus values.
+/// SCFrameStatus values (cross-checked against SDK headers in `tests/macos_abi_test.m`).
 pub const Status = enum(i64) { complete = 0, idle = 1, blank = 2, suspended = 3, started = 4, stopped = 5, _ };
-
-const CMTime = extern struct { value: i64, timescale: i32, flags: u32, epoch: i64 };
-const kCMTimeFlags_Valid: u32 = 1;
 
 pub const Take = enum { new, unchanged, failed };
 
@@ -64,9 +63,9 @@ const State = struct {
     running: bool = false,
     /// sticky: ScreenCaptureKit is unusable in this process (no permission, no display, API failure)
     disabled: bool = false,
-    stream: Id = null,
-    queue: ?blk.dispatch_queue_t = null,
-    handler: Id = null,
+    stream: Handle = null,
+    queue: Handle = null,
+    handler: Handle = null,
 };
 
 var state: State = .{};
@@ -86,123 +85,66 @@ pub fn statusOf(raw: i64) Status {
 
 // ------------------------------------------------------------------------------------------------ callbacks
 
-const ContentBlock = blk.Block(WaitSlot, *const fn (*anyopaque, Id, Id) callconv(.c) void);
-const ErrorBlock = blk.Block(WaitSlot, *const fn (*anyopaque, Id) callconv(.c) void);
-
 fn slotIndex(slot: *WaitSlot) usize {
     const base = @intFromPtr(&state.waits.slots[0]);
     const ptr = @intFromPtr(slot);
     return (ptr - base) / @sizeOf(WaitSlot);
 }
 
-fn onContent(b: *anyopaque, content: Id, err: Id) callconv(.c) void {
-    const pool = objc.objc_autoreleasePoolPush();
-    defer objc.objc_autoreleasePoolPop(pool);
-    const slot: *WaitSlot = @as(*ContentBlock, @ptrCast(@alignCast(b))).ctx;
+fn onDisplay(ctx: ?*anyopaque, display: Handle, failed: c_int) callconv(.c) void {
+    const slot: *WaitSlot = @ptrCast(@alignCast(ctx orelse return));
     const s = &state;
-    const retained: Id = if (err == null and content != null) blk.objc_retain(content) else null;
+    const is_failed = failed != 0 or display == null;
     s.mu.lock();
-    const kept = s.waits.complete(slotIndex(slot), err != null or content == null, retained);
+    const kept = s.waits.complete(slotIndex(slot), is_failed, if (is_failed) null else display);
     if (kept) s.wait_cond.broadcast();
     s.mu.unlock();
-    if (!kept and retained != null) blk.objc_release(retained);
+    if (!kept and display != null) mw_sck_release(display);
 }
 
-fn onStarted(b: *anyopaque, err: Id) callconv(.c) void {
-    const pool = objc.objc_autoreleasePoolPush();
-    defer objc.objc_autoreleasePoolPop(pool);
-    const slot: *WaitSlot = @as(*ErrorBlock, @ptrCast(@alignCast(b))).ctx;
+fn onStarted(ctx: ?*anyopaque, failed: c_int) callconv(.c) void {
+    const slot: *WaitSlot = @ptrCast(@alignCast(ctx orelse return));
     const s = &state;
     s.mu.lock();
-    if (s.waits.complete(slotIndex(slot), err != null, null)) s.wait_cond.broadcast();
+    if (s.waits.complete(slotIndex(slot), failed != 0, null)) s.wait_cond.broadcast();
     s.mu.unlock();
 }
 
-fn frameStatus(sbuf: *anyopaque) Status {
-    const atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, 0) orelse return .complete;
-    if (cf.CFArrayGetCount(atts) < 1) return .complete;
-    const d = cf.CFArrayGetValueAtIndex(atts, 0) orelse return .complete;
-    const key = SCStreamFrameInfoStatus orelse return .complete;
-    const num = cf.CFDictionaryGetValue(d, key) orelse return .complete;
-    var v: i64 = 0;
-    if (cf.CFNumberGetValue(num, kCFNumberSInt64Type, &v) == 0) return .complete;
-    return statusOf(v);
-}
-
-/// SCStreamOutput `stream:didOutputSampleBuffer:ofType:` on our serial queue. Copies and returns; retains nothing.
-fn onSample(_: Id, _: Id, stream: Id, sbuf: ?*anyopaque, typ: isize) callconv(.c) void {
-    const pool = objc.objc_autoreleasePoolPush();
-    defer objc.objc_autoreleasePoolPop(pool);
-    if (typ != SCStreamOutputTypeScreen) return;
-    const sb = sbuf orelse return;
+fn onSample(_: ?*anyopaque, stream_id: ?*const anyopaque, frame: *const Frame) callconv(.c) void {
     const s = &state;
-    switch (frameStatus(sb)) {
+    switch (statusOf(frame.status)) {
         .complete => {},
         .idle => {
             s.mu.lock();
-            if (wait_pool.liveSample(s.running, s.stream, stream)) s.idle_frames += 1;
+            if (mw_sck_stream_matches(s.stream, stream_id) != 0 and s.running) s.idle_frames += 1;
             s.mu.unlock();
             return;
         },
         else => return,
     }
-    const pb = CMSampleBufferGetImageBuffer(sb) orelse return;
-    if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) return;
-    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != 0) return;
-    defer _ = CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    const base = CVPixelBufferGetBaseAddress(pb) orelse return;
-    const pb_w = CVPixelBufferGetWidth(pb);
-    const pb_h = CVPixelBufferGetHeight(pb);
-    const src_stride = CVPixelBufferGetBytesPerRow(pb);
+    if (frame.pixel_format != kCVPixelFormatType_32BGRA) return;
+    const base = frame.base orelse return;
     s.mu.lock();
     defer s.mu.unlock();
-    if (!wait_pool.liveSample(s.running, s.stream, stream)) return; // a stopped stream's late frame is stale
+    if (mw_sck_stream_matches(s.stream, stream_id) == 0 or !s.running) return;
     if (s.back.len == 0 or s.w == 0 or s.h == 0) return;
-    const w = @min(pb_w, s.w);
-    const h = @min(pb_h, s.h);
-    if (w == 0 or h == 0 or src_stride < w * 4) return;
-    copyRows(s.back, @as(usize, s.w) * 4, base, src_stride, w * 4, h);
+    const w = @min(frame.width, s.w);
+    const h = @min(frame.height, s.h);
+    if (w == 0 or h == 0 or frame.bytes_per_row < w * 4) return;
+    copyRows(s.back, @as(usize, s.w) * 4, base, frame.bytes_per_row, w * 4, h);
     s.seq += 1;
     s.cond.broadcast();
 }
 
-// ------------------------------------------------------------------------------------------------ objc helpers
+// ------------------------------------------------------------------------------------------------ helpers
 
-fn send0(obj: Id, selector: [*:0]const u8) Id {
-    return objc.get(obj, selector);
-}
-
-fn sendU32(obj: Id, selector: [*:0]const u8) u32 {
-    const f: *const fn (Id, Id) callconv(.c) u32 = @ptrCast(&objc.objc_msgSend);
-    return f(obj, objc.sel(selector));
-}
-
-fn arrayCount(a: Id) usize {
-    const f: *const fn (Id, Id) callconv(.c) usize = @ptrCast(&objc.objc_msgSend);
-    return f(a, objc.sel("count"));
-}
-
-fn arrayAt(a: Id, i: usize) Id {
-    const f: *const fn (Id, Id, usize) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    return f(a, objc.sel("objectAtIndex:"), i);
-}
-
-fn handlerObject() Id {
+fn handlerObject() Handle {
     const s = &state;
     s.mu.lock();
     const existing = s.handler;
     s.mu.unlock();
     if (existing != null) return existing;
-    var cls = objc.cls("MoonwakeSCKOutput");
-    if (cls == null) {
-        cls = objc.objc_allocateClassPair(objc.cls("NSObject"), "MoonwakeSCKOutput", 0);
-        if (cls == null) return null;
-        _ = blk.class_addProtocol(cls, blk.objc_getProtocol("SCStreamOutput"));
-        if (blk.class_addMethod(cls, objc.sel("stream:didOutputSampleBuffer:ofType:"), @ptrCast(&onSample), "v@:@^{opaqueCMSampleBuffer=}q") == 0) return null;
-        objc.objc_registerClassPair(cls);
-    }
-    const obj = send0(send0(cls, "alloc"), "init");
-    if (obj == null) return null;
+    const obj = mw_sck_output_create(&onSample, null) orelse return null;
     s.mu.lock();
     if (s.handler == null) {
         s.handler = obj;
@@ -211,7 +153,7 @@ fn handlerObject() Id {
     }
     const kept = s.handler;
     s.mu.unlock();
-    blk.objc_release(obj);
+    mw_sck_release(obj);
     return kept;
 }
 
@@ -222,7 +164,7 @@ fn acquireWaitSlot() ?usize {
     return s.waits.acquire();
 }
 
-fn waitForSlot(idx: usize, timeout_ns: u64) struct { status: WaitResult, content: Id } {
+fn waitForSlot(idx: usize, timeout_ns: u64) struct { status: WaitResult, content: Handle } {
     const s = &state;
     const deadline = sync.now() +| timeout_ns;
     s.mu.lock();
@@ -239,23 +181,13 @@ fn waitForSlot(idx: usize, timeout_ns: u64) struct { status: WaitResult, content
     return .{ .status = if (res.failed) .failed else .ok, .content = res.content };
 }
 
-/// The SCDisplay for `display_id` from freshly fetched shareable content (retained), or a typed failure.
-fn findDisplay(display_id: u32) struct { status: WaitResult, display: Id } {
-    const cls = objc.cls("SCShareableContent") orelse return .{ .status = .failed, .display = null };
+fn findDisplay(display_id: u32) struct { status: WaitResult, display: Handle } {
     const idx = acquireWaitSlot() orelse return .{ .status = .exhausted, .display = null };
-    var b = ContentBlock.init(&onContent, &state.waits.slots[idx]);
-    const f: *const fn (Id, Id, *ContentBlock) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    f(cls, objc.sel("getShareableContentWithCompletionHandler:"), &b);
+    mw_sck_find_display(display_id, &onDisplay, &state.waits.slots[idx]);
     const waited = waitForSlot(idx, 2 * std.time.ns_per_s);
     if (waited.status != .ok) return .{ .status = waited.status, .display = null };
-    const content = waited.content orelse return .{ .status = .failed, .display = null };
-    defer blk.objc_release(content);
-    const displays = send0(content, "displays") orelse return .{ .status = .failed, .display = null };
-    for (0..arrayCount(displays)) |i| {
-        const d = arrayAt(displays, i);
-        if (d != null and sendU32(d, "displayID") == display_id) return .{ .status = .ok, .display = blk.objc_retain(d) };
-    }
-    return .{ .status = .failed, .display = null };
+    if (waited.content == null) return .{ .status = .failed, .display = null };
+    return .{ .status = .ok, .display = waited.content };
 }
 
 // ------------------------------------------------------------------------------------------------ lifecycle
@@ -263,8 +195,6 @@ fn findDisplay(display_id: u32) struct { status: WaitResult, display: Id } {
 /// Starts the stream for `display_id` at `w` x `h` output pixels. Returns false (and disables ScreenCaptureKit for
 /// the process when the failure is permanent) if it cannot.
 pub fn start(display_id: u32, w: u32, h: u32) bool {
-    const pool = objc.objc_autoreleasePoolPush();
-    defer objc.objc_autoreleasePoolPop(pool);
     const s = &state;
     if (w == 0 or h == 0) return false;
     s.mu.lock();
@@ -295,7 +225,7 @@ pub fn start(display_id: u32, w: u32, h: u32) bool {
         s.mu.unlock();
         return false; // never change the output size live
     }
-    if (s.queue == null) s.queue = blk.dispatch_queue_create("moonwake.sck", null) orelse {
+    if (s.queue == null) s.queue = mw_sck_queue_create("moonwake.sck") orelse {
         s.mu.unlock();
         return disable();
     };
@@ -306,43 +236,17 @@ pub fn start(display_id: u32, w: u32, h: u32) bool {
     const disp_res = findDisplay(display_id);
     if (disp_res.status == .timeout or disp_res.status == .exhausted) return false;
     const display = disp_res.display orelse return disable();
-    defer blk.objc_release(display);
+    defer mw_sck_release(display);
 
-    const empty = send0(objc.cls("NSArray"), "array");
-    const init_filter: *const fn (Id, Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const filter = init_filter(send0(objc.cls("SCContentFilter"), "alloc"), objc.sel("initWithDisplay:excludingWindows:"), display, empty) orelse return disable();
-    defer blk.objc_release(filter);
-    const cfg = send0(send0(objc.cls("SCStreamConfiguration"), "alloc"), "init") orelse return disable();
-    defer blk.objc_release(cfg);
-    objc.setUInt(cfg, "setWidth:", w);
-    objc.setUInt(cfg, "setHeight:", h);
-    const set_fmt: *const fn (Id, Id, u32) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    set_fmt(cfg, objc.sel("setPixelFormat:"), kCVPixelFormatType_32BGRA);
-    objc.setBool(cfg, "setShowsCursor:", false);
-    objc.setInt(cfg, "setQueueDepth:", 3);
-    const set_interval: *const fn (Id, Id, CMTime) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    set_interval(cfg, objc.sel("setMinimumFrameInterval:"), .{ .value = 1, .timescale = 30, .flags = kCMTimeFlags_Valid, .epoch = 0 });
-
-    const init_stream: *const fn (Id, Id, Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const stream = init_stream(send0(objc.cls("SCStream"), "alloc"), objc.sel("initWithFilter:configuration:delegate:"), filter, cfg, null) orelse return disable();
-    var err: Id = null;
-    const add: *const fn (Id, Id, Id, isize, ?blk.dispatch_queue_t, *Id) callconv(.c) u8 = @ptrCast(&objc.objc_msgSend);
-    if (add(stream, objc.sel("addStreamOutput:type:sampleHandlerQueue:error:"), handler, SCStreamOutputTypeScreen, queue, &err) == 0) {
-        blk.objc_release(stream);
-        return disable();
-    }
+    const stream = mw_sck_stream_create(display, handler, queue, w, h, 3, 30) orelse return disable();
     const idx = acquireWaitSlot() orelse {
-        blk.objc_release(stream);
+        mw_sck_release(stream);
         return false;
     };
-    var b = ErrorBlock.init(&onStarted, &s.waits.slots[idx]);
-    const start_fn: *const fn (Id, Id, *ErrorBlock) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    start_fn(stream, objc.sel("startCaptureWithCompletionHandler:"), &b);
+    mw_sck_stream_start(stream, &onStarted, &s.waits.slots[idx]);
     const started = waitForSlot(idx, 2 * std.time.ns_per_s);
     if (started.status != .ok) {
-        const stop_fn: *const fn (Id, Id, ?*anyopaque) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-        stop_fn(stream, objc.sel("stopCaptureWithCompletionHandler:"), null);
-        blk.objc_release(stream);
+        mw_sck_stream_stop_and_release(stream);
         if (started.status == .timeout or started.status == .exhausted) return false;
         return disable();
     }
@@ -371,9 +275,7 @@ pub fn stop() void {
     s.cond.broadcast();
     s.mu.unlock();
     if (stream == null) return;
-    const f: *const fn (Id, Id, ?*anyopaque) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    f(stream, objc.sel("stopCaptureWithCompletionHandler:"), null);
-    blk.objc_release(stream);
+    mw_sck_stream_stop_and_release(stream);
 }
 
 pub fn usable() bool {
@@ -416,6 +318,17 @@ pub fn idleFrames() u64 {
 
 // ------------------------------------------------------------------------------------------------ tests
 
+test "Frame matches mw_sck_frame_t ABI layout" {
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Frame));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(Frame));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Frame, "base"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Frame, "width"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Frame, "height"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(Frame, "bytes_per_row"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(Frame, "pixel_format"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(Frame, "status"));
+}
+
 test "copyRows packs a padded source stride into a tight destination" {
     var src: [3 * 12]u8 = undefined;
     for (&src, 0..) |*b, i| b.* = @intCast(i);
@@ -431,11 +344,6 @@ test "frame status values map to SCFrameStatus and unknown values stay represent
     try std.testing.expectEqual(Status.idle, statusOf(1));
     try std.testing.expectEqual(Status.stopped, statusOf(5));
     try std.testing.expectEqual(@as(i64, 42), @backingInt(statusOf(42)));
-}
-
-test "CMTime has the documented 24-byte layout" {
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(CMTime));
-    try std.testing.expectEqual(@as(usize, 12), @offsetOf(CMTime, "flags"));
 }
 
 test {

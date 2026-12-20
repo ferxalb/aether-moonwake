@@ -108,11 +108,10 @@ pub fn focusField() void {
     objc.set(hud.v.win, "makeFirstResponder:", hud.v.field);
 }
 
-const CommandFn = *const fn (Id, Id, Id, Id, Id) callconv(.c) u8;
 const ChangeFn = *const fn (Id, Id, Id) callconv(.c) void;
 
 /// Esc clears typed text first, then stops a cancellable task, or hides the bar. Up and Down recall prompts.
-fn doCommand(_: Id, _: Id, _: Id, text_view: Id, cmd: Id) callconv(.c) u8 {
+fn doCommand(_: Id, text_view: Id, cmd: Id) callconv(.c) u8 {
     if (cmd == objc.sel("cancelOperation:")) {
         var buf: [1024]u8 = undefined;
         if (fieldText(&buf).len > 0) {
@@ -164,8 +163,7 @@ pub fn register() bool {
     for (methods) |m| {
         if (objc.class_addMethod(act_cls, objc.sel(m.name), m.func, "v@:@") == 0) return false;
     }
-    const add_cmd: *const fn (Id, Id, CommandFn, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
-    if (add_cmd(act_cls, objc.sel("control:textView:doCommandBySelector:"), doCommand, "c@:@@:") == 0) return false;
+    if (!objc.mw_class_add_do_command(act_cls, doCommand)) return false;
     const add_change: *const fn (Id, Id, ChangeFn, Z) callconv(.c) u8 = @ptrCast(&objc.class_addMethod);
     if (add_change(act_cls, objc.sel("controlTextDidChange:"), textChanged, "v@:@") == 0) return false;
     objc.objc_registerClassPair(act_cls);

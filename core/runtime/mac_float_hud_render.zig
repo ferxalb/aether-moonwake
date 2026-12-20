@@ -58,19 +58,13 @@ fn glyphImage(m: model.Mode) Id {
 fn crossfade() void {
     if (glass.reduceMotion() or !hud.visible) return;
     const layer = objc.get(hud.v.canvas, "layer") orelse return;
-    const tr = objc.get(objc.cls("CATransition"), "animation") orelse return;
-    objc.set(tr, "setType:", objc.str("fade"));
-    objc.setF64(tr, "setDuration:", glass.fade_s);
-    const add: *const fn (Id, Id, Id, Id) callconv(.c) void = @ptrCast(&objc.objc_msgSend);
-    add(layer, objc.sel("addAnimation:forKey:"), tr, objc.str("mode"));
+    objc.mw_layer_add_fade(layer, glass.fade_s, "mode");
 }
 
 /// A one-time bounce of the check mark on a new success (macOS 14 and later; silent where unavailable).
 fn bounce() void {
     if (glass.reduceMotion() or !hud.visible) return;
-    const eff = objc.cls("NSSymbolBounceEffect") orelse return;
-    if (!glass.respondsTo(eff, "effect") or !glass.respondsTo(hud.v.glyph, "addSymbolEffect:")) return;
-    objc.set(hud.v.glyph, "addSymbolEffect:", objc.get(eff, "effect"));
+    objc.mw_image_view_add_bounce(hud.v.glyph);
 }
 
 pub fn syncSpinner() void {
@@ -145,14 +139,14 @@ fn setPlaceholder(text: []const u8, strong: bool, size: f64) void {
     holder_c.len = cut.len;
     holder_c.valid = true;
     holder_strong = strong;
-    var values = [_]Id{ glass.systemColor(if (strong) "labelColor" else "secondaryLabelColor"), objc.font(size, 0.0) };
-    var keys = [_]Id{ objc.str("NSColor"), objc.str("NSFont") };
-    const dict_fn: *const fn (Id, Id, [*]Id, [*]Id, usize) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const dict = dict_fn(objc.cls("NSDictionary"), objc.sel("dictionaryWithObjects:forKeys:count:"), &values, &keys, values.len);
-    const init_attr: *const fn (Id, Id, Id, Id) callconv(.c) Id = @ptrCast(&objc.objc_msgSend);
-    const attr = init_attr(objc.get(objc.cls("NSAttributedString"), "alloc"), objc.sel("initWithString:attributes:"), objc.strSlice(cut), dict);
+    const attr = objc.mw_attributed_string_create(
+        cut.ptr,
+        cut.len,
+        glass.systemColor(if (strong) "labelColor" else "secondaryLabelColor"),
+        objc.font(size, 0.0),
+        null,
+    ) orelse return;
     objc.set(hud.v.field, "setPlaceholderAttributedString:", attr);
-    _ = objc.get(attr, "autorelease");
 }
 
 /// Applies a new view model. Does nothing when it equals what is already shown.
