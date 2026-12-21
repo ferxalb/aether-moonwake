@@ -53,7 +53,11 @@ jobs:
 
       - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
         run: |
-          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          # Slow mirror: each attempt resumes the partial file; the checksum below decides whether it is accepted.
+          for _ in 1 2 3 4 5; do
+            if curl -sSfL --connect-timeout 15 --max-time 180 -C - "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o zig.tar.xz; then break; fi
+            sleep 5
+          done
           echo "${ZIG_SHA256_MACOS_ARM64}  zig.tar.xz" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
@@ -107,7 +111,11 @@ jobs:
 
       - name: Install Zig ${{ env.ZIG_VERSION }} (checksum pinned)
         run: |
-          curl -sSfL --connect-timeout 15 --max-time 180 --retry 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          # Slow mirror: each attempt resumes the partial file; the checksum below decides whether it is accepted.
+          for _ in 1 2 3 4 5; do
+            if curl -sSfL --connect-timeout 15 --max-time 180 -C - "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz; then break; fi
+            sleep 5
+          done
           echo "${ZIG_SHA256_LINUX_X86_64}  zig.tar.xz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/zig" && tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1 && rm zig.tar.xz
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
