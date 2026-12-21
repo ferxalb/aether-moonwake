@@ -149,7 +149,8 @@ pub fn str(raw: []const u8, out: []u8) ?[]const u8 {
     return jstr.unescape(inner, out, &trunc);
 }
 
-/// Unescapes a raw JSON string into `out`, returning null if `raw` is not a string or exceeds `out.len`.
+/// Unescapes a raw JSON string into `out`, returning null if `raw` is not a string, has a malformed
+/// escape or exceeds `out.len`.
 /// Returns the inner slice directly when there is nothing to unescape and it fits `out.len`.
 pub fn strExact(raw: []const u8, out: []u8) ?[]const u8 {
     if (!isString(raw)) return null;

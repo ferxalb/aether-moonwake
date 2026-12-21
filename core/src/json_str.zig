@@ -17,6 +17,14 @@ pub fn trimUtf8Tail(buf: []const u8) usize {
     return if (k + 1 < need) lead_pos else buf.len;
 }
 
+/// Four hex digits exactly (`parseInt` alone also takes a sign or underscores).
+fn hex4(s: []const u8) ?u16 {
+    for (s) |c| if (!std.ascii.isHex(c)) return null;
+    return std.fmt.parseInt(u16, s, 16) catch null;
+}
+
+/// Decodes the inside of a JSON string into `out`. `truncated` is set when the result is only a prefix: `out` is full
+/// or an escape is malformed.
 pub fn unescape(inner: []const u8, out: []u8, truncated: *bool) []const u8 {
     var o: usize = 0;
     var i: usize = 0;
@@ -34,7 +42,10 @@ pub fn unescape(inner: []const u8, out: []u8, truncated: *bool) []const u8 {
             i += 1;
             continue;
         }
-        if (i + 1 >= inner.len) break;
+        if (i + 1 >= inner.len) {
+            truncated.* = true;
+            break;
+        }
         const e = inner[i + 1];
         i += 2;
         var cp: u21 = switch (e) {
@@ -47,11 +58,13 @@ pub fn unescape(inner: []const u8, out: []u8, truncated: *bool) []const u8 {
             '\\' => '\\',
             '"' => '"',
             'u' => blk: {
-                if (i + 4 > inner.len) break;
-                const hi = std.fmt.parseInt(u16, inner[i .. i + 4], 16) catch break;
+                const hi = (if (i + 4 <= inner.len) hex4(inner[i .. i + 4]) else null) orelse {
+                    truncated.* = true;
+                    break;
+                };
                 i += 4;
                 if (hi >= 0xD800 and hi < 0xDC00 and i + 6 <= inner.len and inner[i] == '\\' and inner[i + 1] == 'u') {
-                    const lo = std.fmt.parseInt(u16, inner[i + 2 .. i + 6], 16) catch break :blk 0xFFFD;
+                    const lo = hex4(inner[i + 2 .. i + 6]) orelse break :blk 0xFFFD;
                     if (lo >= 0xDC00 and lo < 0xE000) {
                         i += 6;
                         break :blk @intCast(0x10000 + ((@as(u32, hi) - 0xD800) << 10) + (lo - 0xDC00));

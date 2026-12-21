@@ -12,7 +12,6 @@ const c = std.c;
 extern "c" fn getpeereid(fd: c.fd_t, uid: *c.uid_t, gid: *c.gid_t) c_int;
 extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: c.mode_t) c_int;
-extern "c" fn lstat(path: [*:0]const u8, buf: *c.Stat) c_int;
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
 
 fn isPrivateOwnedDir(path: [*:0]const u8) bool {
@@ -24,7 +23,8 @@ fn isPrivateOwnedDir(path: [*:0]const u8) bool {
         return (stx.mode & linux.S.IFMT) == linux.S.IFDIR and stx.uid == c.getuid() and (stx.mode & 0o077) == 0;
     }
     var st: c.Stat = undefined;
-    if (lstat(path, &st) != 0) return false;
+    // std binds fstatat to the 64-bit inode symbol that c.Stat describes on x86_64 macOS; a plain lstat extern does not.
+    if (c.fstatat(c.AT.FDCWD, path, &st, c.AT.SYMLINK_NOFOLLOW) != 0) return false;
     return (st.mode & c.S.IFMT) == c.S.IFDIR and st.uid == c.getuid() and (st.mode & 0o077) == 0;
 }
 
