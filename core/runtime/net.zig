@@ -199,7 +199,7 @@ pub const WebSocket = struct {
         if (!w.open) return;
         // Best-effort close frame; the socket is torn down regardless.
         var payload = [_]u8{ 0x03, 0xE8 };
-        w.sendFrame(moonwake.ws.Opcode.close, &payload) catch {};
+        w.sendFrame(moonwake.ws.Opcode.close, &payload) catch return; // a failed send already aborted
         w.abort();
     }
 

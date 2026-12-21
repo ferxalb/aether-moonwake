@@ -140,6 +140,7 @@ pub fn commitProposals(a: *Agent) void {
                                 rem = rem[cut..];
                             }
                         },
+                        .keypress => exact_need += @intFromBool(keypressRuns(a.batch.text(act))),
                         else => exact_need += 1,
                     }
                 }
@@ -164,6 +165,16 @@ pub fn commitProposals(a: *Agent) void {
         }
     }
     a.maybeBatchDone();
+}
+
+/// A single literal character that the key table does not name: typed as text.
+fn isLiteralKey(spec: []const u8) bool {
+    return spec.len > 0 and spec.len <= 4 and std.mem.findScalar(u8, spec, '+') == null and (std.unicode.utf8CountCodepoints(spec) catch 0) == 1;
+}
+
+/// True when `executeBatch` turns this keypress into a proposal; unsupported keys are skipped with a note.
+fn keypressRuns(spec: []const u8) bool {
+    return keys.parse(spec) != null or isLiteralKey(spec);
 }
 
 pub fn executeBatch(a: *Agent) void {
@@ -203,7 +214,7 @@ pub fn executeBatch(a: *Agent) void {
                 if (keys.parse(spec)) |ks| {
                     p.kind = abi.ActionKind.key;
                     p.arg = ks;
-                } else if (spec.len > 0 and spec.len <= 4 and std.mem.findScalar(u8, spec, '+') == null and (std.unicode.utf8CountCodepoints(spec) catch 0) == 1) {
+                } else if (isLiteralKey(spec)) {
                     p.kind = abi.ActionKind.type_text; // a single literal character key the table does not name
                     p.text = .{ .ptr = spec.ptr, .len = @intCast(spec.len) };
                 } else {
@@ -252,7 +263,7 @@ fn callText(a: *const Agent, buf: []u8, index: u8) []const u8 {
     const name = actionName(&a.batch, index);
     return (switch (act.kind) {
         .click, .double_click, .move, .scroll, .drag => std.fmt.bufPrint(buf, "{s}@{d},{d}", .{ name, act.x, act.y }),
-        .type_text => std.fmt.bufPrint(buf, "type {d} chars", .{a.batch.text(act).len}),
+        .type_text => std.fmt.bufPrint(buf, "type {d} bytes", .{a.batch.text(act).len}),
         .keypress => std.fmt.bufPrint(buf, "keypress", .{}),
         else => std.fmt.bufPrint(buf, "{s}", .{name}),
     }) catch name;
@@ -350,7 +361,7 @@ pub fn summarizeBatch(a: *Agent) void {
         const act = &a.batch.actions[i];
         switch (act.kind) {
             .click, .double_click, .move, .scroll, .drag => w.print("@{d},{d}", .{ act.x, act.y }),
-            .type_text => w.print(" {d} chars", .{a.batch.text(act).len}),
+            .type_text => w.print(" {d} bytes", .{a.batch.text(act).len}),
             .keypress => {
                 w.raw(" ");
                 w.raw(a.batch.text(act));

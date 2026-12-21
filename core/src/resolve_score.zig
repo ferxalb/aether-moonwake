@@ -155,6 +155,10 @@ pub fn resolveAnchor(d: *Desk, a: *const Anchor, now: u64, frame: ?vision.Frame)
     var best_ev: u16 = 0;
     var second: u16 = 0;
     var second_slot: u32 = 0;
+    // Incremental updates leave the band index invalid: rebuild once here, not a full node scan per candidate.
+    for (d.wins, 0..) |*w, wi| {
+        if (w.live and !w.spatial_valid and windowAllowed(d, a, @intCast(wi))) d.rebuildSpatial(@intCast(wi));
+    }
     for (d.nodes, 0..) |*n, i| {
         if (!d.store.live[i] or n.win == desk_mod.no_win) continue;
         if (!windowAllowed(d, a, n.win)) continue;

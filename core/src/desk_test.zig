@@ -241,3 +241,50 @@ test "observe.plan handles max_crops == 0 without underflow" {
     const p = observe.plan(d, .{ .goal = .changed, .since_seq = 0, .since_dmg = 0, .max_crops = 0 });
     try std.testing.expectEqual(@as(u8, 0), p.n_rects);
 }
+
+test "incremental updates invalidate the spatial index and resolveAnchor rebuilds it once" {
+    const resolve = @import("resolve.zig");
+    var td = try TestDesk.init(.{ .display_w = 800, .display_h = 600, .tile_px = 32, .max_windows = 8, .max_nodes = 32 });
+    defer td.deinit();
+    const d = td.d;
+    const w = d.updateWindow(0, .{ .window_id = 1, .pid = 1, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 400, .h = 300 } }, "W", "app").?;
+    d.beginSnapshot(w);
+    _ = d.upsert(1, w, testUp(1, 0, 5, abi.AxFlag.enabled, .{ .x = 10, .y = 10, .w = 60, .h = 30 }, "Name", ""));
+    _ = d.upsert(1, w, testUp(2, 0, 2, abi.AxFlag.enabled, .{ .x = 100, .y = 10, .w = 60, .h = 30 }, "Ok", ""));
+    d.endSnapshot(1, w);
+    const anchor = resolve.makeAnchor(d, d.store.find(2).?, null).?;
+
+    try std.testing.expect(d.upsertIncremental(2, w, testUp(3, 0, 2, abi.AxFlag.enabled, .{ .x = 200, .y = 10, .w = 60, .h = 30 }, "Cancel", "")));
+    try std.testing.expect(!d.wins[w].spatial_valid);
+    var r = resolve.resolveAnchor(d, &anchor, 3, null);
+    try std.testing.expect(d.wins[w].spatial_valid);
+    try std.testing.expectEqual(d.store.find(2).?, r.slot);
+
+    try std.testing.expect(d.removeIncremental(4, 3));
+    try std.testing.expect(!d.wins[w].spatial_valid);
+    r = resolve.resolveAnchor(d, &anchor, 5, null);
+    try std.testing.expect(d.wins[w].spatial_valid);
+    try std.testing.expectEqual(d.store.find(2).?, r.slot);
+}
+
+test "observe.plan clips crops to the display so far-apart frames keep all visible damage" {
+    const observe = @import("observe.zig");
+    var td = try TestDesk.init(.{ .display_w = 800, .display_h = 600, .tile_px = 32, .max_windows = 8, .max_nodes = 32 });
+    defer td.deinit();
+    const d = td.d;
+    const w = d.updateWindow(0, .{ .window_id = 1, .pid = 1, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 800, .h = 600 } }, "W", "app").?;
+    d.beginSnapshot(w);
+    // Their unclipped union is wider than an i32 can hold and used to end left of the display's right edge.
+    const far = 2_000_000_000;
+    _ = d.upsert(1, w, testUp(1, 0, 2, abi.AxFlag.enabled, .{ .x = -far, .y = 10, .w = far + 40, .h = 30 }, "Left", ""));
+    _ = d.upsert(1, w, testUp(2, 0, 2, abi.AxFlag.enabled, .{ .x = 30, .y = 10, .w = far, .h = 30 }, "Right", ""));
+    _ = d.upsert(1, w, testUp(3, 0, 2, abi.AxFlag.enabled, .{ .x = 900, .y = 10, .w = 40, .h = 30 }, "Hidden", ""));
+    d.endSnapshot(1, w);
+    const base = d.seq;
+    const base_dmg = d.dmg_ctr;
+    d.damageRects(5_000_000, &.{.{ .x = 0, .y = 10, .w = 800, .h = 30 }});
+    const p = observe.plan(d, .{ .goal = .changed, .since_seq = base, .since_dmg = base_dmg });
+    try std.testing.expectEqual(observe.Level.crops, p.level);
+    try std.testing.expectEqual(@as(u8, 1), p.n_rects);
+    try std.testing.expectEqual(abi.Rect{ .x = 0, .y = 10, .w = 800, .h = 30 }, p.rects[0]);
+}

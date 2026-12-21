@@ -132,3 +132,19 @@ test "decode rejects malformed safety checks, bad keys, truncated payloads, and 
     _ = decodeResponsesEvent("{\"type\":\"response.steer.failed\"}", &s);
     try testing.expectEqual(@as(usize, 0), s.steer_id_len);
 }
+
+test "hundreds of rejected actions saturate n_invalid instead of overflowing" {
+    var buf: [16 * 1024]u8 = undefined;
+    var w = json.Writer.init(&buf);
+    w.raw("{\"type\":\"computer_call\",\"call_id\":\"c\",\"actions\":[");
+    for (0..512) |i| {
+        if (i > 0) w.raw(",");
+        w.raw(if (i % 2 == 0) "{\"type\":\"teleport\"}" else "{\"type\":\"click\"}");
+    }
+    w.raw("],\"pending_safety_checks\":[{},{}]}");
+    try testing.expect(w.ok());
+    var s: provider.Scratch = .{};
+    @import("openai_decode.zig").decodeComputerCall(w.slice(), &s.batch);
+    try testing.expectEqual(@as(u8, 255), s.batch.n_invalid);
+    try testing.expectEqual(@as(u8, 0), s.batch.n);
+}

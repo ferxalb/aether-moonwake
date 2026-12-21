@@ -366,3 +366,29 @@ test "agent: invalid UTF-8 type_text terminates, summarizeBatch redacts text, an
     a.executeBatch();
     try testing.expectEqual(@as(u8, 0), a.n_exec);
 }
+
+test "agent: the exact proposal count skips unsupported keypresses; typed text is labelled in bytes" {
+    // 2560 bytes of text take 10 of the 20 proposal slots and leave 15 keypresses: 10 supported ones still fit.
+    for ([_]struct { supported: usize, want_exec: u8 }{ .{ .supported = 10, .want_exec = 20 }, .{ .supported = 11, .want_exec = 0 } }) |case| {
+        var a: Agent = .{};
+        a.start(0, 1, "goal");
+        _ = try expectCmd(&a, .capture);
+        a.have_batch = true;
+        a.batch = .{ .n = provider.max_actions };
+        provider.copyId(&a.batch.call_id, &a.batch.call_id_len, "call_k");
+        const text: [2560]u8 = @splat('x');
+        const t = a.batch.store(&text).?;
+        a.batch.actions[0] = .{ .kind = .type_text, .text_off = t[0], .text_len = t[1] };
+        for (a.batch.actions[1..], 0..) |*act, i| {
+            const k = a.batch.store(if (i < case.supported) "Enter" else "F13").?;
+            act.* = .{ .kind = .keypress, .text_off = k[0], .text_len = k[1] };
+        }
+        a.commitProposals();
+        try testing.expectEqual(case.want_exec, a.n_exec);
+        var labelled = false;
+        while (a.nextCmd()) |c| if (c == .note and std.mem.indexOf(u8, c.note.text, "2560 bytes") != null) {
+            labelled = true;
+        };
+        try testing.expect(labelled);
+    }
+}

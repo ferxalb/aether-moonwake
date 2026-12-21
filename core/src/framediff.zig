@@ -114,16 +114,19 @@ pub fn regionChange(a: []const u8, b: []const u8, stride: u32, r: Rect) u32 {
     if (r.w <= 0 or r.h <= 0 or stride == 0) return 0;
     const stride_u: usize = stride;
     const frame_len = @min(a.len, b.len);
-    const max_h: i64 = @intCast(frame_len / stride_u);
     const max_w: i64 = @intCast(stride_u / 4);
     const cx0 = std.math.clamp(@as(i64, r.x), 0, max_w);
-    const cy0 = std.math.clamp(@as(i64, r.y), 0, max_h);
     const cx1 = std.math.clamp(@as(i64, r.x) + r.w, 0, max_w);
+    if (cx1 <= cx0) return 0;
+    // Rows that hold every requested byte: the last row may lack its stride padding (as in vision.Frame.valid).
+    const row_end: usize = @intCast(cx1 * 4);
+    const max_h: i64 = if (frame_len < row_end) 0 else @intCast((frame_len - row_end) / stride_u + 1);
+    const cy0 = std.math.clamp(@as(i64, r.y), 0, max_h);
     const cy1 = std.math.clamp(@as(i64, r.y) + r.h, 0, max_h);
-    if (cx1 <= cx0 or cy1 <= cy0) return 0;
+    if (cy1 <= cy0) return 0;
     var sum: u64 = 0;
     const x0: usize = @intCast(cx0 * 4);
-    const x1: usize = @intCast(cx1 * 4);
+    const x1 = row_end;
     var y: usize = @intCast(cy0);
     const y_end: usize = @intCast(cy1);
     const V = @Vector(32, u8);
@@ -180,4 +183,16 @@ test "framediff handles zero tile, empty output slice, and out-of-bounds rects" 
     try std.testing.expectEqual(@as(u32, 255), regionChange(&a, &b, 64, .{ .x = -10, .y = -10, .w = 100, .h = 100 }));
     try std.testing.expectEqual(@as(u32, 0), regionChange(&a, &b, 64, .{ .x = 1_500_000_000, .y = 0, .w = 1_500_000_000, .h = 10 }));
     try std.testing.expectEqual(@as(u32, 0), regionChange(&a, &b, 0, .{ .x = 0, .y = 0, .w = 1, .h = 1 }));
+}
+
+test "regionChange keeps a final row without stride padding and skips rows with missing pixels" {
+    // 4 px wide, 24-byte stride, 2 rows; the last row ends after its 16 pixel bytes.
+    const a: [24 + 16]u8 = @splat(0);
+    var b = a;
+    @memset(b[24..], 80);
+    const last: Rect = .{ .x = 0, .y = 1, .w = 4, .h = 1 };
+    try std.testing.expectEqual(@as(u32, 80), regionChange(&a, &b, 24, last));
+    try std.testing.expectEqual(@as(u32, 40), regionChange(&a, &b, 24, .{ .x = 0, .y = 0, .w = 4, .h = 2 }));
+    try std.testing.expectEqual(@as(u32, 0), regionChange(a[0..39], b[0..39], 24, last));
+    try std.testing.expectEqual(@as(u32, 0), regionChange(a[0..8], b[0..8], 24, .{ .x = 0, .y = 0, .w = 4, .h = 1 }));
 }

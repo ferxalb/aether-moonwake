@@ -45,7 +45,7 @@ put 644 lib/libmoonwake.a "$PREFIX/lib/libmoonwake.a"
 put 644 lib/libmoonwake_core.a "$PREFIX/lib/libmoonwake_core.a"
 put 644 include/moonwake.h "$PREFIX/include/moonwake.h"
 put 644 include/moonwake_core.h "$PREFIX/include/moonwake_core.h"
-awk -v p="$PREFIX" '{ while ((i = index($0, "@PREFIX@")) > 0) $0 = substr($0, 1, i - 1) p substr($0, i + 8); print }' "$SRC/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc"
+PC_PREFIX="$PREFIX" awk '{ rest = $0; line = ""; while ((i = index(rest, "@PREFIX@")) > 0) { line = line substr(rest, 1, i - 1) ENVIRON["PC_PREFIX"]; rest = substr(rest, i + 8) } print line rest }' "$SRC/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc"
 chmod 644 "$PREFIX/lib/pkgconfig/moonwake.pc"
 printf '%s\n' "$PREFIX/lib/pkgconfig/moonwake.pc" >> "$TMP_MANIFEST"
 

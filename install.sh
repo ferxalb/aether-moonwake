@@ -313,7 +313,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         if [ -f "$src/$f" ]; then put 644 "$f" "$PREFIX/$f"; fi
     done
     if [ -f "$src/lib/pkgconfig/moonwake.pc.in" ]; then
-        awk -v p="$PREFIX" '{ while ((i = index($0, "@PREFIX@")) > 0) $0 = substr($0, 1, i - 1) p substr($0, i + 8); print }' "$src/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
+        PC_PREFIX="$PREFIX" awk '{ rest = $0; line = ""; while ((i = index(rest, "@PREFIX@")) > 0) { line = line substr(rest, 1, i - 1) ENVIRON["PC_PREFIX"]; rest = substr(rest, i + 8) } print line rest }' "$src/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
         chmod 644 "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
         mv -f "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$" "$PREFIX/lib/pkgconfig/moonwake.pc"
         printf '%s\n' "$PREFIX/lib/pkgconfig/moonwake.pc" >> "$tmp_manifest"
@@ -335,7 +335,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
     fi
 
     q_self=$(printf '%s' "$INSTALLED_SELF" | sed "s/'/'\\\\''/g")
-    q_pref=$(printf '%s' "$PREFIX" | sed "s/'/'\\\\''/g")
+    q_pref=$(printf '%sx' "$PREFIX" | sed "s/'/'\\\\''/g"); q_pref="${q_pref%x}" # the x keeps trailing newlines
     printf "#!/bin/sh\nset -eu\nexec '%s' --prefix '%s' --update \"\$@\"\n" "$q_self" "$q_pref" \
         > "$PREFIX/bin/moonwake-update.tmp.$$"
     chmod 755 "$PREFIX/bin/moonwake-update.tmp.$$" && mv -f "$PREFIX/bin/moonwake-update.tmp.$$" "$PREFIX/bin/moonwake-update"

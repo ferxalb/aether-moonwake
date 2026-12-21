@@ -443,7 +443,7 @@ pub const Runtime = struct {
 
 test {
     // Run every module's tests and analyze every declaration, including ones the current target never calls.
-    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig"), @import("tests_stdio.zig") }) |m| {
+    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig"), @import("tests_stdio.zig"), @import("service.zig") }) |m| {
         std.testing.refAllDecls(m);
     }
 }

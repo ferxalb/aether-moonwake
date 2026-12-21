@@ -280,11 +280,11 @@ pub fn joinKeys(b: *provider.Batch, arr: ?[]const u8) ?[2]u16 {
 
 pub fn addAction(b: *provider.Batch, a: []const u8) void {
     if (b.n == provider.max_actions) {
-        b.n_invalid += 1;
+        b.n_invalid +|= 1;
         return;
     }
     const ty = json.rawStr(a, "type") orelse {
-        b.n_invalid += 1;
+        b.n_invalid +|= 1;
         return;
     };
     var act: provider.Action = .{ .kind = .wait };
@@ -302,7 +302,7 @@ pub fn addAction(b: *provider.Batch, a: []const u8) void {
         found = true;
     };
     if (!found) {
-        b.n_invalid += 1;
+        b.n_invalid +|= 1;
         return;
     }
     switch (act.kind) {
@@ -360,7 +360,7 @@ pub fn addAction(b: *provider.Batch, a: []const u8) void {
 }
 
 pub fn invalid(b: *provider.Batch) void {
-    b.n_invalid += 1;
+    b.n_invalid +|= 1;
 }
 
 /// Decodes one Realtime transcription-session server event.

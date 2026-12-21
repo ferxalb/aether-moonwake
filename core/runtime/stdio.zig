@@ -49,7 +49,6 @@ fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
     }
     var off: usize = 0;
     var staged: usize = 0;
-    var eagain_spins: u8 = 0;
     while (off < data.len or staged > 0) {
         if (!waitWritable(fd, deadline_ns)) return false;
         if (staged == 0) {
@@ -62,17 +61,17 @@ fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
         const sn = splice(p[0], null, fd, null, staged, splice_f_nonblock);
         if (sn > 0) {
             staged -= @intCast(sn);
-            eagain_spins = 0;
             continue;
         }
         if (sn < 0) {
             const err = std.c._errno().*;
             if (err == @backingInt(c.E.INTR)) continue;
             if (err == @backingInt(c.E.AGAIN)) {
-                eagain_spins += 1;
-                if (eagain_spins < 8) continue;
+                // Another writer took the space: retry until the deadline or stop flag. A plain write could block here.
+                sync.sleepNs(std.time.ns_per_ms);
+                continue;
             }
-            if (err == @backingInt(c.E.INVAL) or err == @backingInt(c.E.AGAIN)) {
+            if (err == @backingInt(c.E.INVAL)) {
                 // Drain staged bytes completely and fall back to small writes for descriptors that reject splice.
                 var tmp: [4096]u8 = undefined;
                 var got: usize = 0;

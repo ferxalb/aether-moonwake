@@ -32,7 +32,7 @@ Without an API key (`OPENAI_API_KEY`, or the Keychain on macOS), AETHER Moonwake
 Nothing from the screen, accessibility tree, microphone or typed text is written to disk by default.
 
 - **Procedures** (`desk proc record/stop`) are kept in memory. They are written to disk only when you run `desk proc save <path>`, and only to the path you give. Procedures store structural anchors (role, relative position and, for persistable roles, labels) and parameter *names*. Typed text is never stored, including the example value given while recording. Secure fields are never recorded. Imported procedures stay untrusted until a verified run.
-- **Local service socket.** `moonwake serve` and `moonwake call` use `$TMPDIR/moonwake-<uid>.sock`, which has mode 0600 and is removed on exit.
+- **Local service socket.** `moonwake serve` and `moonwake call` use `$TMPDIR/moonwake-<uid>/service.sock` when `TMPDIR` is set, otherwise `$XDG_RUNTIME_DIR/moonwake-<uid>.sock` (or a private folder in `/tmp`). The folder is accessible only to you, and the socket has mode 0600 and is removed on exit.
 - **API key.** On Linux the key is read only from the `OPENAI_API_KEY` environment variable and never stored. On macOS, `moonwake key set` stores it in the Keychain.
 - AETHER Moonwake writes no logs, telemetry or crash reports.
 

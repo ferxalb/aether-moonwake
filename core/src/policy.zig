@@ -60,7 +60,8 @@ pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
     return eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
-/// Union of the categories of every lexicon phrase that occurs in `text` as consecutive whole words.
+/// Union of the categories of every lexicon phrase that occurs in `text` as consecutive whole words, reading
+/// zero-width characters both as nothing and as separators.
 pub fn textCats(text: []const u8) u32 {
     // Ring of the words before the current one, enough to complete a max_phrase-word entry.
     const back = lexicon.max_phrase - 1;
@@ -68,19 +69,23 @@ pub fn textCats(text: []const u8) u32 {
     var n_prev: usize = 0;
     var cats: u32 = 0;
     var words = fold.Words.init(text);
-    while (words.next()) |w| {
-        if (!w.long) {
-            for (lexicon.candidates(w.slice())) |*e| {
-                if (cats & e.cat != 0) continue; // already known
-                if (!std.mem.eql(u8, e.last(), w.slice())) continue;
-                if (phraseEndsWith(e, prev[0..@min(n_prev, back)], n_prev)) cats |= e.cat;
+    while (true) {
+        while (words.next()) |w| {
+            if (!w.long) {
+                for (lexicon.candidates(w.slice())) |*e| {
+                    if (cats & e.cat != 0) continue; // already known
+                    if (!std.mem.eql(u8, e.last(), w.slice())) continue;
+                    if (phraseEndsWith(e, prev[0..@min(n_prev, back)], n_prev)) cats |= e.cat;
+                }
             }
+            // shift the ring: prev[0] is the word immediately before the next one
+            var i: usize = back - 1;
+            while (i > 0) : (i -= 1) prev[i] = prev[i - 1];
+            prev[0] = w.*;
+            n_prev += 1;
         }
-        // shift the ring: prev[0] is the word immediately before the next one
-        var i: usize = back - 1;
-        while (i > 0) : (i -= 1) prev[i] = prev[i - 1];
-        prev[0] = w.*;
-        n_prev += 1;
+        if (!words.splitPass()) break;
+        n_prev = 0; // phrases never span the two passes
     }
     return cats;
 }

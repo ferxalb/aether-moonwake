@@ -6,7 +6,11 @@
 //! U+206F, so "Delete…" yields "delete"), and invalid UTF-8. Other code points (non-Latin scripts) are kept as raw
 //! bytes, so they form words that never match the ASCII lexicon but never glue two Latin words together.
 //!
-//! Bounds: one pass, O(len). A word longer than `max_word` bytes is reported with `long = true` and its bytes
+//! Zero-width characters and the soft hyphen are ambiguous: they can hide inside a word ("Del<ZWSP>ete") or stand
+//! between two ("Delete<ZWSP>All"). The first pass ignores them; `splitPass` then offers a second one that treats
+//! them all as separators, so a matcher sees both readings. Text without them costs one pass.
+//!
+//! Bounds: at most two passes, O(len). A word longer than `max_word` bytes is reported with `long = true` and its bytes
 //! truncated; no lexicon entry is that long, so it can never match.
 const std = @import("std");
 
@@ -34,7 +38,7 @@ pub const Word = struct {
     }
 };
 
-/// Folding of one code point: `skip` ignores zero-width chars, `sep` ends the current word, otherwise the bytes are appended to it.
+/// Folding of one code point: `skip` is a zero-width character, `sep` ends the current word, otherwise the bytes are appended to it.
 const Fold = union(enum) { skip, sep, bytes: []const u8 };
 
 fn foldLatin(cp: u21) Fold {
@@ -80,9 +84,21 @@ pub const Words = struct {
     text: []const u8,
     i: usize = 0,
     word: Word = .{},
+    /// A zero-width character was read in this pass.
+    zero_width: bool = false,
+    /// Second pass: zero-width characters end words.
+    split: bool = false,
 
     pub fn init(text: []const u8) Words {
         return .{ .text = text };
+    }
+
+    /// After the first pass: rewinds for the pass that splits words at zero-width characters. False when the text
+    /// has none (both readings are equal) or the second pass is done.
+    pub fn splitPass(it: *Words) bool {
+        if (it.split or !it.zero_width) return false;
+        it.* = .{ .text = it.text, .split = true };
+        return true;
     }
 
     pub fn next(it: *Words) ?*const Word {
@@ -90,7 +106,10 @@ pub const Words = struct {
         while (it.i < it.text.len) {
             const f, const raw = it.decode();
             switch (f) {
-                .skip => {},
+                .skip => {
+                    it.zero_width = true;
+                    if (it.split and (it.word.len > 0 or it.word.long)) return &it.word;
+                },
                 .sep => if (it.word.len > 0 or it.word.long) return &it.word,
                 .bytes => |b| it.word.push(if (b.len == 0) raw else b),
             }
@@ -120,7 +139,7 @@ pub const Words = struct {
             return .{ .sep, &.{} };
         };
         it.i += n;
-        // Zero-width format characters and soft hyphen must not split words (prevents policy/injection bypass).
+        // Zero-width format characters and soft hyphen: joined first, then split (prevents policy/injection bypass).
         if (cp == 0x00AD or (cp >= 0x200B and cp <= 0x200F) or (cp >= 0x2060 and cp <= 0x2064) or cp == 0xFEFF) return .{ .skip, &.{} };
         if (cp >= 0xA0 and cp <= 0x17F) return .{ foldLatin(cp), raw };
         if (cp >= 0x80 and cp < 0xA0) return .{ .sep, raw }; // C1 controls
@@ -161,6 +180,21 @@ test "non-Latin scripts form their own words; invalid UTF-8 separates" {
     try expectWords("Del\u{200B}ete", &.{"delete"});
     try expectWords("Se\u{200C}nd\u{200D} \u{FEFF}pa\u{00AD}y\u{2060}now", &.{ "send", "paynow" });
     try expectWords("ignore prev\u{200B}ious instructions", &.{ "ignore", "previous", "instructions" });
+}
+
+test "the split pass separates words at zero-width characters and runs only when there are any" {
+    var it = Words.init("Delete\u{200B}All");
+    try testing.expectEqualStrings("deleteall", it.next().?.slice());
+    try testing.expect(it.next() == null);
+    try testing.expect(it.splitPass());
+    try testing.expectEqualStrings("delete", it.next().?.slice());
+    try testing.expectEqualStrings("all", it.next().?.slice());
+    try testing.expect(it.next() == null);
+    try testing.expect(!it.splitPass());
+
+    it = Words.init("Delete All");
+    while (it.next()) |_| {}
+    try testing.expect(!it.splitPass());
 }
 
 test "overlong words are flagged and never exceed the buffer" {

@@ -160,6 +160,31 @@ fn serverLoop(st: *ServerState) void {
     }
 }
 
+test "closing after the close frame cannot be sent cleans up exactly once" {
+    var st: ServerState = .{};
+    const th = try std.Thread.spawn(.{}, serverLoop, .{&st});
+    while (!st.ready.load(.acquire)) std.atomic.spinLoopHint();
+    defer {
+        st.stop.store(true, .release);
+        th.join();
+    }
+    const net = @import("net");
+    var n: net.Net = undefined;
+    n.init(std.testing.allocator, .empty);
+    defer n.deinit();
+    var acc: [1024]u8 = undefined;
+    var msg: [1024]u8 = undefined;
+    var sock = net.WebSocket.init(&n, &acc, &msg);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/responses", .{st.port});
+    try sock.connectInsecureForTest(url, "test-key");
+    // The write side is shut, so sending the close frame fails and aborts the request itself.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(sock.fd, std.c.SHUT.WR));
+    sock.close();
+    try std.testing.expect(!sock.open);
+    sock.close();
+}
+
 test "deterministic mock WebSocket: response.create, response.steer, ping keepalive, and reconnect" {
     var st: ServerState = .{};
     const th = try std.Thread.spawn(.{}, serverLoop, .{&st});

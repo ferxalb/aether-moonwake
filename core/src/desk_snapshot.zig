@@ -187,7 +187,7 @@ pub fn upsertIncremental(d: *Desk, now: u64, slot: u16, u: abi.AxUpsert) bool {
     if (in_scroll) n.nflags |= NodeFlag.in_scroll else n.nflags &= ~NodeFlag.in_scroll;
     w.ax_ver = d.seq;
     w.ax_ns = now;
-    w.spatial_valid = false; // rebuilt lazily instead of O(M*N) on event bursts
+    w.spatial_valid = false; // rebuilt once by the next resolveAnchor instead of O(M*N) on event bursts
     return true;
 }
 

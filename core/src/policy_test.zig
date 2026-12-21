@@ -110,3 +110,11 @@ test "arbitrary bytes classify without failing" {
         try testing.expectEqual(c, cats(buf[0..n])); // deterministic
     }
 }
+
+test "zero-width characters neither hide a word nor its boundaries" {
+    try expectCat("Del\u{200B}ete", Cat.destroy);
+    try expectCat("Delete\u{200B}All", Cat.destroy);
+    try expectCat("Sign\u{2060}Out", Cat.account);
+    try expectCat("Pay\u{00AD}now", Cat.pay);
+    try expectCat("Note\u{200B}book", 0);
+}

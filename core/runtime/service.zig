@@ -34,17 +34,20 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
 }
 
 pub fn socketPath(buf: []u8) ?[:0]const u8 {
-    if (envNonEmpty("XDG_RUNTIME_DIR")) |xdg| {
-        var db: [224]u8 = undefined;
-        const trimmed = std.mem.trimEnd(u8, xdg, "/");
-        if (bufPrintZ(&db, "{s}", .{trimmed})) |dir_z| {
-            if (isPrivateOwnedDir(dir_z.ptr)) {
-                return bufPrintZ(buf, "{s}/moonwake-{d}.sock", .{ trimmed, c.getuid() });
-            }
+    return socketPathIn(buf, envNonEmpty("TMPDIR"), envNonEmpty("XDG_RUNTIME_DIR"));
+}
+
+/// An explicit TMPDIR is an isolated service namespace: it wins over the session's XDG_RUNTIME_DIR and never falls
+/// back to it, so a caller with a private TMPDIR cannot reach the user's running service.
+fn socketPathIn(buf: []u8, tmpdir: ?[]const u8, xdg_runtime_dir: ?[]const u8) ?[:0]const u8 {
+    if (tmpdir == null and xdg_runtime_dir != null) {
+        var xb: [224]u8 = undefined;
+        const xdg = std.mem.trimEnd(u8, xdg_runtime_dir.?, "/");
+        if (bufPrintZ(&xb, "{s}", .{xdg})) |dir_z| {
+            if (isPrivateOwnedDir(dir_z.ptr)) return bufPrintZ(buf, "{s}/moonwake-{d}.sock", .{ xdg, c.getuid() });
         }
     }
-    const base = if (envNonEmpty("TMPDIR")) |t| t else "/tmp";
-    const trimmed = std.mem.trimEnd(u8, base, "/");
+    const trimmed = std.mem.trimEnd(u8, tmpdir orelse "/tmp", "/");
     var db: [224]u8 = undefined;
     const dir_z = bufPrintZ(&db, "{s}/moonwake-{d}", .{ trimmed, c.getuid() }) orelse return null;
     if (!isPrivateOwnedDir(dir_z.ptr)) {
@@ -298,4 +301,26 @@ pub fn deskCmd(gpa: std.mem.Allocator, pos: []const []const u8, args: std.proces
     if (!w.ok()) return 3;
     const call_pos = [_][]const u8{ "moonwake_desk", w.slice() };
     return callCmd(gpa, &call_pos, args);
+}
+
+test "an explicit TMPDIR is a private service namespace; XDG_RUNTIME_DIR applies only without one" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [128]u8 = undefined;
+    const root = bufPrintZ(&rb, ".zig-cache/tmp/{s}", .{tmp.sub_path}).?;
+    var xb: [160]u8 = undefined;
+    const xdg = bufPrintZ(&xb, "{s}/xdg", .{root}).?;
+    try testing.expectEqual(@as(c_int, 0), mkdir(xdg.ptr, 0o700));
+
+    var pb: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const private = bufPrintZ(&eb, "{s}/moonwake-{d}/service.sock", .{ root, c.getuid() }).?;
+    try testing.expectEqualStrings(private, socketPathIn(&pb, root, xdg).?);
+    // A namespace directory open to others is refused; the session's directory is not used instead.
+    const dir = bufPrintZ(&eb, "{s}/moonwake-{d}", .{ root, c.getuid() }).?;
+    try testing.expectEqual(@as(c_int, 0), chmod(dir.ptr, 0o755));
+    try testing.expect(socketPathIn(&pb, root, xdg) == null);
+    const shared = bufPrintZ(&eb, "{s}/moonwake-{d}.sock", .{ xdg, c.getuid() }).?;
+    try testing.expectEqualStrings(shared, socketPathIn(&pb, null, xdg).?);
 }
