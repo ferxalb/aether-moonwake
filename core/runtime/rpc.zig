@@ -48,7 +48,7 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
     var tb: [4096]u8 = undefined;
     if (std.mem.eql(u8, name, "moonwake_task")) {
         const raw_instr = json.get(args, "instruction") orelse "\"\"";
-        const instr = json.str(raw_instr, &tb) orelse return textResult(w, "instruction invalid or too long (max 4096 bytes)", true);
+        const instr = json.strExact(raw_instr, &tb) orelse return textResult(w, "instruction invalid or too long (max 4096 bytes)", true);
         if (instr.len == 0) return textResult(w, "instruction is required", true);
         const wait_raw: i64 = if (json.get(args, "wait_seconds")) |v| (json.int(v) orelse 300) else 300;
         const wait_s: u64 = @intCast(std.math.clamp(wait_raw, 1, 86400));
@@ -63,7 +63,7 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
     }
     if (std.mem.eql(u8, name, "moonwake_local")) {
         const raw_cmd = json.get(args, "command") orelse "\"\"";
-        const cmd = json.str(raw_cmd, &tb) orelse return textResult(w, "command invalid or too long (max 4096 bytes)", true);
+        const cmd = json.strExact(raw_cmd, &tb) orelse return textResult(w, "command invalid or too long (max 4096 bytes)", true);
         drain(rt);
         const sub = rt.submitWithResultPinned(cmd, .local);
         if (sub.admit.status != .accepted) return textResult(w, "command rejected", true);
@@ -71,9 +71,9 @@ pub fn callTool(rt: *Runtime, name: []const u8, args: []const u8, w: *json.Write
     }
     if (std.mem.eql(u8, name, "moonwake_desk")) {
         const raw_cmd = json.get(args, "command") orelse "\"\"";
-        const cmd = json.str(raw_cmd, &tb) orelse return textResult(w, "command invalid or too long (max 4096 bytes)", true);
+        const cmd = json.strExact(raw_cmd, &tb) orelse return textResult(w, "command invalid or too long (max 4096 bytes)", true);
         const refresh = if (json.get(args, "refresh")) |v| (json.boolean(v) orelse true) else true;
-        if (std.mem.startsWith(u8, cmd, "target")) {
+        if (std.mem.eql(u8, cmd, "target") or std.mem.startsWith(u8, cmd, "target ") or std.mem.startsWith(u8, cmd, "target\t")) {
             const t = std.mem.trim(u8, cmd[6..], " \t");
             rt.deskSetTarget(if (std.mem.eql(u8, t, "active")) "" else t);
             return textResult(w, "target set", false);

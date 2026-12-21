@@ -154,3 +154,34 @@ test "matchTemplate bounds and rejects" {
 pub fn lumaPatchExact(f: Frame, r: Rect, out: []u8) bool {
     return lumaRegion(f, r, out) != null;
 }
+
+test "regionDiff respects distinct strides and rejects invalid frames" {
+    var a_buf: [2 * 8 * 4]u8 = @splat(0);
+    var b_buf: [2 * 16 * 4]u8 = @splat(0); // padded stride
+    // Paint pixel (1,1) in both frames at their own strides
+    a_buf[1 * 32 + 4] = 100;
+    b_buf[1 * 64 + 4] = 100;
+    const fa: Frame = .{ .px = &a_buf, .w = 8, .h = 2, .stride = 32 };
+    const fb: Frame = .{ .px = &b_buf, .w = 8, .h = 2, .stride = 64 };
+    const rd = regionDiff(fa, fb, .{ .x = 0, .y = 0, .w = 8, .h = 2 }, 0).?;
+    try std.testing.expectEqual(@as(u32, 0), rd.changed);
+    try std.testing.expectEqual(@as(u64, 0), rd.sad);
+    const bad: Frame = .{ .px = a_buf[0..4], .w = 8, .h = 2, .stride = 32 };
+    try std.testing.expect(regionDiff(bad, fb, .{ .x = 0, .y = 0, .w = 8, .h = 2 }, 0) == null);
+}
+
+test "matchTemplate finds slightly worse runner-up after earlier global best" {
+    var buf: [240 * 120 * 4]u8 = undefined;
+    const f = testFrame(&buf, 240, 120, 220);
+    // Exact best at top-left (visited first in raster order)
+    drawControl(&buf, 240, 20, 20, 5, 200, 40);
+    // Slightly perturbed duplicate at bottom-right (visited after best)
+    drawControl(&buf, 240, 150, 70, 5, 198, 40);
+    var tpl: [40 * 24]u8 = undefined;
+    try std.testing.expect(lumaPatchExact(f, .{ .x = 20, .y = 20, .w = 40, .h = 24 }, &tpl));
+    var scratch: [240 * 120]u8 = undefined;
+    const m = matchTemplate(f, &tpl, 40, 24, .{ .x = 0, .y = 0, .w = 240, .h = 120 }, &scratch, .sad).?;
+    try std.testing.expectEqual(@as(i32, 20), m.x);
+    try std.testing.expectEqual(@as(i32, 20), m.y);
+    try std.testing.expect(m.second < 100);
+}

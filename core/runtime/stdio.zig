@@ -49,6 +49,7 @@ fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
     }
     var off: usize = 0;
     var staged: usize = 0;
+    var eagain_spins: u8 = 0;
     while (off < data.len or staged > 0) {
         if (!waitWritable(fd, deadline_ns)) return false;
         if (staged == 0) {
@@ -61,18 +62,30 @@ fn writePipeBounded(fd: c.fd_t, data: []const u8, deadline_ns: u64) bool {
         const sn = splice(p[0], null, fd, null, staged, splice_f_nonblock);
         if (sn > 0) {
             staged -= @intCast(sn);
+            eagain_spins = 0;
             continue;
         }
         if (sn < 0) {
             const err = std.c._errno().*;
-            if (err == @backingInt(c.E.INTR) or err == @backingInt(c.E.AGAIN)) continue;
-            if (err == @backingInt(c.E.INVAL)) {
-                // Drain staged bytes and fall back to small writes for descriptors that reject splice.
+            if (err == @backingInt(c.E.INTR)) continue;
+            if (err == @backingInt(c.E.AGAIN)) {
+                eagain_spins += 1;
+                if (eagain_spins < 8) continue;
+            }
+            if (err == @backingInt(c.E.INVAL) or err == @backingInt(c.E.AGAIN)) {
+                // Drain staged bytes completely and fall back to small writes for descriptors that reject splice.
                 var tmp: [4096]u8 = undefined;
-                if (staged > 0) {
-                    const rn = c.read(p[0], &tmp, staged);
-                    if (rn > 0 and !writeChunkedBounded(fd, tmp[0..@intCast(rn)], deadline_ns, 512)) return false;
+                var got: usize = 0;
+                while (got < staged) {
+                    const rn = c.read(p[0], tmp[got..].ptr, staged - got);
+                    if (rn > 0) {
+                        got += @intCast(rn);
+                        continue;
+                    }
+                    if (rn < 0 and std.c._errno().* == @backingInt(c.E.INTR)) continue;
+                    return false;
                 }
+                if (got > 0 and !writeChunkedBounded(fd, tmp[0..got], deadline_ns, 512)) return false;
                 return writeChunkedBounded(fd, data[off..], deadline_ns, 512);
             }
         }

@@ -114,6 +114,7 @@ export fn odr_destroy(h: ?*Handle) void {
     const x = h orelse return;
     odr_voice_stop(x);
     x.rt.destroy(); // joins every worker (a system confirmation alert is withdrawn) and frees the runtime
+    std.crypto.secureZero(u8, &x.key);
     gpa.destroy(x);
 }
 

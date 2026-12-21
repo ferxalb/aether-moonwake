@@ -134,6 +134,7 @@ pub const Voice = struct {
     fn connect(v: *Voice) bool {
         if (v.ws.open) return true;
         var key_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buf);
         const key = v.rt.copyApiKey(&key_buf);
         if (key.len == 0) return false;
         v.ws.connect(v.rt.opts.realtime_url, key) catch |e| {

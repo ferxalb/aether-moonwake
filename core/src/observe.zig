@@ -76,16 +76,16 @@ fn rectArea(r: Rect) u64 {
 }
 
 fn unionRect(a: Rect, b: Rect) Rect {
-    const x0 = @min(a.x, b.x);
-    const y0 = @min(a.y, b.y);
-    const x1 = @max(a.x + a.w, b.x + b.w);
-    const y1 = @max(a.y + a.h, b.y + b.h);
-    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+    const x0 = @min(@as(i64, a.x), b.x);
+    const y0 = @min(@as(i64, a.y), b.y);
+    const x1 = @max(@as(i64, a.x) + a.w, @as(i64, b.x) + b.w);
+    const y1 = @max(@as(i64, a.y) + a.h, @as(i64, b.y) + b.h);
+    return .{ .x = @intCast(x0), .y = @intCast(y0), .w = @intCast(@min(x1 - x0, std.math.maxInt(i32))), .h = @intCast(@min(y1 - y0, std.math.maxInt(i32))) };
 }
 
 fn addRect(p: *Plan, r: Rect, cap: u8) void {
-    // merge into an overlapping rect first
-    var i: u8 = 0;
+    if (cap == 0) return;
+    var i: u8 = 0; // merge into an overlapping rect first
     while (i < p.n_rects) : (i += 1) {
         if (desk_mod.intersects(p.rects[i], r)) {
             p.rects[i] = unionRect(p.rects[i], r);
@@ -97,7 +97,7 @@ fn addRect(p: *Plan, r: Rect, cap: u8) void {
         p.n_rects += 1;
         return;
     }
-    // out of slots: fold into the nearest-sized rect (bounded work, never drops damage)
+    // out of slots: fold into the last rect (bounded work, never drops damage)
     p.rects[p.n_rects - 1] = unionRect(p.rects[p.n_rects - 1], r);
 }
 

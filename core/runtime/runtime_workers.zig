@@ -402,7 +402,7 @@ pub fn auxLoop(rt: *Runtime) void {
             },
             .desk_proc_run => {
                 var out: [512]u8 = undefined;
-                const res = rt.deskRunWithGen(job.text[0..job.len], &out, job.gen);
+                const res = rt.deskRunWithIdentity(job.text[0..job.len], &out, job.gen, job.task_id, job.op_id);
                 const ok = std.mem.startsWith(u8, res, "ok ");
                 var m: Msg = .{
                     .kind = .function_done,

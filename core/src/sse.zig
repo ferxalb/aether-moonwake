@@ -116,7 +116,6 @@ pub const Parser = struct {
             const n = @min(value.len, name_cap);
             @memcpy(p.buf[0..n], value[0..n]);
             p.name_len = n;
-            p.pending = true;
         }
     }
 };
@@ -147,4 +146,19 @@ test "sse parses events split across arbitrary chunks" {
         try std.testing.expectEqualStrings("[DONE]", c.datas[2][0..c.dl[2]]);
         try std.testing.expectEqual(@as(u64, 1), p.dropped);
     }
+}
+
+test "sse ignores event line without data" {
+    var buf: [128]u8 = undefined;
+    var line: [128]u8 = undefined;
+    var p = Parser.init(&buf, &line);
+    const Ctx = struct {
+        n: usize = 0,
+        fn on(c: *@This(), _: Event) void {
+            c.n += 1;
+        }
+    };
+    var c: Ctx = .{};
+    p.feed("event: ping\n\nevent: ok\ndata: hi\n\n", &c, Ctx.on);
+    try std.testing.expectEqual(@as(usize, 1), c.n);
 }

@@ -71,7 +71,10 @@ pub fn init(on_ui_sync: ?OnUiSync) bool {
     if (!ok) return false;
 
     const cls_id = objc.objc_allocateClassPair(objc.cls("NSObject"), "MoonwakeSessionTicker", 0) orelse return false;
-    if (objc.class_addMethod(cls_id, objc.sel("onTick:"), onTick, "v@:@") == 0) return false;
+    if (objc.class_addMethod(cls_id, objc.sel("onTick:"), onTick, "v@:@") == 0) {
+        objc.objc_disposeClassPair(cls_id);
+        return false;
+    }
     objc.objc_registerClassPair(cls_id);
     sess.timer_target = objc.get(cls_id, "new") orelse return false;
     sess.initialized = true;

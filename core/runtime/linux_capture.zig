@@ -122,7 +122,9 @@ pub const Capturer = struct {
         if (x1 <= x0 or y1 <= y0) return null;
         const dw: u32 = @intCast(x1 - x0);
         const dh: u32 = @intCast(y1 - y0);
-        if (@as(usize, dw) * dh * 4 > dst.len) return null;
+        const px = std.math.mul(usize, dw, dh) catch return null;
+        const bytes = std.math.mul(usize, px, 4) catch return null;
+        if (bytes > dst.len) return null;
         const p0 = c.display.toPoint(@intCast(x0), @intCast(y0));
         const p1 = c.display.toPoint(@intCast(x1), @intCast(y1));
         const rx: i32 = @intFromFloat(@floor(p0.x));
@@ -136,7 +138,9 @@ pub const Capturer = struct {
     /// Window-specific capture via XComposite offscreen pixmap (with root-clip fallback).
     pub fn captureWindow(c: *Capturer, win_id: u64, dst: []u8, max_w: u32, max_h: u32) ?struct { w: u32, h: u32 } {
         const x11 = c.x11 orelse return null;
-        if (@as(usize, max_w) * max_h * 4 > dst.len) return null;
+        const px = std.math.mul(usize, max_w, max_h) catch return null;
+        const bytes = std.math.mul(usize, px, 4) catch return null;
+        if (bytes > dst.len) return null;
         var ow: u32 = 0;
         var oh: u32 = 0;
         if (odl_capture_window_bgra(x11, win_id, dst.ptr, max_w, max_h, &ow, &oh) == 0) return null;

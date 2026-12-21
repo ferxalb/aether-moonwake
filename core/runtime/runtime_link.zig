@@ -164,6 +164,7 @@ pub fn linkLoop(rt: *Runtime) void {
 
 pub fn linkConnect(rt: *Runtime, l: *Link) void {
     var kb: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &kb);
     const key = rt.copyApiKey(&kb);
     if (key.len == 0) return;
     l.ws.connect(rt.opts.responses_ws_url, key) catch |e| {
@@ -218,6 +219,7 @@ pub fn linkSend(rt: *Runtime, l: *Link, job: LinkJob) void {
     // HTTP bodies must not carry the WebSocket envelope.
     const http_body = rewriteForHttp(body);
     var kb: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &kb);
     const key = rt.copyApiKey(&kb);
     net.postSse(&rt.net, rt.opts.responses_http_url, key, http_body, &l.sse, l) catch |e| {
         if (e == error.Unauthorized or e == error.RateLimited or e == error.ServerError or e == error.HttpError) return; // reported via onHttpError

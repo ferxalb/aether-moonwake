@@ -156,11 +156,12 @@ pub fn labelPersistable(role: u8) bool {
 
 /// Keys that submit, delete or close: always confirmed.
 pub fn keyConsequential(spec: u32) bool {
-    // spec = mac virtual key | modifiers << 16 (see intent.zig). Return 0x24, Delete 0x33, Escape is harmless.
+    // spec = mac virtual key | modifiers << 16 (see intent.zig). Return 0x24, Keypad Enter 0x4C, Delete 0x33, Escape is harmless.
     const code = spec & 0xFFFF;
     const mods = spec >> 16;
-    if (code == 0x24 or code == 0x33 or code == 0x75) return true; // return, backspace, forward delete
+    if (code == 0x24 or code == 0x4C or code == 0x33 or code == 0x75) return true; // return, keypad enter, backspace, forward delete
     if (mods != 0 and (code == 0x0C or code == 0x0D)) return true; // modifier + q / w
+    if (@import("policy_keys.zig").classifyKey(spec).cats != 0) return true;
     return false;
 }
 

@@ -35,24 +35,26 @@ pub fn upsert(d: *Desk, now: u64, slot: u16, u: abi.AxUpsert) bool {
     d.stats.ax_upserts += 1;
     const es = d.store.find(u.id).?;
     const n = &d.nodes[es];
-    if (ch.created) {
+    const old_win = n.win;
+    const transferred = !ch.created and old_win != no_win and old_win != slot;
+    if (ch.created or transferred) {
+        if (transferred and old_win < d.wins.len) {
+            d.wins[old_win].n_nodes -|= 1;
+            d.wins[old_win].spatial_valid = false;
+        }
         const gen = n.gen;
         n.* = .{};
         n.gen = gen +% 1;
         n.nflags |= NodeFlag.fp_dirty;
         d.wins[slot].n_nodes += 1;
     }
-    const old_win = n.win;
-    if (old_win != no_win and old_win != slot and old_win < d.wins.len) {
-        d.wins[old_win].spatial_valid = false;
-    }
     n.win = slot;
     n.nflags |= NodeFlag.seen;
-    if (ch.created or ch.geometry or ch.content) {
+    if (ch.created or transferred or ch.geometry or ch.content) {
         d.seq += 1;
         // The store stamped `before + 1`; keep desk seq in step so versions are comparable.
         d.store.elems[es].ver = d.seq;
-        if (ch.created or ch.geometry) d.store.elems[es].geom_ver = d.seq;
+        if (ch.created or transferred or ch.geometry) d.store.elems[es].geom_ver = d.seq;
         n.changed_ns = now;
         if (ch.geometry) n.nflags |= NodeFlag.fp_dirty;
         d.wins[slot].ax_dirty = true;
@@ -113,7 +115,7 @@ pub fn endSnapshot(d: *Desk, now: u64, slot: u16) void {
         const key = semHash(e.role, e.label_hash); // repeated across the window: rows in separate containers are still repeats
         const ds = d.dupSlot(key);
         n.sib_ord = d.dup_cnt[ds];
-        d.dup_cnt[ds] += 1;
+        d.dup_cnt[ds] +|= 1;
     }
     for (d.nodes, 0..) |*n, i| {
         if (n.win != slot or !d.store.live[i]) continue;
@@ -169,9 +171,23 @@ pub fn upsertIncremental(d: *Desk, now: u64, slot: u16, u: abi.AxUpsert) bool {
     const e = &d.store.elems[es];
     const n = &d.nodes[es];
     if (w.bounds.w > 0 and w.bounds.h > 0) n.rel = relRect(w.bounds, e.frame);
+    var depth: u8 = 0;
+    var anc: [3]u64 = @splat(0);
+    var pid_ = e.parent;
+    var in_scroll = false;
+    while (pid_ != 0 and depth < 32) : (depth += 1) {
+        const ps = d.store.find(pid_) orelse break;
+        const pe = &d.store.elems[ps];
+        if (depth < 3) anc[depth] = semHash(pe.role, pe.label_hash);
+        if (pe.role == 11) in_scroll = true;
+        pid_ = pe.parent;
+    }
+    n.depth = depth;
+    n.anc = anc;
+    if (in_scroll) n.nflags |= NodeFlag.in_scroll else n.nflags &= ~NodeFlag.in_scroll;
     w.ax_ver = d.seq;
     w.ax_ns = now;
-    d.rebuildSpatial(slot);
+    w.spatial_valid = false; // rebuilt lazily instead of O(M*N) on event bursts
     return true;
 }
 
@@ -185,7 +201,7 @@ pub fn removeIncremental(d: *Desk, now: u64, id: u64) bool {
         d.wins[wslot].n_nodes -|= 1;
         d.wins[wslot].ax_ver = d.seq;
         d.wins[wslot].ax_ns = now;
-        d.rebuildSpatial(wslot);
+        d.wins[wslot].spatial_valid = false;
     }
     return true;
 }

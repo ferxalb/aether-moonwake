@@ -82,6 +82,7 @@ static void send_button(odl_x11 *c, Window w, int32_t wx, int32_t wy, int32_t rx
 
 int odl_bg_click(odl_x11 *c, uint64_t win_id, int32_t rx, int32_t ry, uint32_t button, uint32_t count) {
     if (!c || !c->dpy || !win_id) return 0;
+    if (count > 4) count = 4;
     int32_t wx = 0, wy = 0, ww = 0, wh = 0;
     if (!odl_window_bounds(c, win_id, &wx, &wy, &ww, &wh)) return 0;
     unsigned int xbtn = x11_button(button);

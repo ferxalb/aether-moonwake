@@ -36,11 +36,11 @@ pub fn isDescendantOf(d: *const Desk, child_slot: u32, anc_slot: u32) bool {
 }
 
 pub fn isWrapperRole(role: u32) bool {
-    return role == 0 or role == 6 or role == 10 or role == 13; // unknown, static_text, group, image
+    return role == 0 or role == 5 or role == 12 or role == 21; // unknown, statictext, group, image
 }
 
 pub fn nearSameRect(a: Rect, b: Rect) bool {
-    return @abs(a.x - b.x) <= 8 and @abs(a.y - b.y) <= 8 and @abs(a.w - b.w) <= 16 and @abs(a.h - b.h) <= 16;
+    return @abs(@as(i64, a.x) - b.x) <= 8 and @abs(@as(i64, a.y) - b.y) <= 8 and @abs(@as(i64, a.w) - b.w) <= 16 and @abs(@as(i64, a.h) - b.h) <= 16;
 }
 
 /// True when two hits are a Chromium-style wrapper pair (parent interactive control + child label/wrapper node
@@ -60,7 +60,7 @@ pub fn isSameControlWrapper(d: *const Desk, a: Hit, b: Hit) bool {
     // Non-interactive child (static_text/group/image) inside an interactive control with the same label.
     if (isWrapperRole(child.role) and elements.Store.isInteractive(parent.role)) return true;
     // Direct Chromium button/link wrapper pair (same button/link role and closely matching bounding box).
-    if ((parent.role == 2 or parent.role == 5) and child.role == parent.role and nearSameRect(parent.frame, child.frame)) return true;
+    if ((parent.role == 2 or parent.role == 10) and child.role == parent.role and nearSameRect(parent.frame, child.frame)) return true;
     return false;
 }
 

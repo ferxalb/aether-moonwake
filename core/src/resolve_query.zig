@@ -209,38 +209,46 @@ pub fn textScore(e: *const elements.Element, text: []const u8) u32 {
 
 pub fn relHolds(rel: Rel, t: Rect, r: Rect) ?i64 {
     // Returns the gap (>= 0 is a clean relation) or null when the relation does not hold.
+    const tx0: i64 = t.x;
+    const ty0: i64 = t.y;
+    const tx1: i64 = tx0 + t.w;
+    const ty1: i64 = ty0 + t.h;
+    const rx0: i64 = r.x;
+    const ry0: i64 = r.y;
+    const rx1: i64 = rx0 + r.w;
+    const ry1: i64 = ry0 + r.h;
     switch (rel) {
         .left_of => {
-            const ov = @min(t.y + t.h, r.y + r.h) - @max(t.y, r.y);
-            if (ov * 2 < @min(t.h, r.h)) return null;
-            const gap = @as(i64, r.x) - (t.x + t.w);
+            const ov = @min(ty1, ry1) - @max(ty0, ry0);
+            if (ov * 2 < @min(@as(i64, t.h), r.h)) return null;
+            const gap = rx0 - tx1;
             return if (gap >= -2) gap else null;
         },
         .right_of => {
-            const ov = @min(t.y + t.h, r.y + r.h) - @max(t.y, r.y);
-            if (ov * 2 < @min(t.h, r.h)) return null;
-            const gap = @as(i64, t.x) - (r.x + r.w);
+            const ov = @min(ty1, ry1) - @max(ty0, ry0);
+            if (ov * 2 < @min(@as(i64, t.h), r.h)) return null;
+            const gap = tx0 - rx1;
             return if (gap >= -2) gap else null;
         },
         .above => {
-            const ov = @min(t.x + t.w, r.x + r.w) - @max(t.x, r.x);
-            if (ov * 2 < @min(t.w, r.w)) return null;
-            const gap = @as(i64, r.y) - (t.y + t.h);
+            const ov = @min(tx1, rx1) - @max(tx0, rx0);
+            if (ov * 2 < @min(@as(i64, t.w), r.w)) return null;
+            const gap = ry0 - ty1;
             return if (gap >= -2) gap else null;
         },
         .below => {
-            const ov = @min(t.x + t.w, r.x + r.w) - @max(t.x, r.x);
-            if (ov * 2 < @min(t.w, r.w)) return null;
-            const gap = @as(i64, t.y) - (r.y + r.h);
+            const ov = @min(tx1, rx1) - @max(tx0, rx0);
+            if (ov * 2 < @min(@as(i64, t.w), r.w)) return null;
+            const gap = ty0 - ry1;
             return if (gap >= -2) gap else null;
         },
         .near => {
-            const cx = (@as(i64, t.x) + @divTrunc(t.w, 2)) - (@as(i64, r.x) + @divTrunc(r.w, 2));
-            const cy = (@as(i64, t.y) + @divTrunc(t.h, 2)) - (@as(i64, r.y) + @divTrunc(r.h, 2));
+            const cx = (tx0 + @divTrunc(t.w, 2)) - (rx0 + @divTrunc(r.w, 2));
+            const cy = (ty0 + @divTrunc(t.h, 2)) - (ry0 + @divTrunc(r.h, 2));
             return @intCast(@min(std.math.maxInt(i32), @abs(cx) + @abs(cy)));
         },
         .inside => {
-            if (t.x >= r.x and t.y >= r.y and t.x + t.w <= r.x + r.w and t.y + t.h <= r.y + r.h) return 0;
+            if (tx0 >= rx0 and ty0 >= ry0 and tx1 <= rx1 and ty1 <= ry1) return 0;
             return null;
         },
         .none => return 0,

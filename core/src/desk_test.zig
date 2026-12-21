@@ -197,3 +197,47 @@ test "desk: explicit retarget and age expiry drop stale windows" {
     d.dropAll();
     try std.testing.expect(d.store.count == 0 and !d.wins[w2].live);
 }
+
+test "z-order wrap renumbers, setStacking resets unlisted, and window transfer updates counts and gen" {
+    var td = try TestDesk.init(.{ .display_w = 800, .display_h = 600, .tile_px = 32, .max_windows = 8, .max_nodes = 32 });
+    defer td.deinit();
+    const d = td.d;
+    const w1 = d.updateWindow(0, .{ .window_id = 1, .pid = 1, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 } }, "W1", "app").?;
+    d.z_next = std.math.maxInt(u16);
+    const w2 = d.updateWindow(0, .{ .window_id = 2, .pid = 1, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 } }, "W2", "app").?;
+    try std.testing.expect(d.wins[w2].z > d.wins[w1].z and d.wins[w1].z > 0);
+
+    // setStacking lowers unlisted windows and ignores duplicate IDs.
+    const w3 = d.updateWindow(0, .{ .window_id = 3, .pid = 1, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 } }, "W3", "app").?;
+    d.setStacking(&.{ 1, 1, 3 });
+    try std.testing.expect(d.wins[w3].z > d.wins[w1].z and d.wins[w1].z > d.wins[w2].z);
+
+    // Element transfer between windows updates n_nodes on both windows and bumps generation.
+    d.beginSnapshot(w1);
+    _ = d.upsert(1, w1, testUp(99, 0, 2, abi.AxFlag.enabled, .{ .x = 5, .y = 5, .w = 20, .h = 20 }, "Move", ""));
+    d.endSnapshot(1, w1);
+    const slot = d.store.find(99).?;
+    const old_gen = d.nodes[slot].gen;
+    try std.testing.expectEqual(@as(u32, 1), d.wins[w1].n_nodes);
+    d.beginSnapshot(w2);
+    _ = d.upsert(2, w2, testUp(99, 0, 2, abi.AxFlag.enabled, .{ .x = 5, .y = 5, .w = 20, .h = 20 }, "Move", ""));
+    d.endSnapshot(2, w2);
+    try std.testing.expectEqual(@as(u32, 0), d.wins[w1].n_nodes);
+    try std.testing.expectEqual(@as(u32, 1), d.wins[w2].n_nodes);
+    try std.testing.expect(d.nodes[slot].gen != old_gen);
+}
+
+test "observe.plan handles max_crops == 0 without underflow" {
+    const observe = @import("observe.zig");
+    var td = try TestDesk.init(.{ .display_w = 800, .display_h = 600, .tile_px = 32, .max_windows = 8, .max_nodes = 32 });
+    defer td.deinit();
+    const d = td.d;
+    const w = d.updateWindow(0, .{ .window_id = 1, .pid = 1, .flags = abi.WindowFlag.visible, .bounds = .{ .x = 0, .y = 0, .w = 400, .h = 300 } }, "W", "app").?;
+    d.beginSnapshot(w);
+    _ = d.upsert(1, w, testUp(1, 0, 2, abi.AxFlag.enabled, .{ .x = 10, .y = 10, .w = 40, .h = 30 }, "Ok", ""));
+    d.endSnapshot(1, w);
+    d.wins[w].dmg_ctr = 5;
+    d.wins[w].last_damage_ns = 10;
+    const p = observe.plan(d, .{ .goal = .changed, .since_seq = 0, .since_dmg = 0, .max_crops = 0 });
+    try std.testing.expectEqual(@as(u8, 0), p.n_rects);
+}

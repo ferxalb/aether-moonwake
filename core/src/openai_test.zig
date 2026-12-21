@@ -87,3 +87,48 @@ test "decode realtime transcription events" {
     try testing.expectEqualStrings("stop", decodeRealtimeEvent("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"i\",\"transcript\":\"stop\"}", &s).transcript_done);
     try testing.expect(decodeRealtimeEvent("{\"type\":\"input_audio_buffer.speech_started\",\"audio_start_ms\":10}", &s) == .speech_started);
 }
+
+test "decode rejects malformed safety checks, bad keys, truncated payloads, and clears stale steer_id" {
+    var s: provider.Scratch = .{};
+    // Missing safety check id must increment n_invalid (never bypass awaiting_safety).
+    const bad_sc = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c1\",\"actions\":[{\"type\":\"click\",\"x\":1,\"y\":2}],\"pending_safety_checks\":[{\"code\":\"x\"}]}}";
+    try testing.expect(decodeResponsesEvent(bad_sc, &s) == .computer_call);
+    try testing.expect(s.batch.n_invalid > 0);
+
+    // >4 safety checks must increment n_invalid.
+    const many_sc = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c2\",\"actions\":[{\"type\":\"wait\"}],\"pending_safety_checks\":[{\"id\":\"1\"},{\"id\":\"2\"},{\"id\":\"3\"},{\"id\":\"4\"},{\"id\":\"5\"}]}}";
+    try testing.expect(decodeResponsesEvent(many_sc, &s) == .computer_call);
+    try testing.expect(s.batch.n_invalid > 0);
+
+    // Malformed modifier keys on click must increment n_invalid.
+    const bad_keys = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c3\",\"actions\":[{\"type\":\"click\",\"x\":5,\"y\":6,\"keys\":[123]}]}}";
+    try testing.expect(decodeResponsesEvent(bad_keys, &s) == .computer_call);
+    try testing.expect(s.batch.n_invalid > 0);
+
+    // Escaped type_text exceeding arena_cap (4096) must increment n_invalid instead of truncating.
+    var big_text: [provider.arena_cap + 200]u8 = undefined;
+    const prefix = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"c4\",\"actions\":[{\"type\":\"type\",\"text\":\"\\n";
+    @memcpy(big_text[0..prefix.len], prefix);
+    const fill_len = provider.arena_cap + 5;
+    @memset(big_text[prefix.len .. prefix.len + fill_len], 'a');
+    const suffix = "\"}]}}";
+    @memcpy(big_text[prefix.len + fill_len .. prefix.len + fill_len + suffix.len], suffix);
+    try testing.expect(decodeResponsesEvent(big_text[0 .. prefix.len + fill_len + suffix.len], &s) == .computer_call);
+    try testing.expect(s.batch.n_invalid > 0);
+
+    // Oversized function_call arguments must mark call malformed (name_len == 0).
+    var big_fn: [1200]u8 = undefined;
+    const fp = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc1\",\"name\":\"foo\",\"arguments\":\"";
+    @memcpy(big_fn[0..fp.len], fp);
+    @memset(big_fn[fp.len .. fp.len + 1050], 'x');
+    const fs = "\"}}";
+    @memcpy(big_fn[fp.len + 1050 .. fp.len + 1050 + fs.len], fs);
+    try testing.expect(decodeResponsesEvent(big_fn[0 .. fp.len + 1050 + fs.len], &s) == .function_call);
+    try testing.expectEqual(@as(u8, 0), s.call.name_len);
+
+    // Stale steer_id must be cleared when a subsequent steer event omits steer.id.
+    _ = decodeResponsesEvent("{\"type\":\"response.steer.accepted\",\"steer\":{\"id\":\"st_1\"}}", &s);
+    try testing.expectEqualStrings("st_1", s.steerId());
+    _ = decodeResponsesEvent("{\"type\":\"response.steer.failed\"}", &s);
+    try testing.expectEqual(@as(usize, 0), s.steer_id_len);
+}

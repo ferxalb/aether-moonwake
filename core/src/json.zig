@@ -8,6 +8,7 @@
 //! request is built with straight-line code and checked once (`ok()`).
 const std = @import("std");
 const escape = @import("json_escape.zig");
+const jstr = @import("json_str.zig");
 
 fn isWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
@@ -71,8 +72,7 @@ pub fn skipValue(s: []const u8, start: usize) ?usize {
     }
 }
 
-/// Raw slice of the value of `key` in the object `obj` (raw text starting with '{'). Keys are compared as raw bytes
-/// (provider keys are plain ASCII).
+/// Raw slice of the value of `key` in the object `obj` (raw text starting with '{').
 pub fn get(obj: []const u8, key: []const u8) ?[]const u8 {
     var i = skipWs(obj, 0);
     if (i >= obj.len or obj[i] != '{') return null;
@@ -92,7 +92,7 @@ pub fn get(obj: []const u8, key: []const u8) ?[]const u8 {
         if (i >= obj.len or obj[i] != ':') return null;
         i = skipWs(obj, i + 1);
         const vend = skipValue(obj, i) orelse return null;
-        if (std.mem.eql(u8, k, key)) return obj[i..vend];
+        if (jstr.rawKeyMatches(k, key)) return obj[i..vend];
         i = vend;
     }
 }
@@ -137,9 +137,7 @@ pub const ArrayIter = struct {
     }
 };
 
-pub fn isString(raw: []const u8) bool {
-    return raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"';
-}
+pub const isString = jstr.isString;
 
 /// Unescapes a raw JSON string into `out`. Returns the inner slice directly when there is nothing to unescape.
 /// Output is truncated (on a UTF-8 boundary) when `out` is too small. Returns null if `raw` is not a string.
@@ -147,52 +145,21 @@ pub fn str(raw: []const u8, out: []u8) ?[]const u8 {
     if (!isString(raw)) return null;
     const inner = raw[1 .. raw.len - 1];
     if (std.mem.findScalar(u8, inner, '\\') == null) return inner;
-    var o: usize = 0;
-    var i: usize = 0;
-    while (i < inner.len) {
-        const c = inner[i];
-        if (c != '\\') {
-            if (o >= out.len) break;
-            out[o] = c;
-            o += 1;
-            i += 1;
-            continue;
-        }
-        if (i + 1 >= inner.len) break;
-        const e = inner[i + 1];
-        i += 2;
-        var cp: u21 = switch (e) {
-            'n' => '\n',
-            't' => '\t',
-            'r' => '\r',
-            'b' => 8,
-            'f' => 12,
-            '/' => '/',
-            '\\' => '\\',
-            '"' => '"',
-            'u' => blk: {
-                if (i + 4 > inner.len) break;
-                const hi = std.fmt.parseInt(u16, inner[i .. i + 4], 16) catch break;
-                i += 4;
-                if (hi >= 0xD800 and hi < 0xDC00 and i + 6 <= inner.len and inner[i] == '\\' and inner[i + 1] == 'u') {
-                    const lo = std.fmt.parseInt(u16, inner[i + 2 .. i + 6], 16) catch break :blk 0xFFFD;
-                    if (lo >= 0xDC00 and lo < 0xE000) {
-                        i += 6;
-                        break :blk @intCast(0x10000 + ((@as(u32, hi) - 0xD800) << 10) + (lo - 0xDC00));
-                    }
-                }
-                break :blk if (hi >= 0xD800 and hi < 0xE000) 0xFFFD else hi;
-            },
-            else => e,
-        };
-        if (cp > 0x10FFFF) cp = 0xFFFD;
-        var tmp: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &tmp) catch 1;
-        if (o + n > out.len) break;
-        @memcpy(out[o .. o + n], tmp[0..n]);
-        o += n;
+    var trunc = false;
+    return jstr.unescape(inner, out, &trunc);
+}
+
+/// Unescapes a raw JSON string into `out`, returning null if `raw` is not a string or exceeds `out.len`.
+/// Returns the inner slice directly when there is nothing to unescape and it fits `out.len`.
+pub fn strExact(raw: []const u8, out: []u8) ?[]const u8 {
+    if (!isString(raw)) return null;
+    const inner = raw[1 .. raw.len - 1];
+    if (std.mem.findScalar(u8, inner, '\\') == null) {
+        return if (inner.len <= out.len) inner else null;
     }
-    return out[0..o];
+    var trunc = false;
+    const res = jstr.unescape(inner, out, &trunc);
+    return if (trunc) null else res;
 }
 
 pub fn int(raw: []const u8) ?i64 {
@@ -216,11 +183,11 @@ pub fn isNull(raw: []const u8) bool {
     return std.mem.eql(u8, raw, "null");
 }
 
-/// Convenience: string field of an object compared without unescaping (for discriminators like "type").
+/// Convenience: string field of an object compared with `want` (escape-aware for discriminators like "type").
 pub fn eqlField(obj: []const u8, key: []const u8, want: []const u8) bool {
     const v = get(obj, key) orelse return false;
     if (!isString(v)) return false;
-    return std.mem.eql(u8, v[1 .. v.len - 1], want);
+    return jstr.rawKeyMatches(v[1 .. v.len - 1], want);
 }
 
 /// Raw inner bytes of a string field without unescaping (ids, enum values). Null if missing or not a string.
@@ -432,4 +399,20 @@ test "json writer escapes and records overflow" {
     var w2 = Writer.init(&small);
     w2.str("toolong");
     try testing.expect(!w2.ok());
+}
+
+test "json reader handles escaped keys, strExact overflow, and UTF-8 truncation boundary" {
+    const doc = "{\"pending_\\u0073afety_checks\":[{\"id\":\"sc_1\"}],\"\\u0074ype\":\"computer_\\u0063all\"}";
+    try testing.expect(get(doc, "pending_safety_checks") != null);
+    try testing.expect(eqlField(doc, "type", "computer_call"));
+
+    var small: [4]u8 = undefined;
+    try testing.expect(strExact("\"12345\"", &small) == null);
+    try testing.expect(strExact("\"123\\n5\"", &small) == null);
+    try testing.expectEqualStrings("123\n", strExact("\"123\\n\"", &small).?);
+
+    // 4-byte buffer with 2 ASCII bytes + 3-byte UTF-8 char + escape: must drop incomplete tail.
+    var ubuf: [4]u8 = undefined;
+    const trunc = str("\"ab\xe2\x82\xac\\n\"", &ubuf).?;
+    try testing.expectEqualStrings("ab", trunc);
 }

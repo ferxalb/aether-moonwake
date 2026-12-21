@@ -49,8 +49,7 @@ static void open_wake_pipe(odl_x11_mon *m) {
 }
 
 odl_x11_mon *odl_mon_open(void) {
-    XInitThreads();
-    XSetErrorHandler(odl_x11_ignore_errors);
+    odl_x11_init_threads();
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) return NULL;
     odl_x11_mon *m = (odl_x11_mon *)calloc(1, sizeof(odl_x11_mon));

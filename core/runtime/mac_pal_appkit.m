@@ -101,7 +101,11 @@ CGRect mw_object_rect(void *obj, void *sel) {
     id ns_obj = (__bridge id)obj;
     SEL s = (SEL)sel;
     if (s == @selector(visibleFrame)) {
-        return [(__bridge NSScreen *)obj visibleFrame];
+        Class screen_cls = objc_getClass("NSScreen");
+        if (screen_cls != Nil && [ns_obj isKindOfClass:screen_cls]) {
+            return [(__bridge NSScreen *)obj visibleFrame];
+        }
+        return CGRectZero;
     }
     Class win_cls = objc_getClass("NSWindow");
     if (win_cls != Nil && [ns_obj isKindOfClass:win_cls]) {

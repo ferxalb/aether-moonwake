@@ -84,6 +84,7 @@ pub const Pre = struct {
     win_id: u64 = 0,
     win_title_hash: u64 = 0,
     win_nodes: u32 = 0,
+    win_dmg_ctr: u64 = 0,
     exp: Ident = .{},
     exp_presence: Presence = .unknown,
     exp_win_id: u64 = 0,
@@ -135,6 +136,7 @@ pub fn captureWithKnown(d: *Desk, st: *const Step, win_slot: u16, known_exp: ?re
         p.win_id = w.id;
         p.win_title_hash = w.title_hash;
         p.win_nodes = w.n_nodes;
+        p.win_dmg_ctr = w.dmg_ctr;
     }
     if (!usesExpAnchor(st.expect)) return p;
     const res = known_exp orelse resolve.resolveAnchor(d, &st.exp_anchor, 0, null);
@@ -285,7 +287,7 @@ fn windowChanged(d: *Desk, p: *const Pre) Verdict {
     for (d.nodes, 0..) |*nd, i| {
         if (nd.win == ws and d.store.live[i] and d.store.elems[i].ver > p.since_seq) return .met;
     }
-    return if (w.last_damage_ns != 0) .weak else .not_yet;
+    return if (w.dmg_ctr > p.win_dmg_ctr) .weak else .not_yet;
 }
 
 test "exactValue compares whole values, never prefixes or truncated copies" {
@@ -302,4 +304,18 @@ test "exactValue compares whole values, never prefixes or truncated copies" {
     try std.testing.expect(!exactValue(&e, "hello world"));
     e.flags = abi.AxFlag.secure;
     try std.testing.expect(!exactValue(&e, "hello"));
+}
+
+test "windowChanged does not return weak for pre-action damage" {
+    var td = try desk_mod.TestDesk.init(.{ .display_w = 800, .display_h = 600, .tile_px = 32, .max_windows = 8, .max_nodes = 32 });
+    defer td.deinit();
+    const d = td.d;
+    const ws = d.updateWindow(0, .{ .window_id = 42, .pid = 1, .bounds = .{ .x = 0, .y = 0, .w = 400, .h = 300 } }, "T", "App").?;
+    d.wins[ws].dmg_ctr = 3;
+    d.wins[ws].last_damage_ns = 12345;
+    var st: Step = .{ .expect = .window_changed };
+    const pre = capture(d, &st, ws);
+    try std.testing.expectEqual(Verdict.not_yet, evaluate(d, &st, &pre, ""));
+    d.wins[ws].dmg_ctr = 4;
+    try std.testing.expectEqual(Verdict.weak, evaluate(d, &st, &pre, ""));
 }

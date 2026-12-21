@@ -179,7 +179,7 @@ test "deterministic mock WebSocket: response.create, response.steer, ping keepal
 
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/responses", .{st.port});
-    try sock.connect(url, "test-key");
+    try sock.connectInsecureForTest(url, "test-key");
 
     // 1. Send response.create
     var wbuf: [1024]u8 = undefined;
@@ -235,7 +235,7 @@ test "deterministic mock WebSocket: response.create, response.steer, ping keepal
     try std.testing.expectEqual(@as(u32, 1), st.pings_seen.load(.acquire));
 
     // 4. Reconnect after server-side disconnect and complete recovery turn
-    try sock.connect(url, "test-key");
+    try sock.connectInsecureForTest(url, "test-key");
     w.reset();
     moonwake.openai.writeResponsesCreate(&w, .{
         .transport = .websocket,

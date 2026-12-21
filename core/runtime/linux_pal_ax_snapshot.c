@@ -40,8 +40,7 @@ static int find_x11_window(
 ) {
     *out_xwin = 0;
     if (!a->xd) {
-        XInitThreads();
-        XSetErrorHandler(odl_x11_ignore_errors);
+        odl_x11_init_threads();
         a->xd = XOpenDisplay(NULL);
         if (!a->xd) return 0;
     }

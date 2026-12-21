@@ -111,7 +111,57 @@ pub fn commitProposals(a: *Agent) void {
     if (a.n_fn > 0) dispatchFunctions(a);
     if (a.have_batch) {
         a.summarizeBatch();
-        if (a.batch.n > 0) executeBatch(a);
+        if (a.batch.n > 0) {
+            var need: usize = 0;
+            for (a.batch.actions[0..a.batch.n]) |*act| {
+                switch (act.kind) {
+                    .wait, .screenshot => {},
+                    .type_text => {
+                        const t = a.batch.text(act);
+                        need += if (t.len == 0) 0 else (t.len + 255) / 256;
+                        // Conservative: UTF-8 boundary backoff can add at most 3 bytes per chunk (~1 extra chunk per 85).
+                        if (t.len > 256) need += (t.len / 256) + 1;
+                    },
+                    else => need += 1,
+                }
+            }
+            if (a.n_exec + need > a.exec.len) {
+                var exact_need: usize = 0;
+                for (a.batch.actions[0..a.batch.n]) |*act| {
+                    switch (act.kind) {
+                        .wait, .screenshot => {},
+                        .type_text => {
+                            var rem = a.batch.text(act);
+                            while (rem.len > 0) {
+                                var cut = @min(rem.len, @as(usize, 256));
+                                while (cut < rem.len and cut > 0 and (rem[cut] & 0xC0) == 0x80) cut -= 1;
+                                if (cut == 0) cut = @min(rem.len, @as(usize, 256));
+                                exact_need += 1;
+                                rem = rem[cut..];
+                            }
+                        },
+                        else => exact_need += 1,
+                    }
+                }
+                if (a.n_exec + exact_need > a.exec.len) {
+                    a.addNote("", "Your last computer call expanded to too many actions; none of that call was executed.");
+                    a.batch.n = 0;
+                    a.batch.n_safety = 0;
+                    if (a.n_fn == 0) {
+                        a.malformed += 1;
+                        if (a.malformed > a.cfg.max_malformed) {
+                            a.pushNote(.warning, "Stopped: the model repeatedly produced malformed actions.");
+                            return a.finish(.failed);
+                        }
+                        return a.maybeBatchDone();
+                    }
+                } else {
+                    executeBatch(a);
+                }
+            } else {
+                executeBatch(a);
+            }
+        }
     }
     a.maybeBatchDone();
 }
@@ -153,8 +203,8 @@ pub fn executeBatch(a: *Agent) void {
                 if (keys.parse(spec)) |ks| {
                     p.kind = abi.ActionKind.key;
                     p.arg = ks;
-                } else if (spec.len > 0 and spec.len <= 4 and std.mem.findScalar(u8, spec, '+') == null) {
-                    p.kind = abi.ActionKind.type_text; // a literal character key the table does not name
+                } else if (spec.len > 0 and spec.len <= 4 and std.mem.findScalar(u8, spec, '+') == null and (std.unicode.utf8CountCodepoints(spec) catch 0) == 1) {
+                    p.kind = abi.ActionKind.type_text; // a single literal character key the table does not name
                     p.text = .{ .ptr = spec.ptr, .len = @intCast(spec.len) };
                 } else {
                     var tmp: [160]u8 = undefined;
@@ -168,6 +218,7 @@ pub fn executeBatch(a: *Agent) void {
                 while (t.len > 0) {
                     var cut = @min(t.len, @as(usize, 256));
                     while (cut < t.len and cut > 0 and (t[cut] & 0xC0) == 0x80) cut -= 1;
+                    if (cut == 0) cut = @min(t.len, @as(usize, 256));
                     var q = p;
                     q.kind = abi.ActionKind.type_text;
                     q.text = .{ .ptr = t.ptr, .len = @intCast(cut) };
@@ -299,12 +350,7 @@ pub fn summarizeBatch(a: *Agent) void {
         const act = &a.batch.actions[i];
         switch (act.kind) {
             .click, .double_click, .move, .scroll, .drag => w.print("@{d},{d}", .{ act.x, act.y }),
-            .type_text => {
-                w.raw(" \"");
-                const t = a.batch.text(act);
-                w.raw(t[0..@min(t.len, 40)]);
-                w.raw("\"");
-            },
+            .type_text => w.print(" {d} chars", .{a.batch.text(act).len}),
             .keypress => {
                 w.raw(" ");
                 w.raw(a.batch.text(act));

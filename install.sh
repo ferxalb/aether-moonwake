@@ -154,8 +154,19 @@ parse_release_tag() { # parse_release_tag <json_file> <channel>
     END { if (!found && tag != "" && draft != "true" && (ch == "preview" || pre != "true")) print tag }' "$1"
 }
 
+valid_version_token() {
+    case "$1" in
+        ""|*..*|*/*|*\\*|*[!A-Za-z0-9._+-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 resolve_version() {
-    [ -n "$VERSION" ] && { TAG="v${VERSION#v}"; VER="${VERSION#v}"; return 0; }
+    if [ -n "$VERSION" ]; then
+        TAG="v${VERSION#v}"; VER="${VERSION#v}"
+        valid_version_token "$VER" || die "invalid version string: '$VERSION'"
+        return 0
+    fi
     api_json="$WORK/releases.json"
     [ "$CHANNEL" = "stable" ] && api_url="https://api.github.com/repos/$REPO/releases/latest" \
         || api_url="https://api.github.com/repos/$REPO/releases?per_page=20"
@@ -164,6 +175,7 @@ resolve_version() {
     TAG=$(parse_release_tag "$api_json" "$CHANNEL")
     [ -n "$TAG" ] || die "no published release found on '$CHANNEL' channel for $REPO"
     VER="${TAG#v}"
+    valid_version_token "$VER" || die "unsafe release tag from API: '$TAG'"
 }
 
 lookup_checksum() { awk -v f="$2" '($2 == f || $2 == ("*" f) || $2 == ("./" f)) { print $1; exit }' "$1"; }
@@ -179,6 +191,17 @@ check_tar_safety() {
     tar -tzf "$1" | awk '
         /^\// { print "unsafe absolute path: " $0 > "/dev/stderr"; exit 1 }
         /(^|\/)\.\.(\/|$)/ { print "unsafe traversal path: " $0 > "/dev/stderr"; exit 1 }
+    ' || die "archive failed safety check: $1"
+    tar -tvzf "$1" | awk '
+        /^[bcps]/ { print "unsafe special file in archive: " $0 > "/dev/stderr"; exit 1 }
+        /^[lh]/ {
+            if ($0 ~ /->[[:space:]]*\// || $0 ~ /link to[[:space:]]*\//) {
+                print "unsafe absolute link target: " $0 > "/dev/stderr"; exit 1
+            }
+            if ($0 ~ /->[[:space:]]*([^[:space:]]*\/)?\.\.\/.*\.\./) {
+                print "unsafe deep traversal link target: " $0 > "/dev/stderr"; exit 1
+            }
+        }
     ' || die "archive failed safety check: $1"
 }
 
@@ -290,7 +313,7 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         if [ -f "$src/$f" ]; then put 644 "$f" "$PREFIX/$f"; fi
     done
     if [ -f "$src/lib/pkgconfig/moonwake.pc.in" ]; then
-        sed "s|@PREFIX@|$PREFIX|g" "$src/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
+        awk -v p="$PREFIX" '{ while ((i = index($0, "@PREFIX@")) > 0) $0 = substr($0, 1, i - 1) p substr($0, i + 8); print }' "$src/lib/pkgconfig/moonwake.pc.in" > "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
         chmod 644 "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$"
         mv -f "$PREFIX/lib/pkgconfig/moonwake.pc.tmp.$$" "$PREFIX/lib/pkgconfig/moonwake.pc"
         printf '%s\n' "$PREFIX/lib/pkgconfig/moonwake.pc" >> "$tmp_manifest"
@@ -311,7 +334,9 @@ install_from_staged() { # install_from_staged <stage_root> <archive_sha>
         printf '%s\n' "$INSTALLED_SELF" >> "$tmp_manifest"
     fi
 
-    printf '#!/bin/sh\nset -eu\nexec "%s" --prefix "%s" --update "$@"\n' "$INSTALLED_SELF" "$PREFIX" \
+    q_self=$(printf '%s' "$INSTALLED_SELF" | sed "s/'/'\\\\''/g")
+    q_pref=$(printf '%s' "$PREFIX" | sed "s/'/'\\\\''/g")
+    printf "#!/bin/sh\nset -eu\nexec '%s' --prefix '%s' --update \"\$@\"\n" "$q_self" "$q_pref" \
         > "$PREFIX/bin/moonwake-update.tmp.$$"
     chmod 755 "$PREFIX/bin/moonwake-update.tmp.$$" && mv -f "$PREFIX/bin/moonwake-update.tmp.$$" "$PREFIX/bin/moonwake-update"
     printf '%s\n' "$PREFIX/bin/moonwake-update" >> "$tmp_manifest"

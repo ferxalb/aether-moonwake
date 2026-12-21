@@ -10,12 +10,48 @@ const io = @import("stdio.zig");
 const sync = @import("sync.zig");
 const c = std.c;
 extern "c" fn getpeereid(fd: c.fd_t, uid: *c.uid_t, gid: *c.gid_t) c_int;
+extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
+extern "c" fn mkdir(path: [*:0]const u8, mode: c.mode_t) c_int;
+extern "c" fn lstat(path: [*:0]const u8, buf: *c.Stat) c_int;
+extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
+
+fn isPrivateOwnedDir(path: [*:0]const u8) bool {
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        if (linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &stx) != 0) return false;
+        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return false;
+        return (stx.mode & linux.S.IFMT) == linux.S.IFDIR and stx.uid == c.getuid() and (stx.mode & 0o077) == 0;
+    }
+    var st: c.Stat = undefined;
+    if (lstat(path, &st) != 0) return false;
+    return (st.mode & c.S.IFMT) == c.S.IFDIR and st.uid == c.getuid() and (st.mode & 0o077) == 0;
+}
+
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
+    const p = std.fmt.bufPrint(buf, fmt ++ "\x00", args) catch return null;
+    return p[0 .. p.len - 1 :0];
+}
 
 pub fn socketPath(buf: []u8) ?[:0]const u8 {
-    const dir = if (envNonEmpty("TMPDIR")) |t| t else if (envNonEmpty("XDG_RUNTIME_DIR")) |x| x else "/tmp";
-    const trimmed = std.mem.trimEnd(u8, dir, "/");
-    const p = std.fmt.bufPrint(buf, "{s}/moonwake-{d}.sock\x00", .{ trimmed, c.getuid() }) catch return null;
-    return p[0 .. p.len - 1 :0];
+    if (envNonEmpty("XDG_RUNTIME_DIR")) |xdg| {
+        var db: [224]u8 = undefined;
+        const trimmed = std.mem.trimEnd(u8, xdg, "/");
+        if (bufPrintZ(&db, "{s}", .{trimmed})) |dir_z| {
+            if (isPrivateOwnedDir(dir_z.ptr)) {
+                return bufPrintZ(buf, "{s}/moonwake-{d}.sock", .{ trimmed, c.getuid() });
+            }
+        }
+    }
+    const base = if (envNonEmpty("TMPDIR")) |t| t else "/tmp";
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    var db: [224]u8 = undefined;
+    const dir_z = bufPrintZ(&db, "{s}/moonwake-{d}", .{ trimmed, c.getuid() }) orelse return null;
+    if (!isPrivateOwnedDir(dir_z.ptr)) {
+        if (mkdir(dir_z.ptr, 0o700) != 0 and c._errno().* != @backingInt(c.E.EXIST)) return null;
+        if (!isPrivateOwnedDir(dir_z.ptr)) return null;
+    }
+    return bufPrintZ(buf, "{s}/service.sock", .{dir_z});
 }
 
 fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
@@ -58,10 +94,9 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
         return 0;
     }
     _ = c.unlink(path);
-    const old = c.umask(0o077);
     const rc = c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un));
-    _ = c.umask(old);
-    if (rc != 0 or c.listen(fd, 4) != 0) {
+    if (rc != 0 or chmod(path.ptr, 0o600) != 0 or c.listen(fd, 4) != 0) {
+        if (rc == 0) _ = c.unlink(path);
         io.print(2, "moonwake serve: cannot listen\n", .{});
         return 3;
     }
@@ -86,7 +121,7 @@ pub fn serve(gpa: std.mem.Allocator, rt: *rtm.Runtime, idle_s: u64) u8 {
         if (conn < 0) continue;
         setCloexec(conn);
         setSockTimeouts(conn, 10);
-        // Only the owning user may connect (the socket mode already restricts this; checked again here).
+        // Only the owning user may connect (the directory/socket mode already restricts this; checked again here).
         if (!peerMatchesUser(conn)) {
             _ = c.close(conn);
             continue;
@@ -138,6 +173,10 @@ fn connectTo(path: []const u8) ?c.fd_t {
         _ = c.close(fd);
         return null;
     }
+    if (!peerMatchesUser(fd)) {
+        _ = c.close(fd);
+        return null;
+    }
     return fd;
 }
 
@@ -145,15 +184,6 @@ extern "c" var environ: [*:null]?[*:0]u8;
 extern "c" fn posix_spawn(
     pid: *c.pid_t,
     path: [*:0]const u8,
-    file_actions: ?*const anyopaque,
-    attrp: ?*const anyopaque,
-    argv: [*:null]const ?[*:0]const u8,
-    envp: [*:null]const ?[*:0]u8,
-) c_int;
-
-extern "c" fn posix_spawnp(
-    pid: *c.pid_t,
-    file: [*:0]const u8,
     file_actions: ?*const anyopaque,
     attrp: ?*const anyopaque,
     argv: [*:null]const ?[*:0]const u8,
@@ -179,17 +209,23 @@ fn connectOrSpawn(args: std.process.Args) ?c.fd_t {
         _ = posix_spawn_file_actions_destroy(&fa);
     };
     if (have_fa) {
-        _ = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0);
-        _ = posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0);
-        _ = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0);
-    }
-    // Spawn exactly this executable. argv[0] is often a bare name found on PATH ("moonwake"), which posix_spawn would
-    // resolve against the working directory; Linux names the running binary directly, elsewhere PATH is searched.
-    const fa_ptr: ?*const anyopaque = if (have_fa) &fa else null;
+        if (posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0) != 0 or
+            posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0) != 0 or
+            posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0) != 0)
+        {
+            return null;
+        }
+    } else return null;
+    // Spawn exactly this executable (never search PATH via argv[0]).
+    const fa_ptr: ?*const anyopaque = &fa;
     const rc = if (@import("builtin").os.tag == .linux)
         posix_spawn(&pid, "/proc/self/exe", fa_ptr, null, &argv, environ)
-    else
-        posix_spawnp(&pid, self, fa_ptr, null, &argv, environ);
+    else if (@import("builtin").os.tag == .macos) blk: {
+        var exe_buf: [1024]u8 = undefined;
+        var exe_len: u32 = exe_buf.len;
+        if (_NSGetExecutablePath(&exe_buf, &exe_len) != 0) break :blk @as(c_int, -1);
+        break :blk posix_spawn(&pid, @ptrCast(&exe_buf), fa_ptr, null, &argv, environ);
+    } else return null;
     if (rc != 0) return null;
     const deadline = sync.now() + 5 * std.time.ns_per_s;
     while (sync.now() < deadline) {

@@ -68,15 +68,15 @@ fn checkNeighborHoriz(d: *const Desk, slot: u32, me: *const elements.Element, f:
     if (e.label_len == 0 or e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) return;
     if (e.id == me.parent or e.label_hash == me.label_hash) return;
     const g = e.frame;
-    const ov_y = @min(f.y + f.h, g.y + g.h) - @max(f.y, g.y);
-    if (ov_y * 2 < @min(f.h, g.h)) return;
+    const ov_y: i64 = @min(@as(i64, f.y) + f.h, @as(i64, g.y) + g.h) - @max(@as(i64, f.y), g.y);
+    if (ov_y * 2 < @min(@as(i64, f.h), g.h)) return;
     const text = e.role == 5 or e.role == 3 or e.role == 15 or e.role == 16;
-    const gap_l: i64 = @as(i64, f.x) - (g.x + g.w);
+    const gap_l: i64 = @as(i64, f.x) - (@as(i64, g.x) + g.w);
     if (gap_l >= -2 and ((text and !out[0].text) or (text == out[0].text and gap_l < best_gap[0]))) {
         out[0] = .{ .hash = e.label_hash, .text = text };
         best_gap[0] = gap_l;
     }
-    const gap_r: i64 = @as(i64, g.x) - (f.x + f.w);
+    const gap_r: i64 = @as(i64, g.x) - (@as(i64, f.x) + f.w);
     if (gap_r >= -2 and ((text and !out[1].text) or (text == out[1].text and gap_r < best_gap[1]))) {
         out[1] = .{ .hash = e.label_hash, .text = text };
         best_gap[1] = gap_r;
@@ -89,15 +89,15 @@ fn checkNeighborVert(d: *const Desk, slot: u32, me: *const elements.Element, f: 
     if (e.label_len == 0 or e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) return;
     if (e.id == me.parent or e.label_hash == me.label_hash) return;
     const g = e.frame;
-    const ov_x = @min(f.x + f.w, g.x + g.w) - @max(f.x, g.x);
-    if (ov_x * 2 < @min(f.w, g.w)) return;
+    const ov_x: i64 = @min(@as(i64, f.x) + f.w, @as(i64, g.x) + g.w) - @max(@as(i64, f.x), g.x);
+    if (ov_x * 2 < @min(@as(i64, f.w), g.w)) return;
     const text = e.role == 5 or e.role == 3 or e.role == 15 or e.role == 16;
-    const gap_a: i64 = @as(i64, f.y) - (g.y + g.h);
+    const gap_a: i64 = @as(i64, f.y) - (@as(i64, g.y) + g.h);
     if (gap_a >= -2 and ((text and !out[2].text) or (text == out[2].text and gap_a < best_gap[2]))) {
         out[2] = .{ .hash = e.label_hash, .text = text };
         best_gap[2] = gap_a;
     }
-    const gap_b: i64 = @as(i64, g.y) - (f.y + f.h);
+    const gap_b: i64 = @as(i64, g.y) - (@as(i64, f.y) + f.h);
     if (gap_b >= -2 and ((text and !out[3].text) or (text == out[3].text and gap_b < best_gap[3]))) {
         out[3] = .{ .hash = e.label_hash, .text = text };
         best_gap[3] = gap_b;
@@ -114,7 +114,7 @@ pub fn neighbors(d: *const Desk, slot: u32) [4]Nbr {
         if (w.spatial_valid and d.cfg.display_w >= desk_mod.spatial_bands and d.cfg.display_h >= desk_mod.spatial_bands) {
             // Exact Y-band scan for left/right neighbors + overflow band
             const y0 = Desk.bandOf(f.y, d.cfg.display_h) -| 2;
-            const y1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.y + f.h, d.cfg.display_h) + 2);
+            const y1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.y +| f.h, d.cfg.display_h) + 2);
             var yb = y0;
             while (yb <= y1) : (yb += 1) {
                 var cur = w.y_head[yb];
@@ -128,7 +128,7 @@ pub fn neighbors(d: *const Desk, slot: u32) [4]Nbr {
             }
             // Exact X-band scan for above/below neighbors + overflow band
             const x0 = Desk.bandOf(f.x, d.cfg.display_w) -| 2;
-            const x1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.x + f.w, d.cfg.display_w) + 2);
+            const x1 = @min(desk_mod.spatial_bands - 1, Desk.bandOf(f.x +| f.w, d.cfg.display_w) + 2);
             var xb = x0;
             while (xb <= x1) : (xb += 1) {
                 var cur = w.x_head[xb];
