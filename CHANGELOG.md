@@ -4,6 +4,8 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+## [0.0.1.rc-05] — Preview
+
 ### Added
 
 - Deterministic context engine for the OpenAI agent path (`core/src/session.zig`, `ctx_budget.zig`, `ctx_compact.zig`, `ctx_compile.zig`, `agent_ctx.zig`): bounded protected, working, episodic and observation memory with provenance and revisions; per-model token limits with exact, estimated and unknown accounting; admission before dispatch; deterministic incremental compaction with hysteresis; rotation of a chained conversation near capacity; a typed capacity error when mandatory context cannot fit. `zig build bench-context` measures it.
@@ -32,6 +34,15 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 - The macOS floating bar uses system controls throughout: plain Liquid Glass that follows the light or dark appearance instead of a fixed cyan tint, glass bezel buttons (`NSBezelStyleGlass`, circular border, primary tint for Stop) for the microphone, Stop and the corner pause control, and the system spinner as the activity indicator. The narration bubble is system glass instead of forced white, without the drawn cursor marker. Earlier releases than macOS 26 fall back to borderless symbol buttons on a blur.
 - The macOS floating HUD now renders exclusively from the runtime's authoritative snapshot and capabilities (`mac_hud_model.zig`), separating microphone state, transient notifications and terminal outcomes.
 - macOS ScreenCaptureKit and fragile AppKit/Foundation calls now route through the SDK-compiled Objective-C adapters, keeping all policy, locking, wait-slot bookkeeping and state management in Zig while removing `core/runtime/mac_block.zig` (manual `_NSConcreteStackBlock` construction) and manual `objc_msgSend_stret` branching on x86_64. `activateIgnoringOtherApps:` now uses `-[NSApplication activate]` on macOS 14+ with an availability-guarded fallback.
+
+### Security
+
+- Consequential-action and prompt-injection checks now recognize words split by zero-width characters or soft hyphens (see the remaining limits in `docs/reference.md`). Keypad Enter and key combinations such as Shift+Command+D count as consequential in procedures.
+- Malformed, oversized or excess provider safety checks are refused instead of dropped, and truncated arguments for typed text, function calls and modifier keys are rejected. Unrecognized multi-character key names are no longer typed as text. Batch summaries give only the length of typed text.
+- Provider connections require `wss://` or `https://`, header values with control characters are rejected, direct WebSocket handshakes have socket timeouts, and a failed send closes the connection. API key buffers are wiped after use.
+- The local service socket lives in an owner-only folder and accepts only connections from the same user. When `TMPDIR` is set the path is now `$TMPDIR/moonwake-<uid>/service.sock`.
+- `desk proc save` and `load` accept only regular files, do not follow symbolic links and create files with mode 0600. Oversized files and malformed procedure records are rejected.
+- The installer validates version strings, rejects archives with special files or unsafe link targets, and treats the install prefix as literal text.
 
 ### Fixed
 
@@ -75,6 +86,9 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 - MCP and service: an oversized request is reported as soon as its line ends; a receive timeout no longer dispatches an unfinished request; a reply cut short ends the session instead of merging with the next reply; a torn CLI record is repaired only on its own output stream.
 - macOS: the confirmation dialog uses the same normalized timeout as the engine; the success flash is no longer cleared by the next re-render of the same state; ScreenCaptureKit frames from a stopped stream are ignored after a restart. The C runtime ABI test builds without `<malloc.h>`.
 - macOS ABI: fixed both `orderFrontRegardless` calls that passed a spurious `null` argument to a zero-argument selector (`mac_glass.zig`, `mac_hud_shot.zig`), fixed ARM64 Objective-C `BOOL` method encodings (`"c"` vs `@encode(BOOL)` `"B"`) for `MoonwakeFloatPanel.canBecomeKeyWindow` and `control:textView:doCommandBySelector:`, disposed failed class pairs on registration error, and released `CFArray`, `CGImage` and `NSBitmapImageRep` in the Debug screenshot helper (`mac_hud_shot.zig`).
+- Invalid UTF-8 in long typed text could loop forever, and invalid WebSocket frames or empty server-sent events were accepted.
+- Desktop map and vision: checkboxes, links and tabs are no longer merged away as wrappers, ambiguous template matches are detected whichever match is visited first, and window order and element counts stay correct after restacking or moving an element between windows.
+- Runtime: a data race on procedure ownership between threads is removed, Xlib is initialized once across workers, and a contended output pipe no longer spins. On macOS, launching an app no longer leaves zombie processes.
 
 ## [0.0.1.rc-04] — Preview
 
@@ -206,7 +220,8 @@ First release candidate on the road to `0.0.1` stable. Adds prebuilt macOS (`arm
 
 See the README's *Limitations* section. In short: this is a research preview and not production-ready. Screenshots sent on model escalation are not redacted. Linux control needs X11 or XWayland. The binary needs glibc 2.36 or newer. Voice input is available on macOS only.
 
-[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-04...HEAD
+[Unreleased]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-05...HEAD
+[0.0.1.rc-05]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-04...v0.0.1.rc-05
 [0.0.1.rc-04]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-03...v0.0.1.rc-04
 [0.0.1.rc-03]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-02...v0.0.1.rc-03
 [0.0.1.rc-02]: https://github.com/ferxalb/aether-moonwake/compare/v0.0.1.rc-01...v0.0.1.rc-02
