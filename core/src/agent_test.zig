@@ -392,3 +392,31 @@ test "agent: the exact proposal count skips unsupported keypresses; typed text i
         try testing.expect(labelled);
     }
 }
+
+test "agent: a rejected safety check still blocks the function calls sent with it" {
+    const checks = [_][]const u8{ "{\"id\":\"" ++ @as([provider.max_id + 1]u8, @splat('x')) ++ "\"}", "{\"id\":\"\"}", "{\"code\":\"x\"}" };
+    inline for (checks) |check| {
+        var a: Agent = .{};
+        var s: provider.Scratch = .{};
+        a.start(0, 1, "goal");
+        _ = try expectCmd(&a, .capture);
+        a.observed(1, 1);
+        const rid = (try expectCmd(&a, .send)).send;
+        a.requestSent(1);
+        const item = "{\"type\":\"response.output_item.done\",\"item\":";
+        const events = [_][]const u8{
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}",
+            item ++ "{\"type\":\"computer_call\",\"call_id\":\"c\",\"actions\":[{\"type\":\"click\",\"x\":1,\"y\":1}],\"pending_safety_checks\":[" ++ check ++ "]}}",
+            item ++ "{\"type\":\"function_call\",\"call_id\":\"f1\",\"name\":\"open_app\",\"arguments\":\"{}\"}}",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}",
+        };
+        for (events) |e| {
+            const ev = openai.decodeResponsesEvent(e, &s);
+            a.providerEvent(2, rid, ev, &s);
+        }
+        while (a.nextCmd()) |cmd| switch (cmd) {
+            .run_function, .propose, .ask_safety => return error.SafetyBypass,
+            else => {},
+        };
+    }
+}

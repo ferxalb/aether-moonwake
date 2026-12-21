@@ -42,7 +42,7 @@ pub fn commitProposals(a: *Agent) void {
     a.proposal_extra_batch = false;
     a.proposal_extra_fn = false;
 
-    const batch_had_safety = a.have_batch and a.batch.n_safety > 0;
+    const batch_had_safety = a.have_batch and (a.batch.n_safety > 0 or a.batch.safety_present);
     var batch_malformed = false;
     if (a.have_batch) {
         if (a.batch.n_invalid > 0 or a.batch.n == 0 or a.batch.call_id_len == 0) {

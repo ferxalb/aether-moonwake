@@ -234,13 +234,8 @@ pub fn linkSteer(rt: *Runtime, l: *Link, job: LinkJob) void {
     if (job.req_id != rt.link_current_req.load(.acquire)) return; // abandoned before send
     const body = rt.req_bufs[job.buf][0..job.len];
     if (l.mode == .ws and l.ws.open) {
-        l.ws.sendText(body) catch {
-            const s = rt.acquireScratch() orelse return;
-            s.failure = .{};
-            s.failure.set("steer send failed");
-            rt.post(.{ .kind = .provider_event, .a = job.req_id, .ev = .steer_failed, .scratch = s });
-            return;
-        };
+        // The failed write closed the connection: report it lost so the agent restarts the remote chain.
+        l.ws.sendText(body) catch |e| rt.linkFailed(l, e);
         return;
     }
     const s = rt.acquireScratch() orelse return;

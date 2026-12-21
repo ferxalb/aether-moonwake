@@ -208,6 +208,7 @@ pub fn decodeComputerCall(item: []const u8, b: *provider.Batch) void {
     b.n = 0;
     b.n_invalid = 0;
     b.n_safety = 0;
+    b.safety_present = false;
     b.arena_len = 0;
     provider.copyId(&b.call_id, &b.call_id_len, json.rawStr(item, "call_id") orelse "");
     if (json.get(item, "actions")) |arr| {
@@ -220,6 +221,7 @@ pub fn decodeComputerCall(item: []const u8, b: *provider.Batch) void {
         if (!json.isNull(arr)) {
             var it = json.ArrayIter.init(arr);
             while (it.next()) |c| {
+                b.safety_present = true;
                 if (b.n_safety == provider.max_safety) {
                     invalid(b);
                     break;
