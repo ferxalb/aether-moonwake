@@ -13,6 +13,7 @@ const abi = @import("abi.zig");
 const desk_mod = @import("desk.zig");
 const resolve = @import("resolve.zig");
 const policy = @import("policy.zig");
+const unite = @import("framediff.zig").unite;
 const Desk = desk_mod.Desk;
 const Rect = abi.Rect;
 
@@ -75,20 +76,22 @@ fn rectArea(r: Rect) u64 {
     return @as(u64, @intCast(@max(r.w, 0))) * @as(u64, @intCast(@max(r.h, 0)));
 }
 
-fn unionRect(a: Rect, b: Rect) Rect {
-    const x0 = @min(a.x, b.x);
-    const y0 = @min(a.y, b.y);
-    const x1 = @max(a.x + a.w, b.x + b.w);
-    const y1 = @max(a.y + a.h, b.y + b.h);
-    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+/// The part of `r` on the display, or null when none of it is visible.
+fn visiblePart(d: *const Desk, r: Rect) ?Rect {
+    const x0 = std.math.clamp(@as(i64, r.x), 0, d.cfg.display_w);
+    const y0 = std.math.clamp(@as(i64, r.y), 0, d.cfg.display_h);
+    const x1 = std.math.clamp(@as(i64, r.x) + r.w, 0, d.cfg.display_w);
+    const y1 = std.math.clamp(@as(i64, r.y) + r.h, 0, d.cfg.display_h);
+    if (x1 <= x0 or y1 <= y0) return null;
+    return .{ .x = @intCast(x0), .y = @intCast(y0), .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
 }
 
 fn addRect(p: *Plan, r: Rect, cap: u8) void {
-    // merge into an overlapping rect first
-    var i: u8 = 0;
+    if (cap == 0) return;
+    var i: u8 = 0; // merge into an overlapping rect first
     while (i < p.n_rects) : (i += 1) {
         if (desk_mod.intersects(p.rects[i], r)) {
-            p.rects[i] = unionRect(p.rects[i], r);
+            p.rects[i] = unite(p.rects[i], r);
             return;
         }
     }
@@ -97,8 +100,8 @@ fn addRect(p: *Plan, r: Rect, cap: u8) void {
         p.n_rects += 1;
         return;
     }
-    // out of slots: fold into the nearest-sized rect (bounded work, never drops damage)
-    p.rects[p.n_rects - 1] = unionRect(p.rects[p.n_rects - 1], r);
+    // out of slots: fold into the last rect (bounded work, never drops damage)
+    p.rects[p.n_rects - 1] = unite(p.rects[p.n_rects - 1], r);
 }
 
 /// Choose the cheapest sufficient observation.
@@ -189,8 +192,8 @@ pub fn plan(d: *const Desk, req: Request) Plan {
         if (!d.store.live[i] or n.win != damaged_win) continue;
         if (n.changed_ns < w.last_damage_ns -| 1_000_000 or n.nflags & desk_mod.NodeFlag.fp_dirty == 0) continue;
         const e = &d.store.elems[i];
-        if (e.frame.w <= 0 or e.frame.h <= 0 or e.role == 1) continue;
-        addRect(&p, e.frame, req.max_crops);
+        // Clipped before merging: a union within the display always fits in Rect, so no visible damage is cut off.
+        if (e.role != 1) if (visiblePart(d, e.frame)) |r| addRect(&p, r, req.max_crops);
     }
     for (p.rects[0..p.n_rects]) |r| crop_px += rectArea(r);
     if (p.n_rects > 0 and crop_px <= req.crop_budget_px and crop_px * 2 < rectArea(w.bounds)) {

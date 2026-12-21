@@ -61,9 +61,14 @@ pub fn keychainLoad(account: []const u8, out: []u8) ?[]const u8 {
     if (cf.SecItemCopyMatching(q, &res) != cf.errSecSuccess) return null;
     const data = res orelse return null;
     defer cf.CFRelease(data);
-    const n: usize = @intCast(cf.CFDataGetLength(data));
+    const raw_len = cf.CFDataGetLength(data);
+    if (raw_len < 0) return null;
+    const n: usize = @intCast(raw_len);
     if (n > out.len) return null;
-    @memcpy(out[0..n], cf.CFDataGetBytePtr(data)[0..n]);
+    if (n > 0) {
+        const ptr = cf.CFDataGetBytePtr(data);
+        @memcpy(out[0..n], ptr[0..n]);
+    }
     return out[0..n];
 }
 
@@ -125,24 +130,62 @@ pub fn requestScreenRecording() bool {
 }
 
 extern "c" var environ: [*:null]?[*:0]u8;
+extern "c" fn posix_spawn_file_actions_init(fa: *anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_destroy(fa: *anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_addopen(fa: *anyopaque, fd: c_int, path: [*:0]const u8, oflag: c_int, mode: c_uint) c_int;
+
+var launched_mu: sync.Mutex = .{};
+var launched: [16]std.c.pid_t = @splat(0);
+
+fn reapLaunchedLocked() ?usize {
+    var free: ?usize = null;
+    for (&launched, 0..) |*p, i| {
+        if (p.* > 0) {
+            var st: c_int = 0;
+            const r = std.c.waitpid(p.*, &st, 1); // WNOHANG
+            if (r == p.* or r < 0) p.* = 0;
+        }
+        if (p.* == 0 and free == null) free = i;
+    }
+    return free;
+}
 
 /// Launches or activates an application by name with /usr/bin/open (LaunchServices resolves the name). Waits up
-/// to `timeout_ns` for open(1) to exit. Returns false if the app does not exist.
+/// to `timeout_ns` for open(1) to exit. Returns false if the app does not exist or the name is unsafe.
 pub fn openApp(name: []const u8, timeout_ns: u64) bool {
-    if (name.len == 0 or name.len > 200) return false;
-    for (name) |ch| if (ch == 0) return false;
+    if (name.len == 0 or name.len > 200 or name[0] == '-') return false;
+    for (name) |ch| if (ch < 0x20 or ch == 0x7F or ch == '/') return false;
+    launched_mu.lock();
+    const slot = reapLaunchedLocked();
+    launched_mu.unlock();
+    var fa: [256]u8 align(16) = undefined;
+    if (posix_spawn_file_actions_init(&fa) != 0) return false;
+    defer _ = posix_spawn_file_actions_destroy(&fa);
+    if (posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", 0, 0) != 0 or
+        posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", 1, 0) != 0 or
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", 1, 0) != 0)
+    {
+        return false;
+    }
     var nbuf: [256]u8 = undefined;
     @memcpy(nbuf[0..name.len], name);
     nbuf[name.len] = 0;
     const argv = [_:null]?[*:0]const u8{ "/usr/bin/open", "-a", @ptrCast(&nbuf), null };
     var pid: std.c.pid_t = 0;
-    if (std.c.posix_spawn(&pid, "/usr/bin/open", null, null, @ptrCast(&argv), @ptrCast(environ)) != 0) return false;
+    if (std.c.posix_spawn(&pid, "/usr/bin/open", @ptrCast(&fa), null, @ptrCast(&argv), @ptrCast(environ)) != 0) return false;
     const deadline = sync.now() + timeout_ns;
     while (true) {
         var status: c_int = 0;
         const r = std.c.waitpid(pid, &status, 1); // WNOHANG
         if (r == pid) return (status & 0x7f) == 0 and ((status >> 8) & 0xff) == 0;
-        if (sync.now() > deadline) return true; // still running: LaunchServices is slow, the launch is under way
+        if (sync.now() > deadline) {
+            if (slot) |idx| {
+                launched_mu.lock();
+                if (launched[idx] == 0) launched[idx] = pid;
+                launched_mu.unlock();
+            }
+            return true; // still running: LaunchServices is slow, the launch is under way
+        }
         sync.sleepNs(5 * std.time.ns_per_ms);
     }
 }

@@ -18,6 +18,9 @@ odl_x11 *odl_x11_open(int enable_overlay);
 /* Destroys the overlay, closes the connection and frees c; NULL is ignored. */
 void odl_x11_close(odl_x11 *c);
 
+/* Initializes Xlib threading and the non-fatal error handler exactly once across worker threads. */
+void odl_x11_init_threads(void);
+
 /* X error handler that ignores errors: windows may vanish between any two requests. */
 int odl_x11_ignore_errors(Display *d, XErrorEvent *e);
 

@@ -276,3 +276,29 @@ test "repeated rows in separate row containers resolve by their row label" {
     try testing.expectEqual(Status.exact, r.status);
     try testing.expectEqual(d.store.find(golf_open).?, r.slot);
 }
+
+test "wrapper deduplication uses correct role codes for interactive controls vs static text" {
+    const isWrapperRole = @import("resolve_answer.zig").isWrapperRole;
+    try testing.expect(isWrapperRole(5)); // statictext
+    try testing.expect(isWrapperRole(12)); // group
+    try testing.expect(isWrapperRole(21)); // image
+    try testing.expect(!isWrapperRole(6)); // checkbox
+    try testing.expect(!isWrapperRole(10)); // link
+    try testing.expect(!isWrapperRole(13)); // tab
+    var f = try Fixture.init();
+    defer f.t.deinit();
+    const d = f.t.d;
+    d.beginSnapshot(f.w);
+    _ = d.upsert(1, f.w, testUp(1, 0, 1, abi.AxFlag.enabled, .{ .x = 0, .y = 0, .w = 400, .h = 200 }, "Win", ""));
+    // Button containing a checkbox with the same label: must stay ambiguous, not deduplicated.
+    _ = d.upsert(1, f.w, testUp(2, 1, 2, abi.AxFlag.enabled, .{ .x = 10, .y = 10, .w = 100, .h = 40 }, "Accept", ""));
+    _ = d.upsert(1, f.w, testUp(3, 2, 6, abi.AxFlag.enabled, .{ .x = 12, .y = 12, .w = 90, .h = 36 }, "Accept", ""));
+    // Link wrapping an identical link: must deduplicate to one hit.
+    _ = d.upsert(1, f.w, testUp(4, 1, 10, abi.AxFlag.enabled, .{ .x = 10, .y = 80, .w = 100, .h = 30 }, "Docs", ""));
+    _ = d.upsert(1, f.w, testUp(5, 4, 10, abi.AxFlag.enabled, .{ .x = 10, .y = 80, .w = 100, .h = 30 }, "Docs", ""));
+    d.endSnapshot(1, f.w);
+    const q1 = parseQuery("Accept");
+    try testing.expectEqual(Status.ambiguous, resolveQuery(d, &q1).status);
+    const q2 = parseQuery("Docs");
+    try testing.expectEqual(Status.exact, resolveQuery(d, &q2).status);
+}

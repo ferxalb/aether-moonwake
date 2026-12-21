@@ -155,15 +155,20 @@ pub fn resolveAnchor(d: *Desk, a: *const Anchor, now: u64, frame: ?vision.Frame)
     var best_ev: u16 = 0;
     var second: u16 = 0;
     var second_slot: u32 = 0;
+    // Incremental updates leave the band index invalid: rebuild once here, not a full node scan per candidate.
+    for (d.wins, 0..) |*w, wi| {
+        if (w.live and !w.spatial_valid and windowAllowed(d, a, @intCast(wi))) d.rebuildSpatial(@intCast(wi));
+    }
     for (d.nodes, 0..) |*n, i| {
         if (!d.store.live[i] or n.win == desk_mod.no_win) continue;
         if (!windowAllowed(d, a, n.win)) continue;
         var ev: u16 = 0;
-        var sc = scoreCandidate(d, a, @intCast(i), now, frame, &ev, second);
+        const tc_match = a.title_class != 0 and d.wins[n.win].title_class == a.title_class;
+        const floor = if (tc_match) second -| 25 else second;
+        var sc = scoreCandidate(d, a, @intCast(i), now, frame, &ev, floor);
         if (sc == 0) continue;
         // Prefer the window whose title class matches (two windows of one app).
-        const w = &d.wins[n.win];
-        if (a.title_class != 0 and w.title_class == a.title_class) sc = @min(1000, sc + 25);
+        if (tc_match) sc = @min(1000, sc + 25);
         if (sc > best) {
             second = best;
             second_slot = best_slot;

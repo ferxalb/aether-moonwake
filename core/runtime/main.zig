@@ -217,6 +217,7 @@ pub fn main(init: std.process.Init) u8 {
 
     @import("model_preferences.zig").apply(&f);
     var key_buf: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
     const key = loadKey(&key_buf);
     const sigset = signals.blockSignals(); // before any runtime thread exists, so all of them inherit the mask
     const rt = rtm.Runtime.create(gpa, .{

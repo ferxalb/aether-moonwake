@@ -93,10 +93,10 @@ pub const RegionDiff = struct {
 
 /// Compare region `r` of `a` and `b` (same geometry). SIMD over rows: 16 pixels per step.
 pub fn regionDiff(a: Frame, b: Frame, r: Rect, thresh: u32) ?RegionDiff {
-    if (a.w != b.w or a.h != b.h) return null;
+    if (!a.valid() or !b.valid() or a.w != b.w or a.h != b.h) return null;
     const c = a.clip(r) orelse return null;
     const w: usize = @intCast(c.w);
-    var out: RegionDiff = .{ .changed = 0, .sad = 0, .total_px = @intCast(c.w * c.h) };
+    var out: RegionDiff = .{ .changed = 0, .sad = 0, .total_px = @intCast(@as(u64, @intCast(c.w)) * @as(u64, @intCast(c.h))) };
     const V = @Vector(64, u8);
     const mask_a: @Vector(64, u8) = comptime blk: {
         var m: [64]u8 = undefined;
@@ -105,11 +105,12 @@ pub fn regionDiff(a: Frame, b: Frame, r: Rect, thresh: u32) ?RegionDiff {
     };
     var y: usize = 0;
     while (y < @as(usize, @intCast(c.h))) : (y += 1) {
-        const off = (@as(usize, @intCast(c.y)) + y) * a.stride + @as(usize, @intCast(c.x)) * 4;
+        const off_a = (@as(usize, @intCast(c.y)) + y) * a.stride + @as(usize, @intCast(c.x)) * 4;
+        const off_b = (@as(usize, @intCast(c.y)) + y) * b.stride + @as(usize, @intCast(c.x)) * 4;
         var i: usize = 0;
         while (i + 16 <= w) : (i += 16) {
-            const va: V = a.px[off + i * 4 ..][0..64].*;
-            const vb: V = b.px[off + i * 4 ..][0..64].*;
+            const va: V = a.px[off_a + i * 4 ..][0..64].*;
+            const vb: V = b.px[off_b + i * 4 ..][0..64].*;
             // Wrapping subtraction: max >= min lane by lane, so it never wraps and equals the scalar @abs below. A
             // checked vector subtraction here makes ReleaseSafe aarch64 builds report a false overflow whenever d != 0.
             const d = (@max(va, vb) -% @min(va, vb)) & mask_a;
@@ -125,8 +126,9 @@ pub fn regionDiff(a: Frame, b: Frame, r: Rect, thresh: u32) ?RegionDiff {
             }
         }
         while (i < w) : (i += 1) {
-            const o = off + i * 4;
-            const s: u32 = @as(u32, @intCast(@abs(@as(i32, a.px[o]) - b.px[o]))) + @abs(@as(i32, a.px[o + 1]) - b.px[o + 1]) + @abs(@as(i32, a.px[o + 2]) - b.px[o + 2]);
+            const oa = off_a + i * 4;
+            const ob = off_b + i * 4;
+            const s: u32 = @as(u32, @intCast(@abs(@as(i32, a.px[oa]) - b.px[ob]))) + @abs(@as(i32, a.px[oa + 1]) - b.px[ob + 1]) + @abs(@as(i32, a.px[oa + 2]) - b.px[ob + 2]);
             out.sad += s;
             out.changed += @intFromBool(s > thresh);
         }
@@ -213,7 +215,7 @@ pub fn matchTemplate(f: Frame, tpl: []const u8, tw: u32, th: u32, search: Rect, 
     while (y <= maxy) : (y += 2) {
         var x: u32 = 0;
         while (x <= maxx) : (x += 2) {
-            const cost = costAt(lum, sw, tpl, tw, th, x, y, 2, mode, tmean, @min(best, second) +| 0);
+            const cost = costAt(lum, sw, tpl, tw, th, x, y, 2, mode, tmean, second);
             evaluated += 1;
             if (cost < best) {
                 // The old best becomes the runner-up when it is far enough from the new best.

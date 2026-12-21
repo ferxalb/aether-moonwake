@@ -321,3 +321,102 @@ test "agent: a user pause suspends like a takeover, ignores repeats and resumes 
     try testing.expectEqual(@as(u32, 2), a.gen);
     _ = try expectCmd(&a, .capture);
 }
+
+test "agent: invalid UTF-8 type_text terminates, summarizeBatch redacts text, and unknown keypress is rejected" {
+    var a: Agent = .{};
+    a.start(0, 1, "goal");
+    _ = try expectCmd(&a, .capture);
+    a.observed(1, 1);
+    const rid = (try expectCmd(&a, .send)).send;
+    a.requestSent(1);
+    var s: provider.Scratch = .{};
+    _ = openai.decodeResponsesEvent("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_u\"}}", &s);
+    a.providerEvent(1, rid, .started, &s);
+    // Build a 270-byte type_text payload: 'A' followed by 269 continuation bytes (0x80).
+    s.batch = .{ .n = 1 };
+    provider.copyId(&s.batch.call_id, &s.batch.call_id_len, "call_utf8");
+    var bad: [270]u8 = undefined;
+    bad[0] = 'A';
+    @memset(bad[1..], 0x80);
+    const r = s.batch.store(&bad).?;
+    s.batch.actions[0] = .{ .kind = .type_text, .text_off = r[0], .text_len = r[1] };
+    a.providerEvent(2, rid, .computer_call, &s);
+    const done = openai.decodeResponsesEvent("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_u\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}", &s);
+    a.providerEvent(3, rid, done, &s);
+    var saw_propose = false;
+    while (a.nextCmd()) |c| if (c == .propose) {
+        saw_propose = true;
+    };
+    try testing.expect(saw_propose);
+
+    // summarizeBatch must never leak typed secret bytes into .action notes.
+    a.batch = .{ .n = 1 };
+    const sr = a.batch.store("super-secret-pw").?;
+    a.batch.actions[0] = .{ .kind = .type_text, .text_off = sr[0], .text_len = sr[1] };
+    a.summarizeBatch();
+    while (a.nextCmd()) |c| if (c == .note) {
+        try testing.expect(std.mem.indexOf(u8, c.note.text, "super-secret-pw") == null);
+    };
+
+    // Unrecognized 1..4 byte keypress ("F13") must NOT fall back to type_text.
+    a.n_exec = 0;
+    a.batch = .{ .n = 1 };
+    const kr = a.batch.store("F13").?;
+    a.batch.actions[0] = .{ .kind = .keypress, .text_off = kr[0], .text_len = kr[1] };
+    a.executeBatch();
+    try testing.expectEqual(@as(u8, 0), a.n_exec);
+}
+
+test "agent: the exact proposal count skips unsupported keypresses; typed text is labelled in bytes" {
+    // 2560 bytes of text take 10 of the 20 proposal slots and leave 15 keypresses: 10 supported ones still fit.
+    for ([_]struct { supported: usize, want_exec: u8 }{ .{ .supported = 10, .want_exec = 20 }, .{ .supported = 11, .want_exec = 0 } }) |case| {
+        var a: Agent = .{};
+        a.start(0, 1, "goal");
+        _ = try expectCmd(&a, .capture);
+        a.have_batch = true;
+        a.batch = .{ .n = provider.max_actions };
+        provider.copyId(&a.batch.call_id, &a.batch.call_id_len, "call_k");
+        const text: [2560]u8 = @splat('x');
+        const t = a.batch.store(&text).?;
+        a.batch.actions[0] = .{ .kind = .type_text, .text_off = t[0], .text_len = t[1] };
+        for (a.batch.actions[1..], 0..) |*act, i| {
+            const k = a.batch.store(if (i < case.supported) "Enter" else "F13").?;
+            act.* = .{ .kind = .keypress, .text_off = k[0], .text_len = k[1] };
+        }
+        a.commitProposals();
+        try testing.expectEqual(case.want_exec, a.n_exec);
+        var labelled = false;
+        while (a.nextCmd()) |c| if (c == .note and std.mem.indexOf(u8, c.note.text, "2560 bytes") != null) {
+            labelled = true;
+        };
+        try testing.expect(labelled);
+    }
+}
+
+test "agent: a rejected safety check still blocks the function calls sent with it" {
+    const checks = [_][]const u8{ "{\"id\":\"" ++ @as([provider.max_id + 1]u8, @splat('x')) ++ "\"}", "{\"id\":\"\"}", "{\"code\":\"x\"}" };
+    inline for (checks) |check| {
+        var a: Agent = .{};
+        var s: provider.Scratch = .{};
+        a.start(0, 1, "goal");
+        _ = try expectCmd(&a, .capture);
+        a.observed(1, 1);
+        const rid = (try expectCmd(&a, .send)).send;
+        a.requestSent(1);
+        const item = "{\"type\":\"response.output_item.done\",\"item\":";
+        const events = [_][]const u8{
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}",
+            item ++ "{\"type\":\"computer_call\",\"call_id\":\"c\",\"actions\":[{\"type\":\"click\",\"x\":1,\"y\":1}],\"pending_safety_checks\":[" ++ check ++ "]}}",
+            item ++ "{\"type\":\"function_call\",\"call_id\":\"f1\",\"name\":\"open_app\",\"arguments\":\"{}\"}}",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}",
+        };
+        for (events) |e| {
+            const ev = openai.decodeResponsesEvent(e, &s);
+            a.providerEvent(2, rid, ev, &s);
+        }
+        while (a.nextCmd()) |cmd| switch (cmd) {
+            .run_function, .propose, .ask_safety => return error.SafetyBypass,
+            else => {},
+        };
+    }
+}

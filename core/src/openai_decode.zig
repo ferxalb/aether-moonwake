@@ -90,24 +90,27 @@ pub fn decodeResponsesEvent(data: []const u8, s: *provider.Scratch) provider.Eve
         return .{ .completed = u };
     }
     if (std.mem.eql(u8, ty, "response.steer.accepted")) {
+        s.steer_id_len = 0;
         if (json.path(data, &.{ "steer", "id" })) |v| {
             var sb: [provider.max_id]u8 = undefined;
-            if (json.str(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
+            if (json.strExact(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
         }
         return .steer_accepted;
     }
     if (std.mem.eql(u8, ty, "response.steer.pending")) {
+        s.steer_id_len = 0;
         if (json.path(data, &.{ "steer", "id" })) |v| {
             var sb: [provider.max_id]u8 = undefined;
-            if (json.str(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
+            if (json.strExact(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
         }
         return .steer_pending;
     }
     if (std.mem.eql(u8, ty, "response.steer.failed")) {
+        s.steer_id_len = 0;
         s.failure = .{};
         if (json.path(data, &.{ "steer", "id" })) |v| {
             var sb: [provider.max_id]u8 = undefined;
-            if (json.str(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
+            if (json.strExact(v, &sb)) |sid| provider.copyId(&s.steer_id, &s.steer_id_len, sid);
         }
         fillFailure(&s.failure, json.get(data, "error"));
         return .steer_failed;
@@ -170,12 +173,15 @@ pub fn decodeItem(item: []const u8, s: *provider.Scratch) provider.Event {
         provider.copyId(&c.call_id, &c.call_id_len, json.rawStr(item, "call_id") orelse "");
         provider.copyId(&c.name, &c.name_len, json.rawStr(item, "name") orelse "");
         if (json.get(item, "arguments")) |a| {
-            const args = json.str(a, &c.args) orelse "";
+            const args = json.strExact(a, &c.args) orelse {
+                c.name_len = 0; // mark malformed so the call is refused instead of forwarding truncated JSON
+                c.args_len = 0;
+                return .function_call;
+            };
             if (args.ptr != &c.args) {
-                const n = @min(args.len, c.args.len);
-                @memcpy(c.args[0..n], args[0..n]);
-                c.args_len = @intCast(n);
-            } else c.args_len = @intCast(args.len);
+                @memcpy(c.args[0..args.len], args);
+            }
+            c.args_len = @intCast(args.len);
         }
         return .function_call;
     }
@@ -202,6 +208,7 @@ pub fn decodeComputerCall(item: []const u8, b: *provider.Batch) void {
     b.n = 0;
     b.n_invalid = 0;
     b.n_safety = 0;
+    b.safety_present = false;
     b.arena_len = 0;
     provider.copyId(&b.call_id, &b.call_id_len, json.rawStr(item, "call_id") orelse "");
     if (json.get(item, "actions")) |arr| {
@@ -211,22 +218,36 @@ pub fn decodeComputerCall(item: []const u8, b: *provider.Batch) void {
         addAction(b, a);
     }
     if (json.get(item, "pending_safety_checks")) |arr| {
-        var it = json.ArrayIter.init(arr);
-        while (it.next()) |c| {
-            if (b.n_safety == provider.max_safety) break;
-            const sc = &b.safety[b.n_safety];
-            sc.* = .{};
-            provider.copyId(&sc.id, &sc.id_len, json.rawStr(c, "id") orelse continue);
-            if (json.rawStr(c, "code")) |code| provider.copyId(&sc.code, &sc.code_len, code);
-            if (json.get(c, "message")) |m| {
-                const t = json.str(m, &sc.message) orelse "";
-                if (t.ptr != &sc.message) {
-                    const n = @min(t.len, sc.message.len);
-                    @memcpy(sc.message[0..n], t[0..n]);
-                    sc.message_len = @intCast(n);
-                } else sc.message_len = @intCast(t.len);
+        if (!json.isNull(arr)) {
+            var it = json.ArrayIter.init(arr);
+            while (it.next()) |c| {
+                b.safety_present = true;
+                if (b.n_safety == provider.max_safety) {
+                    invalid(b);
+                    break;
+                }
+                const sid = json.rawStr(c, "id") orelse {
+                    invalid(b);
+                    continue;
+                };
+                if (sid.len == 0 or sid.len > provider.max_id) {
+                    invalid(b);
+                    continue;
+                }
+                const sc = &b.safety[b.n_safety];
+                sc.* = .{};
+                provider.copyId(&sc.id, &sc.id_len, sid);
+                if (json.rawStr(c, "code")) |code| provider.copyId(&sc.code, &sc.code_len, code);
+                if (json.get(c, "message")) |m| {
+                    const t = json.str(m, &sc.message) orelse "";
+                    if (t.ptr != &sc.message) {
+                        const n = @min(t.len, sc.message.len);
+                        @memcpy(sc.message[0..n], t[0..n]);
+                        sc.message_len = @intCast(n);
+                    } else sc.message_len = @intCast(t.len);
+                }
+                b.n_safety += 1;
             }
-            b.n_safety += 1;
         }
     }
 }
@@ -246,7 +267,7 @@ pub fn joinKeys(b: *provider.Batch, arr: ?[]const u8) ?[2]u16 {
     var it = json.ArrayIter.init(a);
     while (it.next()) |k| {
         var kb: [32]u8 = undefined;
-        const ks = json.str(k, &kb) orelse return null;
+        const ks = json.strExact(k, &kb) orelse return null;
         if (n + ks.len + 1 > tmp.len) return null;
         if (n > 0) {
             tmp[n] = '+';
@@ -261,11 +282,11 @@ pub fn joinKeys(b: *provider.Batch, arr: ?[]const u8) ?[2]u16 {
 
 pub fn addAction(b: *provider.Batch, a: []const u8) void {
     if (b.n == provider.max_actions) {
-        b.n_invalid += 1;
+        b.n_invalid +|= 1;
         return;
     }
     const ty = json.rawStr(a, "type") orelse {
-        b.n_invalid += 1;
+        b.n_invalid +|= 1;
         return;
     };
     var act: provider.Action = .{ .kind = .wait };
@@ -283,7 +304,7 @@ pub fn addAction(b: *provider.Batch, a: []const u8) void {
         found = true;
     };
     if (!found) {
-        b.n_invalid += 1;
+        b.n_invalid +|= 1;
         return;
     }
     switch (act.kind) {
@@ -298,15 +319,21 @@ pub fn addAction(b: *provider.Batch, a: []const u8) void {
                 act.scroll_x = coord(a, "scroll_x") orelse 0;
                 act.scroll_y = coord(a, "scroll_y") orelse 0;
             }
-            if (joinKeys(b, json.get(a, "keys"))) |r| {
-                act.mods_off = r[0];
-                act.mods_len = r[1];
+            if (json.get(a, "keys")) |kv| {
+                if (!json.isNull(kv)) {
+                    var check_it = json.ArrayIter.init(kv);
+                    if (check_it.next() != null) {
+                        const r = joinKeys(b, kv) orelse return invalid(b);
+                        act.mods_off = r[0];
+                        act.mods_len = r[1];
+                    }
+                }
             }
         },
         .type_text => {
             const t = json.get(a, "text") orelse return invalid(b);
             var tmp: [provider.arena_cap]u8 = undefined;
-            const s = json.str(t, &tmp) orelse return invalid(b);
+            const s = json.strExact(t, &tmp) orelse return invalid(b);
             const r = b.store(s) orelse return invalid(b);
             act.text_off = r[0];
             act.text_len = r[1];
@@ -335,7 +362,7 @@ pub fn addAction(b: *provider.Batch, a: []const u8) void {
 }
 
 pub fn invalid(b: *provider.Batch) void {
-    b.n_invalid += 1;
+    b.n_invalid +|= 1;
 }
 
 /// Decodes one Realtime transcription-session server event.

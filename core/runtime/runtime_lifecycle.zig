@@ -229,6 +229,7 @@ fn release(rt: *Runtime) void {
     gpa.free(rt.dirty);
     gpa.free(rt.desk_mem);
     gpa.free(rt.engine_mem);
+    std.crypto.secureZero(u8, &rt.key_buf);
     gpa.destroy(rt);
 }
 
@@ -238,6 +239,7 @@ pub fn setApiKey(rt: *Runtime, k: []const u8) void {
     defer rt.key_mu.unlock();
     const n = @min(t.len, rt.key_buf.len);
     @memcpy(rt.key_buf[0..n], t[0..n]);
+    if (n < rt.key_buf.len) std.crypto.secureZero(u8, rt.key_buf[n..]);
     rt.key_len = n;
 }
 

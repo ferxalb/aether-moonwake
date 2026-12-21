@@ -151,6 +151,10 @@ fn replay(rt: *Runtime, expected_gen: u32, steps: *u32) bool {
 }
 
 pub fn deskRunWithGen(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u32) []const u8 {
+    return deskRunWithIdentity(rt, arg, out, expected_gen, 0, 0);
+}
+
+pub fn deskRunWithIdentity(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u32, task_id: u64, op_id: u64) []const u8 {
     rt.desk_op_mu.lock();
     defer rt.desk_op_mu.unlock();
     var w = moonwake.resolve.BufWriter{ .buf = out };
@@ -175,8 +179,7 @@ pub fn deskRunWithGen(rt: *Runtime, arg: []const u8, out: []u8, expected_gen: u3
         w.print("refused: {s}", .{P.failName(f)});
         return out[0..w.len];
     }
-    const own = rt.proc_active and rt.proc_gen == expected_gen;
-    s.run.bind(if (own) rt.proc_task_id else 0, if (own) rt.proc_op_id else 0, expected_gen);
+    s.run.bind(task_id, op_id, expected_gen);
     while (it.next()) |kv| {
         const eq_at = std.mem.indexOfScalar(u8, kv, '=') orelse {
             s.run.active = false;

@@ -176,7 +176,11 @@ pub fn parseAnchor(line: []const u8, a: *Anchor) bool {
             var rt = std.mem.splitScalar(u8, v, ',');
             for (&a.rel) |*r| r.* = std.fmt.parseInt(u16, rt.next() orelse return false, 10) catch return false;
         } else if (kv(t, "sc")) |v| {
-            a.in_scroll = std.mem.eql(u8, v, "1");
+            if (std.mem.eql(u8, v, "1")) {
+                a.in_scroll = true;
+            } else if (std.mem.eql(u8, v, "0")) {
+                a.in_scroll = false;
+            } else return false;
         } else if (kv(t, "nt")) |v| {
             a.nbr_text = std.fmt.parseInt(u8, v, 10) catch return false;
         } else if (kv(t, "n0")) |v| {
@@ -219,6 +223,7 @@ pub fn load(store: *Store, text: []const u8) LoadResult {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "proc ")) {
+            if (in_proc) res.rejected += 1; // previous block was never closed with 'end'
             cur = .{ .used = true, .trusted = false };
             in_proc = true;
             ok = true;
@@ -261,11 +266,20 @@ pub fn load(store: *Store, text: []const u8) LoadResult {
                         cur.n_params += 1;
                     }
                 } else if (kv(t, "ok")) |v| {
-                    cur.successes = std.fmt.parseInt(u32, v, 10) catch 0;
+                    cur.successes = std.fmt.parseInt(u32, v, 10) catch blk: {
+                        ok = false;
+                        break :blk 0;
+                    };
                 } else if (kv(t, "fail")) |v| {
-                    cur.failures = std.fmt.parseInt(u32, v, 10) catch 0;
+                    cur.failures = std.fmt.parseInt(u32, v, 10) catch blk: {
+                        ok = false;
+                        break :blk 0;
+                    };
                 } else if (kv(t, "unverified")) |v| {
-                    cur.unverified = std.fmt.parseInt(u32, v, 10) catch 0;
+                    cur.unverified = std.fmt.parseInt(u32, v, 10) catch blk: {
+                        ok = false;
+                        break :blk 0;
+                    };
                 } else ok = false;
             }
             continue;
@@ -323,7 +337,11 @@ pub fn load(store: *Store, text: []const u8) LoadResult {
                         break :blk 0;
                     };
                 } else if (kv(tok, "conf")) |v| {
-                    st.consequential = std.mem.eql(u8, v, "1");
+                    if (std.mem.eql(u8, v, "1")) {
+                        st.consequential = true;
+                    } else if (std.mem.eql(u8, v, "0")) {
+                        st.consequential = false;
+                    } else ok = false;
                 } else if (kv(tok, "exp")) |v| {
                     st.expect = std.meta.stringToEnum(ExpectKind, v) orelse blk: {
                         ok = false;
@@ -347,6 +365,7 @@ pub fn load(store: *Store, text: []const u8) LoadResult {
             } else ok = false;
         } else ok = false;
     }
+    if (in_proc) res.rejected += 1; // trailing unclosed block
     return res;
 }
 

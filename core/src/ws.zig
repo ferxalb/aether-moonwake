@@ -131,21 +131,45 @@ pub const Decoder = struct {
                 d.protocol_error = true; // reserved bits or a masked server frame
                 return null;
             }
+            const valid_op = op == Opcode.continuation or op == Opcode.text or op == Opcode.binary or
+                op == Opcode.close or op == Opcode.ping or op == Opcode.pong;
+            if (!valid_op) {
+                d.protocol_error = true; // reserved opcode (3..7, 11..15)
+                return null;
+            }
             var len: u64 = b[1] & 0x7F;
             var hl: usize = 2;
             if (len == 126) {
                 if (b.len < 4) return null;
                 len = std.mem.readInt(u16, b[2..4], .big);
+                if (len < 126) {
+                    d.protocol_error = true; // non-minimal 16-bit length
+                    return null;
+                }
                 hl = 4;
             } else if (len == 127) {
                 if (b.len < 10) return null;
                 len = std.mem.readInt(u64, b[2..10], .big);
+                if (len <= 0xFFFF or (len >> 63) != 0) {
+                    d.protocol_error = true; // non-minimal or MSB=1 64-bit length (RFC 6455 §5.2)
+                    return null;
+                }
                 hl = 10;
             }
             const is_control = op >= 8;
             if (is_control and (len > 125 or !fin)) {
                 d.protocol_error = true;
                 return null;
+            }
+            if (!is_control) {
+                if (op == Opcode.continuation and !d.in_msg) {
+                    d.protocol_error = true;
+                    return null;
+                }
+                if (op != Opcode.continuation and d.in_msg) {
+                    d.protocol_error = true;
+                    return null;
+                }
             }
             // A frame larger than the accumulator can never complete: stream it into the drop counter.
             if (len > d.acc.len -| hl) {
@@ -169,9 +193,6 @@ pub const Decoder = struct {
                 d.msg_op = op;
                 d.msg_len = 0;
                 d.dropping = false;
-            } else if (!d.in_msg) {
-                d.protocol_error = true;
-                return null;
             }
             if (!d.dropping) {
                 if (d.msg_len + payload.len > d.msg.len) {
@@ -273,4 +294,25 @@ test "ws decoder reassembles fragments, interleaved ping, split reads" {
         }
     }
     try std.testing.expect(got_ping and got_text and !d.protocol_error);
+}
+
+test "ws decoder rejects reserved opcodes, bad lengths, and invalid fragmentation" {
+    var acc: [64]u8 = undefined;
+    var msg: [64]u8 = undefined;
+    const cases = [_][]const u8{
+        &.{ 0x83, 0x00 }, // reserved data opcode 3
+        &.{ 0x8B, 0x00 }, // reserved control opcode 11
+        &.{ 0x81, 126, 0x00, 0x10 }, // non-minimal 16-bit length
+        &.{ 0x81, 127, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00 }, // non-minimal 64-bit length
+        &.{ 0x81, 127, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, // MSB=1 64-bit length
+        &.{ 0x80, 126, 0x01, 0x00 }, // unexpected oversized continuation frame
+        &.{ 0x01, 1, 'a', 0x81, 1, 'b' }, // new data frame while fragmented message is open
+    };
+    for (cases) |bytes| {
+        var d = Decoder.init(&acc, &msg);
+        @memcpy(d.space()[0..bytes.len], bytes);
+        d.commit(bytes.len);
+        _ = d.next();
+        try std.testing.expect(d.protocol_error);
+    }
 }

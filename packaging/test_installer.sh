@@ -151,6 +151,19 @@ for target in macos-arm64 macos-x86_64 linux-x86_64; do
     done
 done
 
+# A prefix is literal data: the placeholder, awk/sed metacharacters, quotes and trailing newlines survive installation.
+ODD="$WORK/odd @PREFIX@ a\\n&'q
+"
+rc=0; timeout_run() { if command -v timeout >/dev/null 2>&1; then timeout 60 "$@"; else "$@"; fi; }
+timeout_run sh "$REPO/install.sh" --from-archive "$A2" --sha256sums "$SUMS" --prefix "$ODD" --quiet || rc=$?
+check "a prefix containing @PREFIX@ installs and terminates" "$rc"
+printf 'prefix=%s\nVersion: 0.0.1.rc-02\n' "$ODD" > "$WORK/odd.pc"
+check "moonwake.pc holds the prefix literally" $(cmp -s "$WORK/odd.pc" "$ODD/lib/pkgconfig/moonwake.pc"; echo $?)
+printf '#!/bin/sh\nprintf "%%s|" "$@"\n' > "$ODD/share/moonwake/install.sh"
+got=$("$ODD/bin/moonwake-update" --check)
+check "moonwake-update passes the prefix unchanged" "$([ "$got" = "--prefix|$ODD|--update|--check|" ]; echo $?)" "$got"
+rm -rf "$ODD"
+
 # 10. Uninstall leaves zero files behind
 sh "$PREFIX/share/moonwake/uninstall.sh" >/dev/null
 check "uninstall.sh succeeds" $?

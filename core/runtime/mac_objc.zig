@@ -14,6 +14,7 @@ pub extern "c" fn objc_autoreleasePoolPush() Id;
 pub extern "c" fn objc_autoreleasePoolPop(pool: Id) void;
 pub extern "c" fn objc_allocateClassPair(base: Id, name: Z, extra: usize) Id;
 pub extern "c" fn objc_registerClassPair(cls_id: Id) void;
+pub extern "c" fn objc_disposeClassPair(cls_id: Id) void;
 pub extern "c" fn class_addMethod(cls_id: Id, sel_id: Id, action: Action, types: Z) u8;
 
 // Thin SDK-compiled Objective-C adapter (mac_pal_appkit.m / mac_pal_appkit.h).

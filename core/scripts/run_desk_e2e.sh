@@ -145,6 +145,11 @@ check "secure field refuses" $(has "$out" "secure"; echo $?)
 # 7b. Multi-line text editing through accessibility, verified from the application's own state.
 start_app "Desk E" 40 40
 out=$(dk 'act set textfield Notes = hello world')
+# The new window may still be settling: the engine then refuses before acting and asks to resolve again. Follow that
+# once, only for that refusal and only while the application confirms that nothing was typed.
+if has "$out" "target changed before the action ran" && [ -z "$(state text)" ]; then
+    out=$(dk 'act set textfield Notes = hello world')
+fi
 check "text area filled through accessibility" $(has "$out" "Done"; echo $?)
 check "app state: notes text equals what was typed" $([ "$(state text)" = "hello world" ]; echo $?)
 stop_app

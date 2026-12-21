@@ -67,6 +67,10 @@ pub fn updateWindow(d: *Desk, _: u64, ws: abi.WindowState, title: []const u8, ap
         changed = true;
         geom = true;
         d.z_next +%= 1;
+        if (d.z_next == 0) {
+            d.renumberZ();
+            d.z_next += 1;
+        }
         w.z = d.z_next;
     }
     if (w.pid != ws.pid) {
@@ -122,18 +126,26 @@ pub fn updateWindow(d: *Desk, _: u64, ws: abi.WindowState, title: []const u8, ap
 pub fn raise(d: *Desk, slot: u16) void {
     if (slot >= d.wins.len or !d.wins[slot].live) return;
     d.z_next +%= 1;
-    if (d.z_next == 0) d.renumberZ();
+    if (d.z_next == 0) {
+        d.renumberZ();
+        d.z_next += 1;
+    }
     d.wins[slot].z = d.z_next;
     d.recomputeVisibility();
 }
 
 /// Apply a bottom-to-top list of window ids (e.g. from the window manager's stacking list).
 pub fn setStacking(d: *Desk, ids_bottom_to_top: []const u64) void {
-    var z: u16 = 1;
+    for (d.wins) |*w| {
+        if (w.live) w.z = 0; // unlisted windows fall below the reported stack
+    }
+    var z: u16 = 0;
     for (ids_bottom_to_top) |id| {
         if (d.findWin(id)) |s| {
-            d.wins[s].z = z;
+            if (d.wins[s].z != 0) continue; // ignore duplicate ids
+            if (z == std.math.maxInt(u16)) break;
             z += 1;
+            d.wins[s].z = z;
         }
     }
     d.z_next = z;
@@ -141,20 +153,20 @@ pub fn setStacking(d: *Desk, ids_bottom_to_top: []const u64) void {
 }
 
 pub fn renumberZ(d: *Desk) void {
-    // Stable renumbering by current order.
-    var z: u16 = 1;
-    var prev: u16 = 0;
+    // 512-byte bitset avoids large stack probes (_zig_probe_stack) in freestanding libmoonwake_core.a.
+    var done: [512]u8 = @splat(0);
+    var z: u16 = 0;
     while (true) {
         var best: ?u16 = null;
         for (d.wins, 0..) |*w, i| {
-            if (!w.live or w.z <= prev) continue;
+            if (!w.live or i >= 4096) continue;
+            if ((done[i >> 3] & (@as(u8, 1) << @intCast(i & 7))) != 0) continue;
             if (best == null or w.z < d.wins[best.?].z) best = @intCast(i);
         }
         const b = best orelse break;
-        prev = d.wins[b].z;
-        d.wins[b].z = z;
+        done[b >> 3] |= @as(u8, 1) << @intCast(b & 7);
         z += 1;
-        prev = z - 1;
+        d.wins[b].z = z;
     }
     d.z_next = z;
 }
@@ -205,6 +217,8 @@ pub fn removeSlot(d: *Desk, slot: u32) void {
 
 /// Visible fraction of each window: 12x8 sample grid tested against windows above it.
 pub fn recomputeVisibility(d: *Desk) void {
+    const dw: i64 = @intCast(d.cfg.display_w);
+    const dh: i64 = @intCast(d.cfg.display_h);
     for (d.wins) |*w| {
         if (!w.live) continue;
         if (w.bounds.w <= 0 or w.bounds.h <= 0) {
@@ -212,38 +226,46 @@ pub fn recomputeVisibility(d: *Desk) void {
             continue;
         }
         var vis: u32 = 0;
-        const gx = 12;
-        const gy = 8;
-        var j: i32 = 0;
+        const gx: i64 = 12;
+        const gy: i64 = 8;
+        const bx: i64 = w.bounds.x;
+        const by: i64 = w.bounds.y;
+        const bw: i64 = w.bounds.w;
+        const bh: i64 = w.bounds.h;
+        var j: i64 = 0;
         while (j < gy) : (j += 1) {
-            var i: i32 = 0;
+            var i: i64 = 0;
             while (i < gx) : (i += 1) {
-                const px = w.bounds.x + @divTrunc(w.bounds.w * (2 * i + 1), 2 * gx);
-                const py = w.bounds.y + @divTrunc(w.bounds.h * (2 * j + 1), 2 * gy);
-                if (px < 0 or py < 0 or px >= @as(i32, @intCast(d.cfg.display_w)) or py >= @as(i32, @intCast(d.cfg.display_h))) continue; // off-screen
-                if (!d.coveredAbove(w, px, py)) vis += 1;
+                const px = bx + @divTrunc(bw * (2 * i + 1), 2 * gx);
+                const py = by + @divTrunc(bh * (2 * j + 1), 2 * gy);
+                if (px < 0 or py < 0 or px >= dw or py >= dh) continue; // off-screen
+                if (!d.coveredAbove(w, @intCast(px), @intCast(py))) vis += 1;
             }
         }
-        w.vis_pm = @intCast(vis * 1000 / (gx * gy));
+        w.vis_pm = @intCast(vis * 1000 / @as(u32, @intCast(gx * gy)));
     }
 }
 
 pub fn coveredAbove(d: *const Desk, w: *const Win, px: i32, py: i32) bool {
+    const px64: i64 = px;
+    const py64: i64 = py;
     for (d.wins) |*o| {
         if (!o.live or o.z <= w.z or o.flags & (abi.WindowFlag.closed | abi.WindowFlag.off_workspace) != 0) continue;
         const b = o.bounds;
-        if (px >= b.x and py >= b.y and px < b.x + b.w and py < b.y + b.h) return true;
+        if (px64 >= b.x and py64 >= b.y and px64 < @as(i64, b.x) + b.w and py64 < @as(i64, b.y) + b.h) return true;
     }
     return false;
 }
 
 /// Topmost live window containing the point.
 pub fn topWindowAt(d: *const Desk, x: i32, y: i32) ?u16 {
+    const x64: i64 = x;
+    const y64: i64 = y;
     var best: ?u16 = null;
     for (d.wins, 0..) |*w, i| {
         if (!w.live or w.flags & (abi.WindowFlag.closed | abi.WindowFlag.off_workspace) != 0) continue;
         const b = w.bounds;
-        if (x < b.x or y < b.y or x >= b.x + b.w or y >= b.y + b.h) continue;
+        if (x64 < b.x or y64 < b.y or x64 >= @as(i64, b.x) + b.w or y64 >= @as(i64, b.y) + b.h) continue;
         if (best == null or w.z > d.wins[best.?].z) best = @intCast(i);
     }
     return best;

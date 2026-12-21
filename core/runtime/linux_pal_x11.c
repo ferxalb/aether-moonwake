@@ -43,9 +43,19 @@ int odl_clip_rect(int32_t *x, int32_t *y, int32_t *w, int32_t *h, int32_t max_w,
     return 1;
 }
 
-odl_x11 *odl_x11_open(int enable_overlay) {
+static pthread_once_t x11_init_once = PTHREAD_ONCE_INIT;
+
+static void init_x11_threads_impl(void) {
     XInitThreads();
     XSetErrorHandler(odl_x11_ignore_errors);
+}
+
+void odl_x11_init_threads(void) {
+    pthread_once(&x11_init_once, init_x11_threads_impl);
+}
+
+odl_x11 *odl_x11_open(int enable_overlay) {
+    odl_x11_init_threads();
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) return NULL;
     odl_x11 *c = (odl_x11 *)calloc(1, sizeof(odl_x11));
@@ -214,9 +224,12 @@ size_t odl_list_windows(odl_x11 *c, odl_win_info *out, size_t cap, uint64_t *out
     Window *ws = (Window *)data;
     size_t count = 0;
     int truncated = (left > 0) ? 1 : 0;
+    pthread_mutex_lock(&c->overlay_mu);
+    Window overlay_win = c->overlay_win;
+    pthread_mutex_unlock(&c->overlay_mu);
     for (unsigned long i = 0; i < n; i++) {
         Window w = ws[i];
-        if (w == None || w == c->overlay_win) continue;
+        if (w == None || w == overlay_win) continue;
         XWindowAttributes attr;
         if (!XGetWindowAttributes(c->dpy, w, &attr)) continue;
         if (attr.map_state != IsViewable || attr.width <= 0 || attr.height <= 0) continue;

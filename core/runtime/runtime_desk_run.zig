@@ -36,10 +36,55 @@ const LabelTarget = Runtime.LabelTarget;
 const DeskKind = Runtime.DeskKind;
 const StepOutcome = Runtime.StepOutcome;
 
-extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
-extern "c" fn fclose(f: *anyopaque) c_int;
-extern "c" fn fread(p: [*]u8, sz: usize, n: usize, f: *anyopaque) usize;
-extern "c" fn fwrite(p: [*]const u8, sz: usize, n: usize, f: *anyopaque) usize;
+extern "c" fn ftruncate(fd: std.c.fd_t, len: std.c.off_t) c_int;
+
+fn isRegularFd(fd: std.c.fd_t) bool {
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        if (linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx) != 0 or !stx.mask.TYPE) return false;
+        return (stx.mode & linux.S.IFMT) == linux.S.IFREG;
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return false;
+    return (st.mode & std.c.S.IFMT) == std.c.S.IFREG;
+}
+
+fn writeAllFd(fd: std.c.fd_t, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = std.c.write(fd, data.ptr + off, data.len - off);
+        if (n > 0) {
+            off += @intCast(n);
+            continue;
+        }
+        if (n < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+        return false;
+    }
+    return true;
+}
+
+fn readAllFd(fd: std.c.fd_t, buf: []u8) ?usize {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = std.c.read(fd, buf.ptr + off, buf.len - off);
+        if (n == 0) return off;
+        if (n > 0) {
+            off += @intCast(n);
+            continue;
+        }
+        if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+        return null;
+    }
+    var extra: [1]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &extra, 1);
+        if (n == 0) return off;
+        if (n > 0) return null;
+        if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+        return null;
+    }
+}
 
 /// Tool thread: procedure management and verified replay. Replay still goes through the engine for every step.
 pub fn deskProc(rt: *Runtime, rest: []const u8, out: []u8) []const u8 {
@@ -76,24 +121,36 @@ pub fn deskProc(rt: *Runtime, rest: []const u8, out: []u8) []const u8 {
     } else if (std.mem.eql(u8, sub, "save") or std.mem.eql(u8, sub, "load")) {
         var pb: [512]u8 = undefined;
         if (arg.len == 0 or arg.len >= pb.len) return "usage: proc save|load <path>";
+        for (arg) |ch| if (ch < 0x20 or ch == 0x7F) return "invalid path";
         @memcpy(pb[0..arg.len], arg);
         pb[arg.len] = 0;
         const path: [*:0]const u8 = @ptrCast(&pb);
-        var buf: [64 * 1024]u8 = undefined;
+        const buf = rt.gpa.alloc(u8, 64 * 1024) catch return "out of memory";
+        defer rt.gpa.free(buf);
+        const base_flags: std.c.O = .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
         if (sub[0] == 's') {
             rt.desk_mu.lock();
-            const n = P.serialize(&rt.desk_s.store, &buf);
+            const n = P.serialize(&rt.desk_s.store, buf);
             rt.desk_mu.unlock();
             const len = n orelse return "procedures do not fit the export buffer";
-            const f = fopen(path, "wb") orelse return "cannot open file";
-            defer _ = fclose(f);
-            if (fwrite(&buf, 1, len, f) != len) return "write failed";
+            var wf = base_flags;
+            wf.ACCMODE = .WRONLY;
+            wf.CREAT = true;
+            const fd = std.c.open(path, wf, @as(std.c.mode_t, 0o600));
+            if (fd < 0) return "cannot open file";
+            defer _ = std.c.close(fd);
+            if (!isRegularFd(fd) or ftruncate(fd, 0) != 0) return "cannot open file";
+            if (!writeAllFd(fd, buf[0..len])) return "write failed";
             w.print("saved {d} bytes", .{len});
             return out[0..w.len];
         }
-        const f = fopen(path, "rb") orelse return "cannot open file";
-        defer _ = fclose(f);
-        const n = fread(&buf, 1, buf.len, f);
+        var rf = base_flags;
+        rf.ACCMODE = .RDONLY;
+        const fd = std.c.open(path, rf, @as(std.c.mode_t, 0));
+        if (fd < 0) return "cannot open file";
+        defer _ = std.c.close(fd);
+        if (!isRegularFd(fd)) return "cannot open file";
+        const n = readAllFd(fd, buf) orelse return "read failed (file too large or unreadable)";
         rt.desk_mu.lock();
         defer rt.desk_mu.unlock();
         const r = P.load(&rt.desk_s.store, buf[0..n]);
@@ -108,6 +165,7 @@ pub fn deskRun(rt: *Runtime, arg: []const u8, out: []u8) []const u8 {
 }
 
 pub const deskRunWithGen = @import("runtime_desk_replay.zig").deskRunWithGen;
+pub const deskRunWithIdentity = @import("runtime_desk_replay.zig").deskRunWithIdentity;
 
 pub const Target = union(enum) { slot: u32, refuse: []const u8 };
 

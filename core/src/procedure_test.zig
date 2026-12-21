@@ -221,16 +221,25 @@ test "hostile or malformed procedure files are rejected whole" {
         "moonwake-procedures 1\nproc a app=1\n step teleport\n  a role=2 lh=1\nend\n",
         "moonwake-procedures 1\nproc a/b app=1\n step press\n  a role=2 lh=1\nend\n",
         "moonwake-procedures 1\nproc a app=1\n step press\n  a role=2 lh=1 ord=0/0\nend\n",
+        "moonwake-procedures 1\nproc a app=1\n step press conf=true\n  a role=2 lh=1\nend\n",
+        "moonwake-procedures 1\nproc a app=1 ok=abc\n step press\n  a role=2 lh=1\nend\n",
+        "moonwake-procedures 1\nproc a app=1\n step press\n  a role=2 lh=1 sc=2\nend\n",
     };
     for (bad) |b| {
         const r = load(&store, b);
         try testing.expectEqual(@as(u32, 0), r.loaded);
     }
+    const unclosed = load(&store, "moonwake-procedures 1\nproc u app=1\n step press\n  a role=2 lh=1\n");
+    try testing.expectEqual(@as(u32, 0), unclosed.loaded);
+    try testing.expectEqual(@as(u32, 1), unclosed.rejected);
     try testing.expectEqual(@as(usize, 0), store.count());
-    // a consequential key is confirmed whatever the file claims
-    const k = "moonwake-procedures 1\nproc k app=1\n step key key=36 conf=0\nend\n";
+    // consequential keys (Return, Keypad Enter, Cmd+Shift+D) are confirmed whatever the file claims
+    const k = "moonwake-procedures 1\nproc k app=1\n step key key=36 conf=0\n step key key=76 conf=0\n step key key=196610 conf=0\nend\n";
     try testing.expectEqual(@as(u32, 1), load(&store, k).loaded);
-    try testing.expect(store.procs[store.find("k").?].steps[0].consequential);
+    const kp = &store.procs[store.find("k").?];
+    try testing.expect(kp.steps[0].consequential);
+    try testing.expect(kp.steps[1].consequential);
+    try testing.expect(kp.steps[2].consequential);
 }
 
 test "failure streaks and unmet expectations invalidate a procedure" {

@@ -102,13 +102,22 @@ pub const WebSocket = struct {
         return .{ .net = net, .dec = moonwake.ws.Decoder.init(acc, msg) };
     }
 
-    /// Opens wss://host/path with the given bearer token. Blocks for the TCP+TLS+HTTP handshake (bounded by the OS
-    /// connect timeout; the caller enforces its own deadline by abandoning the thread's work on cancel).
+    /// Opens wss://host/path with the given bearer token. Blocks for the TCP+TLS+HTTP handshake (bounded by socket timeouts).
     pub fn connect(w: *WebSocket, url: []const u8, bearer: []const u8) Error!void {
+        return w.connectInner(url, bearer, false);
+    }
+
+    /// Test-only loopback helper allowing http:// or ws:// against 127.0.0.1 / ::1 / localhost.
+    pub fn connectInsecureForTest(w: *WebSocket, url: []const u8, bearer: []const u8) Error!void {
+        return w.connectInner(url, bearer, true);
+    }
+
+    fn connectInner(w: *WebSocket, url: []const u8, bearer: []const u8, allow_loopback: bool) Error!void {
         w.close();
         w.dec.reset();
         w.err_len = 0;
         w.status = 0;
+        if (!validHeaderValue(bearer)) return error.ConnectFailed;
         var nonce: [16]u8 = undefined;
         w.net.io().random(&nonce);
         var key: [24]u8 = undefined;
@@ -116,6 +125,11 @@ pub const WebSocket = struct {
         var auth_buf: [512]u8 = undefined;
         const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer}) catch return error.ConnectFailed;
         const uri = std.Uri.parse(url) catch return error.ConnectFailed;
+        if (!std.ascii.eqlIgnoreCase(uri.scheme, "wss")) {
+            if (!(allow_loopback and isLoopbackUri(uri) and (std.ascii.eqlIgnoreCase(uri.scheme, "ws") or std.ascii.eqlIgnoreCase(uri.scheme, "http")))) {
+                return error.ConnectFailed;
+            }
+        }
         const conn = w.net.connectionFor(uri) catch |e| {
             const t = std.fmt.bufPrint(&w.err_text, "proxy: {s}", .{@errorName(e)}) catch "";
             w.err_len = t.len;
@@ -139,6 +153,8 @@ pub const WebSocket = struct {
             return error.ConnectFailed;
         };
         errdefer w.abort();
+        // Bound the HTTP upgrade handshake on direct connections too (proxied ones already timed out in net_tunnel).
+        if (w.req.connection) |cn| setSocketTimeouts(cn.stream_reader.stream.socket.handle, 30, 30);
         w.req.sendBodiless() catch return error.ConnectFailed;
         var redir: [1024]u8 = undefined;
         const resp = w.req.receiveHead(&redir) catch return error.HandshakeFailed;
@@ -183,7 +199,7 @@ pub const WebSocket = struct {
         if (!w.open) return;
         // Best-effort close frame; the socket is torn down regardless.
         var payload = [_]u8{ 0x03, 0xE8 };
-        w.sendFrame(moonwake.ws.Opcode.close, &payload) catch {};
+        w.sendFrame(moonwake.ws.Opcode.close, &payload) catch return; // a failed send already aborted
         w.abort();
     }
 
@@ -206,9 +222,18 @@ pub const WebSocket = struct {
         const hl = moonwake.ws.encodeHeader(&hdr, op, true, data.len, mk);
         moonwake.ws.mask(data, mk, 0);
         const wr = w.conn.writer();
-        wr.writeAll(hdr[0..hl]) catch return error.WriteFailed;
-        wr.writeAll(data) catch return error.WriteFailed;
-        w.conn.flush() catch return error.WriteFailed;
+        wr.writeAll(hdr[0..hl]) catch {
+            w.abort();
+            return error.WriteFailed;
+        };
+        wr.writeAll(data) catch {
+            w.abort();
+            return error.WriteFailed;
+        };
+        w.conn.flush() catch {
+            w.abort();
+            return error.WriteFailed;
+        };
     }
 
     /// True if decrypted or raw bytes are already buffered (poll(2) on the fd would not see them).
@@ -270,9 +295,12 @@ pub const WebSocket = struct {
 /// One streaming POST; events are fed to `sink.onSse(event)` as they arrive. `cancelled()` is polled between reads
 /// so an abandoned request stops consuming (the connection is then closed, not reused).
 pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parser: *moonwake.sse.Parser, sink: anytype) Error!void {
+    if (!validHeaderValue(bearer)) return error.ConnectFailed;
     var auth_buf: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &auth_buf);
     const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer}) catch return error.ConnectFailed;
     const uri = std.Uri.parse(url) catch return error.ConnectFailed;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.ConnectFailed;
     const conn = net.connectionFor(uri) catch return error.ConnectFailed;
     var req = net.client.request(.POST, uri, .{
         .connection = conn,
@@ -316,6 +344,19 @@ pub fn postSse(net: *Net, url: []const u8, bearer: []const u8, body: []u8, parse
         if (n == 0) return;
         parser.feed(chunk[0..n], sink, @TypeOf(sink.*).onSse);
     }
+}
+
+fn validHeaderValue(s: []const u8) bool {
+    for (s) |ch| if (ch < 0x20 or ch == 0x7F) return false;
+    return true;
+}
+
+fn isLoopbackUri(uri: std.Uri) bool {
+    var hb: [Io.net.HostName.max_len]u8 = undefined;
+    const host = Io.net.HostName.fromUri(uri, &hb) catch return false;
+    return std.mem.eql(u8, host.bytes, "127.0.0.1") or
+        std.mem.eql(u8, host.bytes, "::1") or
+        std.ascii.eqlIgnoreCase(host.bytes, "localhost");
 }
 
 fn setSocketTimeouts(fd: std.c.fd_t, recv_s: i64, send_s: i64) void {

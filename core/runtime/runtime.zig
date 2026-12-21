@@ -321,6 +321,7 @@ pub const Runtime = struct {
     pub const deskProc = desk_run.deskProc;
     pub const deskRun = desk_run.deskRun;
     pub const deskRunWithGen = desk_run.deskRunWithGen;
+    pub const deskRunWithIdentity = desk_run.deskRunWithIdentity;
     pub const deskTarget = desk_run.deskTarget;
     pub const Target = desk_run.Target;
     pub const finishLocal = local.finishLocal;
@@ -419,11 +420,9 @@ pub const Runtime = struct {
     pub fn confirm(rt: *Runtime, action_id: u64, approved: bool) void {
         _ = rt.confirmWithResult(0, 0, action_id, approved);
     }
-
     pub fn speechOnset(rt: *Runtime) void {
         _ = rt.postControl(.{ .kind = .speech_onset });
     }
-
     pub const transcript = control.transcript;
     pub const copyApiKey = lifecycle.copyApiKey;
     pub const nextEvent = control.nextEvent;
@@ -444,7 +443,7 @@ pub const Runtime = struct {
 
 test {
     // Run every module's tests and analyze every declaration, including ones the current target never calls.
-    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig"), @import("tests_stdio.zig") }) |m| {
+    inline for (.{ types, jobs, lifecycle, decision, control, owner, results, submit_mod, desk_step, desk_run, local, agent_cmds, engine_cmds, observe, workers, link, @import("tests_closure.zig"), @import("tests_stdio.zig"), @import("service.zig") }) |m| {
         std.testing.refAllDecls(m);
     }
 }

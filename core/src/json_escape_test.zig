@@ -41,3 +41,19 @@ test "vector string escaping matches the byte-wise reference at every length and
         try std.testing.expectEqualSlices(u8, want[0..wn], w.slice());
     }
 }
+
+test "malformed escapes never match a key or yield a partial string" {
+    const t = std.testing;
+    var buf: [32]u8 = undefined;
+    for ([_][]const u8{ "\"ab\\uZZZZ\"", "\"ab\\u12\"", "\"ab\\u+041\"" }) |raw| try t.expect(json.strExact(raw, &buf) == null);
+    try t.expectEqualStrings("1", json.get("{\"ab\\uZZZZ\":null,\"ab\\u12\":null,\"a\\u+062\":null,\"ab\":1}", "ab").?);
+    try t.expectEqualStrings("2", json.get("{\"a\\u0062\":2}", "ab").?);
+}
+
+test "a malformed key cannot hide pending safety checks" {
+    const provider = @import("provider.zig");
+    var s: provider.Scratch = .{};
+    @import("openai_decode.zig").decodeComputerCall("{\"type\":\"computer_call\",\"call_id\":\"c\",\"actions\":[{\"type\":\"wait\"}]," ++
+        "\"pending_safety_checks\\uZZZZ\":null,\"pending_safety_checks\":[{\"id\":\"sc\"}]}", &s.batch);
+    try std.testing.expectEqual(@as(u8, 1), s.batch.n_safety);
+}

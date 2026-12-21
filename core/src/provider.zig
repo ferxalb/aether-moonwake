@@ -88,6 +88,8 @@ pub const Batch = struct {
     n_invalid: u8 = 0,
     safety: [max_safety]SafetyCheck = undefined,
     n_safety: u8 = 0,
+    /// the call carried a safety check, even one rejected as malformed
+    safety_present: bool = false,
     arena: [arena_cap]u8 = undefined,
     arena_len: u16 = 0,
 

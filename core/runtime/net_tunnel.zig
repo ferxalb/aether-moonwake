@@ -93,6 +93,7 @@ fn loadBundle(client: *Client) Error!void {
     };
     client.ca_bundle_lock.lock(io) catch return error.Canceled;
     defer client.ca_bundle_lock.unlock(io);
+    if (client.now != null) return;
     client.now = now;
     std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
 }
@@ -110,7 +111,10 @@ fn tunnel(io: Io, stream: Io.net.Stream, host: []const u8, port: u16, authorizat
     } else {
         w.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{ host, port, host, port }) catch return error.ProxyConnectFailed;
     }
-    if (authorization) |a| w.print("Proxy-Authorization: {s}\r\n", .{a}) catch return error.ProxyConnectFailed;
+    if (authorization) |a| {
+        for (a) |ch| if (ch < 0x20 or ch == 0x7F) return error.ProxyProtocol;
+        w.print("Proxy-Authorization: {s}\r\n", .{a}) catch return error.ProxyConnectFailed;
+    }
     w.writeAll("\r\n") catch return error.ProxyConnectFailed;
     w.flush() catch return error.ProxyConnectFailed;
 
