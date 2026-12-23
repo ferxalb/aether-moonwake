@@ -1,6 +1,6 @@
 # Privacy and permissions
 
-AETHER Moonwake observes and controls your desktop. This page explains what it can access, what stays on your machine and what can leave it. The descriptions apply to version 0.0.1.rc-05 and are based on the source code in this repository.
+AETHER Moonwake observes and controls your desktop. This page explains what it can access, what stays on your machine and what can leave it. The descriptions apply to version 0.0.1.rc-06 and are based on the source code in this repository.
 
 ## Summary
 

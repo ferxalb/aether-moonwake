@@ -4,6 +4,8 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+## [0.0.1.rc-06] — Preview
+
 ### Fixed
 
 - macOS shows the agent cursor. The engine already tracked it, but the macOS adapter discarded every update, so nothing appeared on screen. The app now draws it in a click-through panel that follows accessibility presses and pointer actions, without moving the user's pointer, and hides after 2.5 s without changes. It redraws only when the engine reports a change. The command line on macOS still draws no cursor.

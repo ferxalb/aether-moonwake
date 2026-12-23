@@ -45,7 +45,7 @@ const owner = @import("runtime_owner.zig");
 const results = @import("runtime_results.zig");
 const submit_mod = @import("runtime_submit.zig");
 
-pub const version = "0.0.1.rc-05";
+pub const version = "0.0.1.rc-06";
 
 pub const ConfirmMode = types.ConfirmMode;
 pub const Options = types.Options;

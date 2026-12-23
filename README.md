@@ -8,7 +8,7 @@ Automate desktop apps by naming the controls you want to use. Moonwake can press
 
 ## Get started
 
-**Research preview · 0.0.1.rc-05** for macOS (Apple silicon and Intel) and Linux (x86_64, glibc 2.36+, X11 or XWayland). macOS support is experimental. [Check limitations](#limitations) or [migrate from OpenDive](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive).
+**Research preview · 0.0.1.rc-06** for macOS (Apple silicon and Intel) and Linux (x86_64, glibc 2.36+, X11 or XWayland). macOS support is experimental. [Check limitations](#limitations) or [migrate from OpenDive](docs/releases/v0.0.1.rc-02.md#upgrading-from-opendive).
 
 **macOS: Moonwake is an app.** Open **Moonwake.app**; it needs no terminal. A first-run welcome offers **Try locally** (no account, no key, no network, no microphone) or **Configure AI**, and asks for Accessibility and Screen Recording only when you choose to. **Settings** (menu bar icon or ⌘,) covers General (open at login, global shortcut, language), Permissions (live status), Intelligence (local-only or AI-assisted, OpenAI key in the Keychain, model, reasoning effort) and Voice (explicit dictation, input device). To build the app yourself, run `sh packaging/macos/build_app.sh`; it produces a universal, signed `dist/app/Moonwake.app` and verifies it (see [macOS app](docs/reference.md#macos-app)).
 
