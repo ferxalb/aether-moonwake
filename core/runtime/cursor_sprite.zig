@@ -57,6 +57,24 @@ pub fn frameFor(interaction: u32, click_pulse: u32) u32 {
     return frame_pulse_first + step;
 }
 
+/// Whether an overlay should act on `cs`. Untargeted keys have no pointer position, so the cursor stays where
+/// it was (on X11, moving it would also create damage that could verify the key itself). Hiding always applies.
+pub fn drawable(cs: *const abi.CursorState) bool {
+    return cs.visible == 0 or (cs.target_rect.w > 0 and cs.target_rect.h > 0);
+}
+
+test "untargeted keys leave the overlay still, cancellation still hides it" {
+    var cs: abi.CursorState = .{ .visible = 1, .interaction = abi.CursorInteraction.typing };
+    try testing.expect(!drawable(&cs));
+    cs.interaction = abi.CursorInteraction.hovering;
+    try testing.expect(!drawable(&cs));
+    cs.visible = 0;
+    try testing.expect(drawable(&cs));
+    cs.visible = 1;
+    cs.target_rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 };
+    try testing.expect(drawable(&cs));
+}
+
 const V2 = [2]f32;
 
 /// Pointer outline relative to the tip, in logical pixels.

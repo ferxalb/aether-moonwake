@@ -341,6 +341,11 @@ static int check_adapters(void) {
 }
 
 int main(void) {
+    // mac_cursor_overlay.zig: level_popup_menu.
+    if (NSPopUpMenuWindowLevel != 101) {
+        fprintf(stderr, "FAIL: NSPopUpMenuWindowLevel is %ld\n", (long)NSPopUpMenuWindowLevel);
+        return 1;
+    }
     check_callback_types();
     @autoreleasepool {
         if (check_block_copy_dispose() != 0) return 1;

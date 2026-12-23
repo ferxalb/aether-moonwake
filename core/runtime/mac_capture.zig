@@ -5,6 +5,7 @@ const moonwake = @import("moonwake");
 const cf = @import("cf.zig");
 const sync = @import("sync.zig");
 const sck = @import("mac_sck.zig");
+const cursor_feed = @import("mac_cursor_feed.zig");
 
 pub const Display = struct {
     id: cf.CGDirectDisplayID,
@@ -81,6 +82,8 @@ pub const Capturer = struct {
     unchanged: bool = false,
     /// ScreenCaptureKit enabled for this capturer (MOONWAKE_CAPTURE=cg forces the CoreGraphics path)
     use_sck: bool = true,
+    /// Agent cursor for the app's overlay; headless runtimes have no listener.
+    cursor: cursor_feed.Feed = .{},
 
     pub fn init(gpa: std.mem.Allocator, display: Display) !Capturer {
         if (display.model_w == 0 or display.model_h == 0) return error.InvalidDisplay;
@@ -196,9 +199,13 @@ pub const Capturer = struct {
         c.last_capture_ns = sync.now();
     }
 
-    pub fn updateOverlay(_: *Capturer, _: *const moonwake.abi.CursorState) void {
-        // Headless macOS runtime exposes logical cursor state through odr_cursor_state;
-        // graphical frontends render the overlay window and exclude it via ScreenCaptureKit.
+    pub fn updateOverlay(c: *Capturer, cs: *const moonwake.abi.CursorState) void {
+        c.cursor.publish(.{
+            .state = cs.*,
+            .at = c.display.toPoint(cs.x, cs.y),
+            .to = c.display.toPoint(cs.to_x, cs.to_y),
+            .primary_h = c.display.bounds.size.height,
+        });
     }
 
     pub const Format = enum { jpeg, png };

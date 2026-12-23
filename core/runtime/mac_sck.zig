@@ -25,14 +25,14 @@ pub const Frame = extern struct {
 };
 
 const SampleCb = *const fn (ctx: ?*anyopaque, stream_id: ?*const anyopaque, frame: *const Frame) callconv(.c) void;
-const DisplayCb = *const fn (ctx: ?*anyopaque, display: Handle, failed: c_int) callconv(.c) void;
+const FilterCb = *const fn (ctx: ?*anyopaque, filter: Handle, failed: c_int) callconv(.c) void;
 const ErrorCb = *const fn (ctx: ?*anyopaque, failed: c_int) callconv(.c) void;
 
 extern "c" fn mw_sck_queue_create(label: [*:0]const u8) Handle;
 extern "c" fn mw_sck_output_create(cb: SampleCb, ctx: ?*anyopaque) Handle;
 extern "c" fn mw_sck_release(obj: Handle) void;
-extern "c" fn mw_sck_find_display(display_id: u32, cb: DisplayCb, ctx: ?*anyopaque) void;
-extern "c" fn mw_sck_stream_create(display: Handle, output: Handle, dispatch_queue: Handle, width: u32, height: u32, queue_depth: u32, min_fps: i32) Handle;
+extern "c" fn mw_sck_find_filter(display_id: u32, cb: FilterCb, ctx: ?*anyopaque) void;
+extern "c" fn mw_sck_stream_create(content_filter: Handle, output: Handle, dispatch_queue: Handle, width: u32, height: u32, queue_depth: u32, min_fps: i32) Handle;
 extern "c" fn mw_sck_stream_start(stream: Handle, cb: ErrorCb, ctx: ?*anyopaque) void;
 extern "c" fn mw_sck_stream_stop_and_release(stream: Handle) void;
 extern "c" fn mw_sck_stream_matches(a: Handle, b: ?*const anyopaque) c_int;
@@ -91,15 +91,15 @@ fn slotIndex(slot: *WaitSlot) usize {
     return (ptr - base) / @sizeOf(WaitSlot);
 }
 
-fn onDisplay(ctx: ?*anyopaque, display: Handle, failed: c_int) callconv(.c) void {
+fn onFilter(ctx: ?*anyopaque, filter: Handle, failed: c_int) callconv(.c) void {
     const slot: *WaitSlot = @ptrCast(@alignCast(ctx orelse return));
     const s = &state;
-    const is_failed = failed != 0 or display == null;
+    const is_failed = failed != 0 or filter == null;
     s.mu.lock();
-    const kept = s.waits.complete(slotIndex(slot), is_failed, if (is_failed) null else display);
+    const kept = s.waits.complete(slotIndex(slot), is_failed, if (is_failed) null else filter);
     if (kept) s.wait_cond.broadcast();
     s.mu.unlock();
-    if (!kept and display != null) mw_sck_release(display);
+    if (!kept and filter != null) mw_sck_release(filter);
 }
 
 fn onStarted(ctx: ?*anyopaque, failed: c_int) callconv(.c) void {
@@ -181,13 +181,13 @@ fn waitForSlot(idx: usize, timeout_ns: u64) struct { status: WaitResult, content
     return .{ .status = if (res.failed) .failed else .ok, .content = res.content };
 }
 
-fn findDisplay(display_id: u32) struct { status: WaitResult, display: Handle } {
-    const idx = acquireWaitSlot() orelse return .{ .status = .exhausted, .display = null };
-    mw_sck_find_display(display_id, &onDisplay, &state.waits.slots[idx]);
+fn findFilter(display_id: u32) struct { status: WaitResult, filter: Handle } {
+    const idx = acquireWaitSlot() orelse return .{ .status = .exhausted, .filter = null };
+    mw_sck_find_filter(display_id, &onFilter, &state.waits.slots[idx]);
     const waited = waitForSlot(idx, 2 * std.time.ns_per_s);
-    if (waited.status != .ok) return .{ .status = waited.status, .display = null };
-    if (waited.content == null) return .{ .status = .failed, .display = null };
-    return .{ .status = .ok, .display = waited.content };
+    if (waited.status != .ok) return .{ .status = waited.status, .filter = null };
+    if (waited.content == null) return .{ .status = .failed, .filter = null };
+    return .{ .status = .ok, .filter = waited.content };
 }
 
 // ------------------------------------------------------------------------------------------------ lifecycle
@@ -233,12 +233,12 @@ pub fn start(display_id: u32, w: u32, h: u32) bool {
     s.mu.unlock();
 
     const handler = handlerObject() orelse return disable();
-    const disp_res = findDisplay(display_id);
-    if (disp_res.status == .timeout or disp_res.status == .exhausted) return false;
-    const display = disp_res.display orelse return disable();
-    defer mw_sck_release(display);
+    const found = findFilter(display_id);
+    if (found.status == .timeout or found.status == .exhausted) return false;
+    const filter = found.filter orelse return disable();
+    defer mw_sck_release(filter);
 
-    const stream = mw_sck_stream_create(display, handler, queue, w, h, 3, 30) orelse return disable();
+    const stream = mw_sck_stream_create(filter, handler, queue, w, h, 3, 30) orelse return disable();
     const idx = acquireWaitSlot() orelse {
         mw_sck_release(stream);
         return false;

@@ -13,8 +13,10 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <dispatch/dispatch.h>
+#import <objc/runtime.h>
 
 #include <stddef.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(mw_sck_frame_t) == 48, "mw_sck_frame_t size mismatch");
 _Static_assert(offsetof(mw_sck_frame_t, base) == 0, "mw_sck_frame_t.base offset mismatch");
@@ -124,7 +126,25 @@ void mw_sck_release(mw_sck_handle_t obj) {
     }
 }
 
-void mw_sck_find_display(uint32_t display_id, mw_sck_display_cb cb, void *ctx) {
+/* A filter for `display` without the windows of this process or of another instance of the same bundle. */
+static SCContentFilter *mw_filter_excluding_self(SCDisplay *display, SCShareableContent *content) {
+    /* Looked up at run time: the headless CLI does not link Foundation directly. */
+    Class bundle_cls = objc_getClass("NSBundle");
+    NSString *bundle = [[bundle_cls mainBundle] bundleIdentifier];
+    const pid_t pid = getpid();
+    NSMutableArray<SCRunningApplication *> *own = [NSMutableArray array];
+    for (SCRunningApplication *app in content.applications) {
+        if (app.processID == pid || (bundle != nil && [app.bundleIdentifier isEqualToString:bundle])) {
+            [own addObject:app];
+        }
+    }
+    if (own.count == 0) {
+        return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+    }
+    return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:own exceptingWindows:@[]];
+}
+
+void mw_sck_find_filter(uint32_t display_id, mw_sck_filter_cb cb, void *ctx) {
     if (cb == NULL) {
         return;
     }
@@ -137,8 +157,11 @@ void mw_sck_find_display(uint32_t display_id, mw_sck_display_cb cb, void *ctx) {
                 }
                 for (SCDisplay *d in content.displays) {
                     if (d.displayID == display_id) {
-                        mw_sck_handle_t retained = (__bridge_retained void *)d;
-                        cb(ctx, retained, 0);
+                        SCContentFilter *filter = mw_filter_excluding_self(d, content);
+                        if (filter == nil) {
+                            break;
+                        }
+                        cb(ctx, (__bridge_retained void *)filter, 0);
                         return;
                     }
                 }
@@ -149,25 +172,21 @@ void mw_sck_find_display(uint32_t display_id, mw_sck_display_cb cb, void *ctx) {
 }
 
 mw_sck_handle_t mw_sck_stream_create(
-    mw_sck_handle_t display,
+    mw_sck_handle_t content_filter,
     mw_sck_handle_t output,
     mw_sck_handle_t dispatch_queue,
     uint32_t width,
     uint32_t height,
     uint32_t queue_depth,
     int32_t min_fps) {
-    if (display == NULL || output == NULL || dispatch_queue == NULL || width == 0 || height == 0 || min_fps <= 0) {
+    if (content_filter == NULL || output == NULL || dispatch_queue == NULL || width == 0 || height == 0 || min_fps <= 0) {
         return NULL;
     }
     @autoreleasepool {
-        SCDisplay *sc_display = (__bridge SCDisplay *)display;
         id<SCStreamOutput> sc_output = (__bridge id<SCStreamOutput>)output;
         dispatch_queue_t q = (__bridge dispatch_queue_t)dispatch_queue;
 
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:sc_display excludingWindows:@[]];
-        if (filter == nil) {
-            return NULL;
-        }
+        SCContentFilter *filter = (__bridge SCContentFilter *)content_filter;
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         if (cfg == nil) {
             return NULL;

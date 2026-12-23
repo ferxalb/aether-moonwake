@@ -6,6 +6,8 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ### Fixed
 
+- macOS shows the agent cursor. The engine already tracked it, but the macOS adapter discarded every update, so nothing appeared on screen. The app now draws it in a click-through panel that follows accessibility presses and pointer actions, without moving the user's pointer, and hides after 2.5 s without changes. It redraws only when the engine reports a change. The command line on macOS still draws no cursor.
+- macOS screenshots leave out Moonwake's own windows (the floating bar, settings and agent cursor). The ScreenCaptureKit filter now excludes the application instead of relying on the window sharing type, so these windows can no longer cover a target in what the model sees.
 - A follow-up sent within 10 minutes of a failed model task now continues that conversation instead of starting from nothing. The provider chain is rebuilt from the local session store. A request the agent never ran (no API key or local-only) no longer reopens an older task.
 
 ## [0.0.1.rc-05] — Preview

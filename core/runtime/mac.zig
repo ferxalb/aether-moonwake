@@ -53,7 +53,7 @@ pub const windowCount = monitor.windowCount;
 
 test {
     @import("std").testing.refAllDecls(@This());
-    inline for (.{ types, capture, input, ax_attr, ax, tap, system, mic, monitor, @import("mac_win.zig"), @import("mac_sck.zig"), @import("mac_observer.zig") }) |m| {
+    inline for (.{ types, capture, input, ax_attr, ax, tap, system, mic, monitor, @import("mac_win.zig"), @import("mac_cursor_feed.zig"), @import("mac_sck.zig"), @import("mac_observer.zig") }) |m| {
         @import("std").testing.refAllDecls(m);
     }
 }

@@ -9,6 +9,7 @@ const sync = @import("sync.zig");
 const objc = @import("mac_objc.zig");
 const prefs = @import("model_preferences.zig");
 const hud = @import("mac_float_hud.zig");
+const cursor = @import("mac_cursor_overlay.zig");
 const model = @import("mac_hud_model.zig");
 const strings = @import("mac_hud_strings.zig");
 const a11y = @import("mac_a11y.zig");
@@ -208,6 +209,7 @@ fn ensureRuntime() bool {
         .background_first = true,
     }) catch return false;
     sess.rt = rt;
+    cursor.attach(&rt.cap.cursor);
     sess.last_rev = 0;
     return true;
 }
@@ -221,6 +223,7 @@ fn destroyRuntime() void {
     sess.voice_on = false;
     events.clearPartial();
     if (sess.rt) |rt| {
+        cursor.detach();
         rt.destroy();
         sess.rt = null;
     }

@@ -34,9 +34,9 @@ typedef struct mw_sck_frame {
 /* Invoked on the adapter's serial dispatch queue while the underlying CVPixelBuffer is locked read-only. */
 typedef void (*mw_sck_sample_cb)(void *ctx, const void *stream_id, const mw_sck_frame_t *frame);
 
-/* Invoked asynchronously on completion of `mw_sck_find_display`.
- * Ownership: if `failed == 0` and `display != NULL`, the callback owns `display` and must call `mw_sck_release`. */
-typedef void (*mw_sck_display_cb)(void *ctx, mw_sck_handle_t display, int failed);
+/* Invoked asynchronously on completion of `mw_sck_find_filter`.
+ * Ownership: if `failed == 0` and `filter != NULL`, the callback owns `filter` and must call `mw_sck_release`. */
+typedef void (*mw_sck_filter_cb)(void *ctx, mw_sck_handle_t filter, int failed);
 
 /* Invoked asynchronously on completion of `mw_sck_stream_start`. */
 typedef void (*mw_sck_error_cb)(void *ctx, int failed);
@@ -50,13 +50,14 @@ mw_sck_handle_t mw_sck_output_create(mw_sck_sample_cb cb, void *ctx);
 /* Releases any retained handle returned by this adapter (no-op for NULL). */
 void mw_sck_release(mw_sck_handle_t obj);
 
-/* Fetches shareable content and invokes `cb` with the retained SCDisplay matching `display_id`, or `failed = 1`. */
-void mw_sck_find_display(uint32_t display_id, mw_sck_display_cb cb, void *ctx);
+/* Fetches shareable content and invokes `cb` with a retained SCContentFilter for the display `display_id` that
+ * leaves out this application's own windows, or `failed = 1`. NSWindowSharingNone alone does not exclude them. */
+void mw_sck_find_filter(uint32_t display_id, mw_sck_filter_cb cb, void *ctx);
 
 /* Creates and configures an SCStream and attaches `output` on `dispatch_queue`.
- * Returns a retained stream handle on success, or NULL on failure. Does not consume `display`, `output` or `queue`. */
+ * Returns a retained stream handle on success, or NULL on failure. Does not consume `content_filter`, `output` or `queue`. */
 mw_sck_handle_t mw_sck_stream_create(
-    mw_sck_handle_t display,
+    mw_sck_handle_t content_filter,
     mw_sck_handle_t output,
     mw_sck_handle_t dispatch_queue,
     uint32_t width,
