@@ -66,7 +66,7 @@ Read README.md before editing. Review the affected interfaces and tests first.
   and no callbacks that re-enter the engine.
 - **Machine-verified agreement.** Compile C sources and C ABI tests strictly (`-std=c11 -Wall -Wextra -Werror`). Assert matching sizes
   and field offsets on both sides (`_Static_assert`/`offsetof` in C and `@sizeOf`/`@offsetOf` in Zig) for every public and internal
-  Zig/C struct, and keep `libmoonwake_core.a` free of unintended libc/compiler-rt symbols (`scripts/check_symbols.sh`).
+  Zig/C struct, and keep `libmoonwake_core.a` free of unintended libc/compiler-rt symbols (`core/scripts/check_symbols.sh`).
 
 ## Code rules (host / PAL, Zig & macOS Objective-C adapters)
 
