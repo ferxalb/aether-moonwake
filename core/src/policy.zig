@@ -9,11 +9,31 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const fold = @import("policy_fold.zig");
 const lexicon = @import("policy_lexicon.zig");
+const severe_words = @import("policy_severe.zig");
 
 pub const Cat = lexicon.Cat;
 
 /// Risk level at which the default configuration asks a person (abi.Config.confirm_risk).
 pub const consequential: u32 = 2;
+/// Threshold of the automatic approval mode: only what `levelFor` rates this high is asked.
+pub const severe: u32 = 3;
+
+/// Level of a consequential action given what the user's own instruction asked for (`intent`, see `intentCats`).
+/// Payments and irreversible effects are always severe. Destroying, sending and account changes are severe only
+/// when nobody asked for them. Everything else stays at `consequential`.
+pub fn levelFor(cats: u32, intent: u32) u32 {
+    if (cats == 0) return 0;
+    if (cats & (Cat.pay | Cat.severe) != 0) return severe;
+    if (cats & (Cat.destroy | Cat.send | Cat.account) & ~intent != 0) return severe;
+    return consequential;
+}
+
+/// Categories an instruction written or spoken by the user asks for. Never call it with model or screen text.
+/// A negation anywhere grants nothing.
+pub fn intentCats(instruction: []const u8) u32 {
+    if (severe_words.negated(instruction)) return 0;
+    return textCats(instruction) & (Cat.destroy | Cat.send | Cat.account);
+}
 
 pub const Risk = struct {
     /// 0 = routine, 2 = consequential (requires confirmation at the default confirm_risk).
@@ -87,6 +107,7 @@ pub fn textCats(text: []const u8) u32 {
         if (!words.splitPass()) break;
         n_prev = 0; // phrases never span the two passes
     }
+    if (severe_words.matches(text)) cats |= Cat.severe;
     return cats;
 }
 
@@ -118,6 +139,7 @@ pub fn classifyRisk(label: []const u8, action_kind: u32, is_secure: bool) u32 {
 test {
     _ = fold;
     _ = lexicon;
+    _ = severe_words;
     _ = @import("policy_test.zig");
 }
 
@@ -128,4 +150,15 @@ test "policy classifies consequential and secure targets" {
     try std.testing.expectEqual(@as(u32, 2), classifyRisk("Password", abi.ActionKind.type_text, true));
     try std.testing.expectEqual(@as(u32, 0), classifyRisk("Increment", abi.ActionKind.click, false));
     try std.testing.expectEqual(@as(u32, 0), classifyRisk("Notes", abi.ActionKind.type_text, false));
+}
+
+test "automatic approval asks only for severe or unrequested effects" {
+    const asked = intentCats("send the report and delete the draft");
+    try std.testing.expectEqual(consequential, levelFor(textCats("Send"), asked));
+    try std.testing.expectEqual(consequential, levelFor(textCats("Delete"), asked));
+    try std.testing.expectEqual(severe, levelFor(textCats("Send"), 0));
+    try std.testing.expectEqual(severe, levelFor(textCats("Delete All"), asked));
+    try std.testing.expectEqual(severe, levelFor(textCats("Pay Now"), intentCats("pay the invoice")));
+    try std.testing.expectEqual(consequential, levelFor(textCats("Quit"), 0));
+    try std.testing.expectEqual(@as(u32, 0), intentCats("do not send anything"));
 }

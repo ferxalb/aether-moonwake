@@ -15,12 +15,13 @@ pub const actions = [_]ctx.Action{
     .{ .name = "onLogin:", .func = onLogin },
     .{ .name = "onShortcut:", .func = onShortcut },
     .{ .name = "onLanguage:", .func = onLanguage },
+    .{ .name = "onApprovals:", .func = onApprovals },
 };
 
 pub fn build(flow: *kit.Flow) void {
     const s = app.get();
     const st = login.state();
-    var g = kit.Group.begin(ctx.inner_w, 3) orelse return;
+    var g = kit.Group.begin(ctx.inner_w, 4) orelse return;
     const sw = kit.switchControl(st == .on or st == .needs_approval, ctx.target, "onLogin:", ctx.tr(.launch_login));
     if (st == .unavailable) objc.setBool(sw, "setEnabled:", false);
     g.row(ctx.tr(.launch_login), "", sw);
@@ -31,6 +32,8 @@ pub fn build(flow: *kit.Flow) void {
 
     const names = [_][]const u8{ ctx.tr(.lang_system), "English", "Español", "Português", "Français", "Deutsch", "Italiano" };
     g.row(ctx.tr(.language), "", kit.popup(&names, @backingInt(s.language), 150, ctx.target, "onLanguage:", 0, ctx.tr(.language)));
+    const approvals = [_][]const u8{ ctx.tr(.approvals_auto), ctx.tr(.approvals_ask) };
+    g.row(ctx.tr(.approvals), "", kit.segmented(&approvals, @backingInt(s.approval), 190, ctx.target, "onApprovals:", ctx.tr(.approvals)));
     flow.add(g.finish(), ctx.margin);
 
     flow.gap(6);
@@ -44,6 +47,8 @@ pub fn build(flow: *kit.Flow) void {
     flow.add(kit.footnote(ctx.tr(.shortcut_hint), ctx.inner_w), ctx.margin);
     flow.gap(4);
     flow.add(kit.footnote(ctx.tr(.input_hint), ctx.inner_w), ctx.margin);
+    flow.gap(4);
+    flow.add(kit.footnote(ctx.tr(if (s.approval == .auto) .approvals_auto_hint else .approvals_ask_hint), ctx.inner_w), ctx.margin);
     ctx.addMessage(flow);
 }
 
@@ -82,4 +87,12 @@ fn onLanguage(_: Id, _: Id, sender: Id) callconv(.c) void {
     ctx.clearMessage();
     _ = app.commit(s);
     ctx.relocalize();
+}
+
+fn onApprovals(_: Id, _: Id, sender: Id) callconv(.c) void {
+    var s = app.get();
+    s.approval = if (objc.getInt(sender, "selectedSegment") == 1) .ask else .auto;
+    ctx.clearMessage();
+    _ = app.commit(s);
+    ctx.rebuild();
 }

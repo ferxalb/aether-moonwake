@@ -4,6 +4,20 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+### Added
+
+- Automatic approval mode, now the default. It asks only before severe actions: payments, irreversible effects (erase, format, delete all, empty the Trash, shut down and similar), typing into secure fields, any committing step after on-screen prompt injection, and provider safety checks. Deleting, sending and account changes run without asking when your own instruction asked for them. Taking foreground control no longer asks; your input still stops the action.
+- **Settings > General > Approvals** (Auto or Ask), `--confirm auto|ask|deny` and `ODR_OPT_ASK_EVERY_TIME`.
+
+### Changed
+
+- A confirmation now waits 120 s by default instead of 30 s.
+- `--confirm dialog` and `--confirm deny` keep asking before every consequential step.
+
+### Fixed
+
+- Moving the mouse or clicking to answer a confirmation no longer counts as taking over, which cancelled the request and paused the task. Escape still cancels at once.
+
 ## [0.0.1.rc-06] — Preview
 
 ### Fixed

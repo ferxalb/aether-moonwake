@@ -177,6 +177,8 @@ pub fn beginTracked(rt: *Runtime, reserved_task_id: u64, kind: tl.TaskKind, text
     };
     // Clear any latched engine takeover when genuinely starting a new task from idle/stopped.
     if (rt.engine.takeover) rt.feedOne(.{ .kind = abi.Ev.resume_agent, .u = .{ .session = .{} } });
+    // Only the user's own words grant intent; a saved procedure's name does not.
+    rt.engine.intent_cats = if (kind == .model or kind == .local) moonwake.policy.intentCats(text) else 0;
     const beg = rt.tracker.beginTask(tid, kind, gen, now, text);
     if (beg.superseded) |sup| rt.emitSuperseded(sup);
     rt.publishSnapshot();

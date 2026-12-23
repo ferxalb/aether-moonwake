@@ -7,7 +7,7 @@ const lexicon = @import("policy_lexicon.zig");
 const Cat = policy.Cat;
 
 fn cats(label: []const u8) u32 {
-    return policy.classify(label, abi.ActionKind.click, false).cats;
+    return policy.classify(label, abi.ActionKind.click, false).cats & Cat.all; // the severity bit is tested with it
 }
 
 fn expectCat(label: []const u8, want: u32) !void {

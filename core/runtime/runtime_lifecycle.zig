@@ -54,9 +54,10 @@ pub fn create(gpa: std.mem.Allocator, opts: Options) !*Runtime {
     cfg.capture_idle_ns = 0; // no capture while the model thinks: the pre-action pixel check covers freshness
     cfg.capture_active_ns = 33 * std.time.ns_per_ms;
     cfg.effect_timeout_ns = 1200 * std.time.ns_per_ms;
-    const cts: f64 = if (std.math.isFinite(opts.confirm_timeout_s)) std.math.clamp(opts.confirm_timeout_s, 1.0, 3600.0) else 30.0;
+    const cts: f64 = if (std.math.isFinite(opts.confirm_timeout_s)) std.math.clamp(opts.confirm_timeout_s, 1.0, 3600.0) else 120.0;
     cfg.confirm_timeout_ns = @intFromFloat((cts + 5.0) * @as(f64, @floatFromInt(std.time.ns_per_s)));
     cfg.action_timeout_ns = 4 * std.time.ns_per_s;
+    cfg.confirm_risk = if (opts.approval == .auto) moonwake.policy.severe else moonwake.policy.consequential;
     const size = moonwake.moonwake_memory_size(&cfg);
     if (size == 0) return error.InvalidConfig;
     // Until `rt` owns them (and `destroy` frees them), every allocation is released by its own errdefer.

@@ -38,11 +38,15 @@ pub fn classifyKey(spec: u32) KeyRisk {
     if (mods & primary != 0) {
         if (is_enter) return .{ .cats = Cat.send }; // Mail, Messages, chat composers
         if (code == code_d and mods & keys.mod_shift != 0) return .{ .cats = Cat.send }; // Mail: Send
-        if (is_delete) return .{ .cats = Cat.destroy, .text_edit = true }; // Finder: trash / empty / delete now
+        if (is_delete) {
+            // With Shift or Option, Finder empties the Trash or deletes without it.
+            const permanent: u32 = if (mods & (keys.mod_shift | keys.mod_opt) != 0) Cat.severe else 0;
+            return .{ .cats = Cat.destroy | permanent, .text_edit = true };
+        }
         if (code == code_q) return .{ .cats = Cat.system }; // quit, possibly discarding work
         return .{};
     }
-    if (is_delete and mods & keys.mod_shift != 0) return .{ .cats = Cat.destroy, .text_edit = true }; // permanent delete
+    if (is_delete and mods & keys.mod_shift != 0) return .{ .cats = Cat.destroy | Cat.severe, .text_edit = true }; // permanent delete
     if (mods == 0 and is_enter) return .{ .inherit = .enter };
     if (mods == 0 and code == code_space) return .{ .inherit = .space };
     return .{};
@@ -65,10 +69,10 @@ test "primary combinations that send, delete or quit are consequential on macOS 
     try testing.expectEqual(Cat.send, classifyKey(combo(keys.mod_cmd, code_keypad_enter)).cats);
     try testing.expectEqual(Cat.send, classifyKey(combo(keys.mod_cmd | keys.mod_shift, code_d)).cats);
     try testing.expectEqual(Cat.destroy, classifyKey(combo(keys.mod_cmd, code_delete)).cats);
-    try testing.expectEqual(Cat.destroy, classifyKey(combo(keys.mod_cmd | keys.mod_shift, code_delete)).cats);
-    try testing.expectEqual(Cat.destroy, classifyKey(combo(keys.mod_cmd | keys.mod_opt, code_delete)).cats);
+    try testing.expectEqual(Cat.destroy | Cat.severe, classifyKey(combo(keys.mod_cmd | keys.mod_shift, code_delete)).cats);
+    try testing.expectEqual(Cat.destroy | Cat.severe, classifyKey(combo(keys.mod_cmd | keys.mod_opt, code_delete)).cats);
     try testing.expect(classifyKey(combo(keys.mod_cmd, code_delete)).text_edit);
-    try testing.expectEqual(Cat.destroy, classifyKey(combo(keys.mod_shift, code_forward_delete)).cats);
+    try testing.expectEqual(Cat.destroy | Cat.severe, classifyKey(combo(keys.mod_shift, code_forward_delete)).cats);
     try testing.expectEqual(Cat.system, classifyKey(combo(keys.mod_cmd, code_q)).cats);
 }
 

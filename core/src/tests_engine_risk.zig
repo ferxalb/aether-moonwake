@@ -3,6 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const abi = @import("abi.zig");
 const keys = @import("keys.zig");
+const policy = @import("policy.zig");
 const tests = @import("tests.zig");
 const H = tests.H;
 const cfgDefault = tests.cfgDefault;
@@ -153,4 +154,67 @@ test "clicking a Spanish consequential control asks" {
     const o = try h.session();
     _ = tests.propose(&h, 1, o.gen, o.seq, abi.ActionKind.click, 620, 410, 7, 0, "");
     try testing.expect(try asks(&h));
+}
+
+fn click(h: *H, o: abi.Command, id: u64, target: u64) void {
+    _ = h.feed(.{ .kind = abi.Ev.action_propose, .u = .{ .propose = .{ .action_id = id, .gen = o.gen, .planned_at = o.seq, .kind = abi.ActionKind.click, .target = target, .x = 640, .y = 415 } } });
+}
+
+fn autoConfig(flags: u32) abi.Config {
+    var cfg = cfgDefault();
+    cfg.confirm_risk = 3;
+    cfg.flags |= flags;
+    return cfg;
+}
+
+test "automatic mode asks for an unrequested delete and runs a requested one" {
+    var h = try H.init(autoConfig(0));
+    defer h.deinit();
+    el(&h, 1, role_button, pressable_flags, btn, "Delete");
+    const o = try h.session();
+    click(&h, o, 1, 1);
+    try testing.expect(try asks(&h));
+    _ = h.feed(.{ .kind = abi.Ev.confirm, .u = .{ .confirm = .{ .action_id = 1, .approved = 0 } } });
+    _ = h.poll();
+    h.e.intent_cats = policy.intentCats("delete the old note");
+    click(&h, o, 2, 1);
+    try testing.expect(!try asks(&h));
+}
+
+test "automatic mode always asks for a payment, also through a bare pixel click" {
+    var h = try H.init(autoConfig(0));
+    defer h.deinit();
+    el(&h, 1, role_button, pressable_flags, btn, "Pay now");
+    const o = try h.session();
+    h.e.intent_cats = policy.intentCats("pay the invoice");
+    click(&h, o, 1, 0);
+    try testing.expect(try asks(&h));
+}
+
+test "automatic mode does not ask to take the foreground" {
+    var h = try H.init(autoConfig(abi.ConfigFlag.background_first));
+    defer h.deinit();
+    el(&h, 1, role_button, pressable_flags, btn, "Next");
+    const o = try h.session();
+    click(&h, o, 1, 1);
+    try testing.expect(!try asks(&h));
+}
+
+test "reaching for the answer is not a takeover, Escape still cancels" {
+    var h = try H.init(cfgDefault());
+    defer h.deinit();
+    el(&h, 1, role_button, pressable_flags, btn, "Send");
+    const o = try h.session();
+    click(&h, o, 1, 1);
+    try testing.expect(try asks(&h));
+    _ = h.feed(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{ .flags = abi.UserInputFlag.pointer | abi.UserInputFlag.click, .x = 10, .y = 10 } } });
+    try testing.expect(!h.e.takeover);
+    try testing.expectEqual(abi.Status.ok, h.feed(.{ .kind = abi.Ev.confirm, .u = .{ .confirm = .{ .action_id = 1, .approved = 1 } } }));
+    try testing.expect(H.find(h.poll(), abi.Cmd.post_input) != null);
+    _ = tests.result(&h, 1, true);
+    _ = h.poll();
+    click(&h, o, 2, 1);
+    _ = h.poll();
+    _ = h.feed(.{ .kind = abi.Ev.user_input, .u = .{ .input = .{ .flags = abi.UserInputFlag.keyboard | abi.UserInputFlag.emergency } } });
+    try testing.expect(h.e.takeover);
 }

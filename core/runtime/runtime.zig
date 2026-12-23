@@ -48,6 +48,7 @@ const submit_mod = @import("runtime_submit.zig");
 pub const version = "0.0.1.rc-06";
 
 pub const ConfirmMode = types.ConfirmMode;
+pub const ApprovalPolicy = types.ApprovalPolicy;
 pub const Options = types.Options;
 pub const EventKind = types.EventKind;
 pub const Event = types.Event;

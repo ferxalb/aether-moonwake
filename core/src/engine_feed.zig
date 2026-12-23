@@ -178,6 +178,8 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
                 return .ok;
             }
             if (!e.agentActing()) return .ok;
+            // Nothing is injected while a person is being asked: reaching for the answer is not a takeover.
+            if (e.head()) |a| if (a.state == .awaiting_confirm) return .ok;
             if (e.cfg.flags & abi.ConfigFlag.background_first == 0) {
                 // Legacy mode: any human input while acting triggers takeover.
                 e.takeover = true;
@@ -271,8 +273,7 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             if (c.approved != 0) {
                 a.state = .confirmed;
             } else {
-                const rej_reason = if (e.cfg.flags & abi.ConfigFlag.background_first != 0 and
-                    actionLane(a.p.kind) == abi.ExecLane.foreground_shared and !e.isForegroundAuthorized(a.p.window_id))
+                const rej_reason = if (e.needsForegroundAuth(a))
                     abi.RejectReason.foreground_required
                 else
                     abi.RejectReason.denied;
@@ -363,6 +364,9 @@ pub fn apply(e: *Engine, ev: *const abi.Event) abi.Status {
             const c = ev.u.correction;
             if (c.text.len > 0 and c.text.ptr == null) return .invalid;
             e.bumpGen(abi.GenReason.correction);
+            // A correction is the user speaking: it can widen what was asked for, or (negated) withdraw it.
+            const asked = policy.intentCats(c.text.slice());
+            e.intent_cats = if (asked == 0) 0 else e.intent_cats | asked;
             if (c.text.len > 0) {
                 e.ctx.push(e.now, e.gen, context.TurnRole.correction, c.text.slice());
             }

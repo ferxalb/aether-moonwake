@@ -17,6 +17,13 @@ pub const ConfirmMode = enum {
     deny,
 };
 
+pub const ApprovalPolicy = enum {
+    /// only severe or unrequested effects are asked (default)
+    auto,
+    /// every consequential step and every foreground action is asked
+    ask,
+};
+
 pub const Options = struct {
     model: []const u8 = "gpt-6.2-sol",
     reasoning_effort: ?[]const u8 = "low",
@@ -33,7 +40,8 @@ pub const Options = struct {
     transcribe_model: []const u8 = "gpt-live-transcribe",
     force_http: bool = false,
     confirm: ConfirmMode = .dialog,
-    confirm_timeout_s: f64 = 30,
+    approval: ApprovalPolicy = .auto,
+    confirm_timeout_s: f64 = 120,
     max_steps: u32 = 60,
     /// Model limits in tokens (0 = not declared: a built-in default is assumed and each task says so).
     context_window: u32 = 0,

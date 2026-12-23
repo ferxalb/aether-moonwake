@@ -323,7 +323,7 @@ fn linuxDragEcho() !void {
 }
 
 test "closure: the stored confirmation timeout is the normalized one the engine uses" {
-    inline for (.{ .{ 7200.0, 3600.0 }, .{ 0.0, 1.0 }, .{ std.math.inf(f64), 30.0 }, .{ std.math.nan(f64), 30.0 } }) |case| {
+    inline for (.{ .{ 7200.0, 3600.0 }, .{ 0.0, 1.0 }, .{ std.math.inf(f64), 120.0 }, .{ std.math.nan(f64), 120.0 } }) |case| {
         const rt = try rtm.Runtime.create(std.heap.c_allocator, .{
             .simulate = true,
             .manual_decision = true,

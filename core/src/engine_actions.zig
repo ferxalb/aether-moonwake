@@ -4,6 +4,7 @@ const abi = @import("abi.zig");
 const damage = @import("damage.zig");
 const elements = @import("elements.zig");
 const engine_risk = @import("engine_risk.zig");
+const policy = @import("policy.zig");
 const context = @import("context.zig");
 const cursor_mod = @import("cursor.zig");
 const Rect = abi.Rect;
@@ -218,14 +219,16 @@ pub fn check(e: *Engine, a: *const Action) u32 {
     return 0;
 }
 
+/// Foreground input needs its own authorization only when every consequential step is asked. The automatic mode
+/// relies on takeover instead: human input during a foreground action still stops it at once.
+pub fn needsForegroundAuth(e: *const Engine, a: *const Action) bool {
+    return e.cfg.confirm_risk < policy.severe and e.cfg.flags & abi.ConfigFlag.background_first != 0 and
+        actionLane(a.p.kind) == abi.ExecLane.foreground_shared and !e.isForegroundAuthorized(a.p.window_id);
+}
+
 pub fn needsConfirm(e: *Engine, a: *const Action) bool {
     // Background-first mode: never silently switch to global/foreground input without explicit authorization.
-    if (e.cfg.flags & abi.ConfigFlag.background_first != 0 and
-        actionLane(a.p.kind) == abi.ExecLane.foreground_shared and
-        !e.isForegroundAuthorized(a.p.window_id))
-    {
-        return true;
-    }
+    if (needsForegroundAuth(e, a)) return true;
     // Proposed risk, target label and secure flag, key combinations and what Return/Space would activate.
     return engine_risk.actionRisk(e, a) >= e.cfg.confirm_risk;
 }

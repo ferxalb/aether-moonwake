@@ -37,8 +37,25 @@ pub fn actionRisk(e: *const Engine, a: *const Action) u32 {
         }
     }
     cats |= keyCats(e, a);
-    if (cats != 0) risk = @max(risk, policy.consequential);
-    return risk;
+    if (a.p.target == 0 and isClick(a.p.kind)) cats |= pointCats(e, a.p.x, a.p.y);
+    return @max(risk, policy.levelFor(cats, e.intent_cats));
+}
+
+fn isClick(kind: u32) bool {
+    return switch (kind) {
+        abi.ActionKind.click, abi.ActionKind.double_click, abi.ActionKind.bg_click, abi.ActionKind.bg_double_click => true,
+        else => false,
+    };
+}
+
+/// A pixel click names no element: classify every visible pressable control under the point.
+fn pointCats(e: *const Engine, x: i32, y: i32) u32 {
+    var cats: u32 = 0;
+    for (e.store.elems, e.store.live) |*el, live| {
+        if (live and pressable(el) and visible(el) and inside(el.frame, .{ .x = x, .y = y, .w = 0, .h = 0 }))
+            cats |= policy.textCats(labelOf(el));
+    }
+    return cats;
 }
 
 fn typesOrActivates(kind: u32) bool {

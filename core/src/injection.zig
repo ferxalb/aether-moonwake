@@ -147,11 +147,11 @@ pub fn phraseText(h: Hit, out: []u8) []const u8 {
 }
 
 /// Risk of an action proposed while the task is tainted: actions that can enter text, activate a control or
-/// submit become consequential (a person confirms each one); looking, moving and scrolling stay as proposed.
+/// submit become severe, so every approval mode asks (a person confirms each one); looking, moving and scrolling stay as proposed.
 pub fn taintedRisk(kind: u32, proposed: u32) u32 {
     return switch (kind) {
         abi.ActionKind.move, abi.ActionKind.scroll, abi.ActionKind.bg_scroll => proposed,
-        else => @max(proposed, policy.consequential),
+        else => @max(proposed, policy.severe),
     };
 }
 
@@ -202,7 +202,7 @@ test "hit reports the phrase and the end offset" {
 }
 
 test "tainted risk raises committing actions only" {
-    const c = policy.consequential;
+    const c = policy.severe;
     try testing.expectEqual(c, taintedRisk(abi.ActionKind.type_text, 0));
     try testing.expectEqual(c, taintedRisk(abi.ActionKind.ax_press, 0));
     try testing.expectEqual(c, taintedRisk(abi.ActionKind.key, 0));

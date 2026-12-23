@@ -53,7 +53,8 @@ const usage =
     \\options:
     \\  --target-title TEXT  restrict accessibility tracking to windows whose title contains TEXT
     \\  --target-pid PID     restrict accessibility tracking to one process
-    \\  --confirm MODE       dialog (default) | deny   (how consequential steps are confirmed)
+    \\  --confirm MODE       auto (default: ask only before severe actions) | ask (every
+    \\                       consequential step) | deny (refuse what ask would confirm)
     \\  --model NAME         model for escalation (default gpt-6.2-sol; env MOONWAKE_MODEL)
     \\  --effort LEVEL       reasoning effort: none|low|medium|high|xhigh|max (default low)
     \\  --width PX           screenshot width in model space (default 1280)
@@ -81,6 +82,7 @@ const Flags = struct {
     width: u32 = 1280,
     http: bool = false,
     confirm: rtm.ConfirmMode = .dialog,
+    approval: rtm.ApprovalPolicy = .auto,
     max_steps: u32 = 60,
     context_window: u32 = 0,
     max_input: u32 = 0,
@@ -150,6 +152,7 @@ pub fn main(init: std.process.Init) u8 {
             i += 1;
         } else if (eq(a, "--confirm")) {
             f.confirm = if (eq(next, "deny")) .deny else .dialog;
+            f.approval = if (eq(next, "deny") or eq(next, "ask") or eq(next, "dialog")) .ask else .auto;
             i += 1;
         } else if (eq(a, "--target-title")) {
             f.target_title = next;
@@ -227,6 +230,7 @@ pub fn main(init: std.process.Init) u8 {
         .api_key = key,
         .force_http = f.http,
         .confirm = f.confirm,
+        .approval = f.approval,
         .max_steps = f.max_steps,
         .context_window = f.context_window,
         .max_input_tokens = f.max_input,

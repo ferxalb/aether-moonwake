@@ -16,6 +16,8 @@ pub const Cat = struct {
     pub const account: u32 = 1 << 3;
     pub const system: u32 = 1 << 4;
     pub const all: u32 = destroy | send | pay | account | system;
+    /// Not a lexicon category: set by policy_severe.zig for effects that cannot be undone.
+    pub const severe: u32 = 1 << 5;
 };
 
 pub const max_phrase = 3;

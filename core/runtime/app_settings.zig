@@ -20,6 +20,9 @@ pub const schema_version: u8 = 1;
 
 pub const Mode = enum { local, ai };
 
+/// When the app asks before acting: only for severe actions, or for every consequential one.
+pub const Approval = enum { auto, ask };
+
 /// Language preference: follow the system, or one of the six supported languages.
 pub const LangPref = enum(u8) { system, en, es, pt, fr, de, it };
 
@@ -48,6 +51,7 @@ pub const shortcuts = [_]Shortcut{
 
 pub const Settings = struct {
     mode: Mode = .local,
+    approval: Approval = .auto,
     language: LangPref = .system,
     /// Index into `shortcuts`.
     shortcut: u8 = 0,
@@ -153,6 +157,7 @@ pub fn load(has_stored_key: bool) Settings {
     }
     var s: Settings = .{};
     if (read("ExecMode", &buf)) |v| s.mode = parseMode(v) orelse .local;
+    if (read("Approvals", &buf)) |v| s.approval = std.meta.stringToEnum(Approval, v) orelse .ask;
     if (read("Language", &buf)) |v| s.language = parseLang(v) orelse .system;
     if (read("ShortcutIndex", &buf)) |v| s.shortcut = if (std.fmt.parseInt(u8, v, 10)) |i| (if (i < shortcuts.len) i else 0) else |_| 0;
     if (read("Dictation", &buf)) |v| s.dictation = parseBool(v) orelse false;
@@ -168,6 +173,7 @@ pub fn store(s: Settings) bool {
     var vb: [8]u8 = undefined;
     const ver = std.fmt.bufPrint(&vb, "{d}", .{schema_version}) catch return false;
     var ok = write("ExecMode", @tagName(s.mode));
+    ok = write("Approvals", @tagName(s.approval)) and ok;
     ok = write("Language", @tagName(s.language)) and ok;
     ok = write("ShortcutIndex", idx) and ok;
     ok = write("Dictation", flag(s.dictation)) and ok;
@@ -202,6 +208,7 @@ test "a fresh install is not migrated: it still sees the welcome window" {
 test "defaults are local, typed and private" {
     const s: Settings = .{};
     try std.testing.expectEqual(Mode.local, s.mode);
+    try std.testing.expectEqual(Approval.auto, s.approval);
     try std.testing.expect(!s.dictation);
     try std.testing.expect(!s.welcome_seen);
     try std.testing.expectEqualStrings("⌥ Space", s.sc().label);

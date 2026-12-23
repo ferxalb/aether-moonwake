@@ -37,6 +37,7 @@ enum {
     ODR_OPT_SIMULATE = 1u << 0,    /* synthetic screen; nothing is clicked or typed (tests) */
     ODR_OPT_FORCE_HTTP = 1u << 1,  /* HTTP streaming instead of the WebSocket session */
     ODR_OPT_NO_TAKEOVER = 1u << 2, /* do not stop on human input (not recommended) */
+    ODR_OPT_ASK_EVERY_TIME = 1u << 3, /* ask before every consequential step, not only severe ones */
 };
 
 typedef struct odr_options {

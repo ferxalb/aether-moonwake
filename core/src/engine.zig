@@ -104,6 +104,8 @@ pub const Engine = struct {
 
     session: bool = false,
     takeover: bool = false,
+    /// Categories the user's own instruction asked for (policy.intentCats); read by the automatic approval mode.
+    intent_cats: u32 = 0,
     /// Verified self-induced presses (engine_self_press.zig): damage they explain is spared an AX strike.
     self_press: self_press.Ring = .{},
     /// Strikes and audit counts of the latest AX verification, applied once when its observation completes.
@@ -344,6 +346,7 @@ pub const Engine = struct {
     pub const cursorInteractionFor = engine_actions.cursorInteractionFor;
     pub const check = engine_actions.check;
     pub const needsConfirm = engine_actions.needsConfirm;
+    pub const needsForegroundAuth = engine_actions.needsForegroundAuth;
     pub const poll = engine_poll.poll;
     pub const pollInto = engine_poll.pollInto;
     pub const drainNotices = engine_poll.drainNotices;

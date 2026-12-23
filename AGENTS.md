@@ -102,7 +102,11 @@ Read README.md before editing. Review the affected interfaces and tests first.
   information first. This rule takes precedence over benchmark reporting requirements.
 - Every outbound byte goes through the core's egress gate. Do not add a second path.
 - Nothing from the screen, microphone or AX is persisted by default. Redact secure fields and user-excluded apps before encoding.
-- Irreversible or external actions (send, delete, purchase, credential, system settings) need confirmation, enforced in the core.
+- Confirmations are enforced in the core. The default automatic mode asks only before severe actions: payments, irreversible effects,
+  typing into secure fields, committing steps after on-screen prompt injection and provider safety checks, plus deleting, sending
+  or account changes the user's instruction did not ask for. Intent comes only from the user's typed or spoken words, never from
+  model or screen text. The ask mode confirms every consequential action (send, delete, purchase, credential, system settings)
+  and foreground control.
 
 ## Process
 

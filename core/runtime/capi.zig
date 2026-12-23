@@ -33,6 +33,7 @@ pub const OptFlag = struct {
     pub const simulate: u32 = 1 << 0;
     pub const force_http: u32 = 1 << 1;
     pub const no_takeover: u32 = 1 << 2;
+    pub const ask_every_time: u32 = 1 << 3;
 };
 
 pub const Event = extern struct {
@@ -100,6 +101,7 @@ export fn odr_create(opts_in: ?*const Options, out: ?*?*Handle) i32 {
         .max_width = if (opts.max_width == 0) 1280 else opts.max_width,
         .api_key = key,
         .confirm = confirm,
+        .approval = if (confirm == .deny or opts.flags & OptFlag.ask_every_time != 0) .ask else .auto,
         .max_steps = if (opts.max_steps == 0) 60 else opts.max_steps,
         .context_window = opts.context_window_k *| 1024,
         .simulate = opts.flags & OptFlag.simulate != 0,

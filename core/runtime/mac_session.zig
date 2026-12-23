@@ -205,6 +205,7 @@ fn ensureRuntime() bool {
         .local_only = local,
         .transcribe_model = prefs.voice_model,
         .confirm = .ui, // confirmations are answered inside the bar
+        .approval = if (app.get().approval == .ask) .ask else .auto,
         .takeover = true,
         .background_first = true,
     }) catch return false;
