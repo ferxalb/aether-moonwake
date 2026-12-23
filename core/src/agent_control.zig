@@ -47,12 +47,17 @@ pub fn start(a: *Agent, now: u64, gen: u32, goal: []const u8) void {
     a.push(.capture);
 }
 
-/// Continues the same conversation with a new instruction (after `done`), or corrects a running task.
+/// Continues the same conversation with a new instruction (after `done` or `failed`), or corrects a running task.
 pub fn instruct(a: *Agent, now: u64, gen: u32, text: []const u8) void {
     a.now = now;
     switch (a.phase) {
         .idle => {
             if (a.goal_len == 0) return a.start(now, gen, text);
+            if (a.outcome == .failed) {
+                // The provider chain may hold a half-finished turn: keep what is uncertain and rebuild from the local store.
+                a.reconcileUncertainOutcomes("the previous attempt failed");
+                a.dropRemote();
+            }
             a.resetTask();
             a.gen = gen;
             _ = a.remember(.instruction, .user, text);

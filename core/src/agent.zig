@@ -312,6 +312,7 @@ test {
     _ = @import("ctx_pr16_test.zig");
     _ = @import("ctx_terminal_test.zig");
     _ = @import("ctx_sim_test.zig");
+    _ = @import("agent_followup_test.zig");
     _ = agent_ctx;
     _ = @import("ctx_budget.zig");
     _ = @import("ctx_compact.zig");

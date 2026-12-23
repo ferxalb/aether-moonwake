@@ -4,6 +4,10 @@ All notable changes to AETHER Moonwake are documented here. The format follows [
 
 ## [Unreleased]
 
+### Fixed
+
+- A follow-up sent within 10 minutes of a failed model task now continues that conversation instead of starting from nothing. The provider chain is rebuilt from the local session store. A request the agent never ran (no API key or local-only) no longer reopens an older task.
+
 ## [0.0.1.rc-05] — Preview
 
 ### Added

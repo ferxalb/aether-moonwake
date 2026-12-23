@@ -84,7 +84,8 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         const tid = if (escalated) rt.tracker.task_id else (rt.beginTracked(reserved_task_id, .model, text) orelse return).task_id;
         rt.emit(.error_, 0, local_only_notice);
         if (rt.finishTracked(tid, .failed, "local only")) {
-            rt.last_finish = .failed;
+            // The agent never ran this request: close the follow-up window instead of reopening an older task.
+            rt.last_finish = .none;
             rt.last_finish_ns = now;
         }
         return;
@@ -95,7 +96,7 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
         rt.emit(.error_, 0, msg);
         // A failed MODEL task closes the follow-up window: a later request must not continue an earlier task.
         if (rt.finishTracked(tid, .failed, "no API key")) {
-            rt.last_finish = .failed;
+            rt.last_finish = .none;
             rt.last_finish_ns = now;
         }
         return;
@@ -142,9 +143,13 @@ pub fn startModel(rt: *Runtime, text: []const u8, mode: SubmitMode, reserved_tas
     rt.tap.arm(true);
     _ = rt.link_q.push(.{ .kind = .prewarm });
     rt.link_wake.wake();
-    // A follow-up after a finished MODEL task continues the conversation within 10 minutes (unless mode == task).
+    // A follow-up after a done or failed MODEL task continues the conversation within 10 minutes (unless mode == task).
+    // A stopped task does not: Stop ends the thread.
     const within_window = rt.last_finish_ns != 0 and now >= rt.last_finish_ns and (now - rt.last_finish_ns) < 10 * 60 * std.time.ns_per_s;
-    if (!escalated and mode != .task and rt.last_finish == .done and rt.agent.goal_len > 0 and within_window) {
+    const continues = rt.last_finish == .done or rt.last_finish == .failed;
+    if (!escalated and mode != .task and continues and rt.agent.goal_len > 0 and within_window) {
+        // A retry must not inherit the loop and step limits that may have ended the failed attempt.
+        if (rt.last_finish == .failed) @import("runtime_guard.zig").resetTask(&rt.guard);
         rt.agent.instruct(now, gen, text);
     } else {
         @import("runtime_guard.zig").resetTask(&rt.guard);
